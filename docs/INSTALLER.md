@@ -303,13 +303,13 @@ passes it. Since tld has `-Ttext`/`-N` with GNU ld's default symbols, `strip -o`
 `objcopy --add-section`, `nm -P`, `-mEMU` and `--build-id=none`, the trial's binutils shims
 are plain calls of tld and its compiler wrapper passes the link options to tld as they are. Since fix 157 a segment
 override equal to the default segment (relocator16.S `%ds:(%si)`) is left out, as GNU as does, and since fix 158 an index without base
-or displacement (`(,%esi,4)`, libgcrypt's rijndael-vaes-avx2) is accepted. The i386-pc target as a whole was
+or displacement (`(,%esi,4)`, libgcrypt's rijndael-vaes-avx2) is accepted; since fix 159 a jump to a global label of
+the section is resolved and shortened as by GNU as. The i386-pc target as a whole was
 not built again. GRUB's host tools were still built by gcc, and the trial needed workarounds for
 these open gaps:
 
 | Gap | Where | Effect on GRUB |
 |---|---|---|
-| a jump to a global label of the same section stays long with its relocation; GNU as (without `-mshared`) resolves and shortens it | tcc assembler | none seen in GRUB yet (the kernel's setup header.S: one byte) |
 | `lodsb` with explicit operands (`lodsb (%si), %al`) rejected, plain `lodsb` works | tcc assembler | i386-pc cdboot.S and lnxboot.S |
 | `shl`/`shr`/`sar` by 1 in 3 bytes (`c1 /4 01`), GNU as uses the 2-byte `d1 /4` | tcc assembler | one byte longer, the same effect (i386-pc startup_raw.S) |
 | with `-mcmodel=large` an inline asm memory operand (`"m"`) of a global prints as `sym(%rip)` (PC32) | tcc | none in GRUB's modules (all verify) |

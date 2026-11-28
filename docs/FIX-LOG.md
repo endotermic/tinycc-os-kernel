@@ -99,6 +99,7 @@ that work, so one patch may hold several entries and one entry may span two patc
 | | | | | 156 | tinycc 0187 |
 | | | | | 157 | tinycc 0189 |
 | | | | | 158 | tinycc 0191 |
+| | | | | 159 | tinycc 0193 |
 
 Tests: tinycc 0083-0091, 0100 and 0105 (see "Tests" below; 0106, 0108 and 0109 carry their
 cases too); 0101 is the asm opcodes of the drivers build (AES-NI, PCLMULQDQ, movntdqa; no fix number,
@@ -188,6 +189,7 @@ both musl guests print ALL TESTS PASSED with them (2026-10-23).
 | `tests/tests2/196_pragma_predefs.c` | i386, x86_64 (run, assembled with `-x assembler-with-cpp`, and the `#pragma` lines of its `-E` output; it does not compile without the fix) | 156 |
 | `tests/tests2/197_asm_seg_default.c` | i386, x86_64 (the bytes of 16- and 32-bit instructions with segment overrides, the same as GNU as's; on x86_64 also 64-bit code against GNU as's bytes) | 157 |
 | `tests/tests2/198_asm_index_only.c` | i386, x86_64 (the bytes of index-only operands in 32-bit code, GNU as's, and `lea (,%reg,N)` run; it does not compile without the fix) | 158 |
+| `tests/tests2/199_asm_global_jump.c` | i386, x86_64 (compiled with `-c`, reads its own object: the sizes of the jumps and the relocations of its section, then runs the code; 188_asm_small_pcrel and 192_asm_jump_relax retargeted) | 159 |
 | `tests/tests2/195_x86_64_mcmodel_large.c` | x86_64 (compiled with `-mcmodel=large -c`, reads its own object: only R_X86_64_64 against the globals, then runs; GOTPCREL and PC32 without the fix) | 155 |
 | `tests/tests2/194_i386_mrtd.c` | i386 (run with `-mrtd -mregparm=3`; assembly callees and callers in GCC's convention, the stack pointer checked around each call; wrong values and a moved stack pointer without the fix) | 154 |
 | `tests/tests2/193_asm_output.c` | i386, x86_64 (compiled with `-S`, run from its .s, then the asm text of the comment printed; only that text without the fix) | 153 |
@@ -3935,3 +3937,37 @@ then corrupted memory.
     fix; `make test` ALL TESTS PASSED; asmtest the same 6 lines. Only input that was an
     error before is read differently, so the kernel and the GRUB trial (which assembled
     before) are not affected and were not rebuilt.
+
+159. 2026-11-28, COMMITTED (patches/tinycc/compatibility/0193, test 0194 =
+    tests2/199_asm_global_jump), `i386-asm.c` (asm_local_sym_here(), gen_disp16(),
+    gen_disp32(), asm_opcode()), `tccasm.c` (asm_pass_jump()). Problem: a jmp or jcc to a
+    global label of the same section kept the long form with a relocation, where GNU as
+    (without `-mshared`) resolves it and uses the 2-byte form when it fits: the kernel's
+    setup header.S `die: hlt; jmp die` was `e9 fc ff` with an R_386_PC16 instead of `eb
+    fd`. And the long form of a forward jump to a label of the section, local or global,
+    kept a relocation for the linker, where GNU as writes the displacement. Fix: for a
+    jmp, jcc, loop or jcxz (not a call), a defined global symbol of the section counts as
+    one the displacement can be computed against, unless it is weak (sym->a.weak) or an
+    ifunc, as with GNU as; asm_pass_jump() takes a global label defined later too (not a
+    weak one), and for a jump that is long for good returns the label's offset (2), from
+    the pass's predictions, which are exact in the last pass (as asm_pass_resolve() uses
+    them), and gen_disp16()/gen_disp32() write that displacement. A call of a global
+    symbol and a reference to a weak one keep their relocation.
+    Verification: jumps to global labels (backward, forward short and long, jcc, hidden,
+    function-typed, with an addend, 16-bit code) and to weak ones, calls of globals, and
+    forward long jumps to local labels: bytes and relocations the same as GNU as on both
+    arches. Not the same as GNU as: a `.weak` written after the jump (GNU as decides at the
+    end of the file and keeps the relocation; tcc has resolved the jump by then), and
+    `.type sym, @gnu_indirect_function`, which tcc's assembler ignores (an older gap; the
+    symbol is NOTYPE). 199_asm_global_jump (x86_64, i386 through build/i386/musl-tcc, and
+    gcc + GNU as: the same output; without the fix three jumps are long and five more
+    relocations stay). 188_asm_small_pcrel's "global keeps its relocation" case was a
+    `jmp`, which GNU as resolves too: it is a `call` now; 192_asm_jump_relax's jump to a
+    global is 2 bytes now. `make test` ALL TESTS PASSED; asmtest the same 6 lines. Both
+    kernels built from scratch with it (build/<arch>/linux-gj): the vmlinux .text, .rodata
+    and .init.text are byte-identical to the builds before and .data differs only in the
+    build time strings (same warnings, same objtool results); setup.bin is the same size,
+    with header.S's jump 2 bytes as with GNU as and the code after it one byte earlier.
+    devices-test with the new kernels and the existing initramfs: 18 checks, 0 failed, on
+    x86_64 and on i386. GRUB's x86_64-efi trial rebuilt from clean: all 293 modules verify,
+    and the image boots the kernel to the Autarkeia banner (first try).
