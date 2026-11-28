@@ -3,7 +3,29 @@
 #include "tld.h"
 
 typedef struct { GSym *s; char type; const char *name; } NmEnt;
-static int opt_numeric, opt_size, opt_undef_only, opt_defined_only, opt_nosort, opt_reverse, opt_extern_only;
+static int opt_numeric, opt_size, opt_undef_only, opt_defined_only, opt_nosort, opt_reverse, opt_extern_only, opt_posix;
+
+/* one symbol line: BSD ("value type name", 8 or 16 hex digits) or, with -P, POSIX as GNU nm writes it:
+   "name type value size" in unpadded hex, eight spaces for the value of an undefined symbol, no size
+   when it is 0 (GRUB's gensyminfo.sh reads -P output) */
+static void print_ent(int is64, GSym *s, int type, const char *name)
+{
+    int w = is64 ? 16 : 8;
+    if (opt_posix) {
+        printf("%s %c ", name, type);
+        if (s->shndx == SHN_UNDEF) printf("        ");
+        else {
+            printf("%llx ", (unsigned long long)s->value);
+            if (s->size) printf("%llx", (unsigned long long)s->size);
+        }
+        printf("\n");
+        return;
+    }
+    if (s->shndx == SHN_UNDEF) printf("%*s", w, "");
+    else printf("%0*llx", w, (unsigned long long)s->value);
+    if (opt_size && s->size) printf(" %0*llx", w, (unsigned long long)s->size);
+    printf(" %c %s\n", type, name);
+}
 
 static char sym_class(GElf *e, GSym *s)
 {
@@ -52,7 +74,7 @@ static void nm_file(const char *path, int multi)
     uint8_t *image = read_file(path, &size);
     GElf *e;
     NmEnt *ents;
-    int n = 0, i, width;
+    int n = 0, i;
     if (is_archive(image, size)) {
         Archive *ar = archive_read(path, image, size);
         for (i = 0; i < ar->nmembers; i++) {
@@ -71,14 +93,8 @@ static void nm_file(const char *path, int multi)
                     me_ents[k].s = s; me_ents[k].name = s->name; me_ents[k].type = sym_class(me, s); k++;
                 }
                 if (!opt_nosort) qsort(me_ents, k, sizeof *me_ents, opt_numeric ? cmp_num : cmp_name);
-                for (int j = 0; j < k; j++) {
-                    GSym *s = me_ents[j].s;
-                    int w = me->is64 ? 16 : 8;
-                    if (s->shndx == SHN_UNDEF) printf("%*s", w, "");
-                    else printf("%0*llx", w, (unsigned long long)s->value);
-                    if (opt_size && s->size) printf(" %0*llx", w, (unsigned long long)s->size);
-                    printf(" %c %s\n", me_ents[j].type, me_ents[j].name);
-                }
+                for (int j = 0; j < k; j++)
+                    print_ent(me->is64, me_ents[j].s, me_ents[j].type, me_ents[j].name);
                 free(me_ents);
             }
         }
@@ -100,14 +116,8 @@ static void nm_file(const char *path, int multi)
     }
     if (!opt_nosort) qsort(ents, n, sizeof *ents, opt_numeric ? cmp_num : cmp_name);
     if (opt_reverse) for (i = 0; i < n / 2; i++) { NmEnt t = ents[i]; ents[i] = ents[n - 1 - i]; ents[n - 1 - i] = t; }
-    width = e->is64 ? 16 : 8;
-    for (i = 0; i < n; i++) {
-        GSym *s = ents[i].s;
-        if (s->shndx == SHN_UNDEF) printf("%*s", width, "");
-        else printf("%0*llx", width, (unsigned long long)s->value);
-        if (opt_size && s->size) printf(" %0*llx", width, (unsigned long long)s->size);
-        printf(" %c %s\n", ents[i].type, ents[i].name);
-    }
+    for (i = 0; i < n; i++)
+        print_ent(e->is64, ents[i].s, ents[i].type, ents[i].name);
     free(ents);
 }
 
@@ -125,6 +135,7 @@ int nm_main(int argc, char **argv)
         else if (!strcmp(a, "-p") || !strcmp(a, "--no-sort")) opt_nosort = 1;
         else if (!strcmp(a, "-r") || !strcmp(a, "--reverse-sort")) opt_reverse = 1;
         else if (!strcmp(a, "-g") || !strcmp(a, "--extern-only")) opt_extern_only = 1;
+        else if (!strcmp(a, "-P") || !strcmp(a, "--portability") || !strcmp(a, "--format=posix") || !strcmp(a, "-fposix")) opt_posix = 1;
         else if (!strcmp(a, "--version") || !strcmp(a, "-V")) { printf("GNU nm (tld) 2.47\n"); return 0; }
         else if (a[1] != '-' && a[1]) {
             /* combined short options like -nS */
@@ -137,6 +148,7 @@ int nm_main(int argc, char **argv)
                 case 'r': opt_reverse = 1; break;
                 case 'g': opt_extern_only = 1; break;
                 case 'U': opt_defined_only = 1; break;
+                case 'P': opt_posix = 1; break;
                 default: fatal("unknown option -%c", *c);
                 }
             }

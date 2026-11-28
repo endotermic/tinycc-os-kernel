@@ -113,6 +113,9 @@ static struct {
     PArr lib_dirs, libs;
     int noexecstack;
     int has_version_script;
+    /* -Ttext/-Tdata/-Tbss/-Ttext-segment addresses (NULL: none), -N: for the default script */
+    char *ttext, *tdata, *tbss, *ttext_segment;
+    int omagic;
     /* symbol table */
     Symbol **symtab; int nsyms, symcap;
     PArr symlist;           /* Symbol* in creation order */
@@ -2248,17 +2251,29 @@ static Script *default_script_relocatable(void)
 
 static Script *default_script_exec(void)
 {
-    /* a small GNU-like default for executables without -T */
-    const char *text =
+    /* a small GNU-like default for executables without -T: GNU ld's symbols (__executable_start,
+       etext, _edata, __bss_start, _end, ...), -Ttext/-Tdata/-Tbss as the sections' addresses,
+       -Ttext-segment as the start, and -N (no page alignment of the data); GRUB links its
+       kernel and boot images with "-N -Ttext ADDR" and refers to _edata, __bss_start, _end */
+    char text[2048];
+    const char *base = L.ttext_segment ? L.ttext_segment : L.is64 ? "0x400000" : "0x08048000";
+    snprintf(text, sizeof text,
         "SECTIONS {\n"
-        " . = SEGMENT_START(\"text-segment\", 0x400000) + SIZEOF_HEADERS;\n"
-        " .text : { *(.text .text.*) }\n"
+        " PROVIDE (__executable_start = SEGMENT_START(\"text-segment\", %s));\n"
+        " . = SEGMENT_START(\"text-segment\", %s) + SIZEOF_HEADERS;\n"
+        " .text %s : { *(.text .text.*) }\n"
+        " PROVIDE (__etext = .); PROVIDE (_etext = .); PROVIDE (etext = .);\n"
         " .rodata : { *(.rodata .rodata.* .data.ro) }\n"
-        " . = ALIGN(CONSTANT(MAXPAGESIZE));\n"
-        " .data : { *(.data .data.*) }\n"
-        " .bss : { *(.bss .bss.*) *(COMMON) }\n"
+        " %s\n"
+        " .data %s : { *(.data .data.*) }\n"
+        " _edata = .; PROVIDE (edata = .);\n"
+        " .bss %s : { __bss_start = .; *(.bss .bss.*) *(COMMON) }\n"
+        " . = ALIGN(%d);\n"
+        " _end = .; PROVIDE (end = .);\n"
         " .comment 0 : { *(.comment) }\n"
-        "}\n";
+        "}\n",
+        base, base, L.ttext ? L.ttext : "", L.omagic ? "" : ". = ALIGN(CONSTANT(MAXPAGESIZE));",
+        L.tdata ? L.tdata : "", L.tbss ? L.tbss : "", L.is64 ? 8 : 4);
     char path[] = "/tmp/tld-default-XXXXXX";
     int fd = mkstemp(path);
     FILE *f;
@@ -2289,7 +2304,12 @@ int ld_main(int argc, char **argv)
         if (a[0] != '-' || !strcmp(a, "-")) { parr_add(&inputs, a); parr_add(&input_whole, (void *)(intptr_t)whole); continue; }
         if ((val = strchr(a, '='))) { *val++ = 0; }
         if (!strcmp(a, "-o")) L.output = ARG();
-        else if (!strcmp(a, "-m")) { char *m = ARG(); if (!strcmp(m, "elf_x86_64")) { L.machine = EM_X86_64; L.is64 = 1; L.maxpage = 0x1000; } else if (!strcmp(m, "elf_i386")) { L.machine = EM_386; L.is64 = 0; L.maxpage = 0x1000; } else fatal("unsupported emulation %s", m); }
+        else if (!strcmp(a, "-m") || (a[1] == 'm' && !strncmp(a + 2, "elf", 3))) { char *m = a[2] ? a + 2 : ARG(); /* -m EMU, -mEMU */ if (!strcmp(m, "elf_x86_64")) { L.machine = EM_X86_64; L.is64 = 1; L.maxpage = 0x1000; } else if (!strcmp(m, "elf_i386")) { L.machine = EM_386; L.is64 = 0; L.maxpage = 0x1000; } else fatal("unsupported emulation %s", m); }
+        else if (!strcmp(a, "-Ttext")) L.ttext = ARG();
+        else if (!strcmp(a, "-Tdata")) L.tdata = ARG();
+        else if (!strcmp(a, "-Tbss")) L.tbss = ARG();
+        else if (!strcmp(a, "-Ttext-segment")) L.ttext_segment = ARG();
+        else if (!strcmp(a, "-N") || !strcmp(a, "--omagic")) L.omagic = 1;
         else if (!strcmp(a, "-T") || !strcmp(a, "--script") || !strcmp(a, "-dT") || !strcmp(a, "--default-script")) parr_add(&L.script_files, ARG());
         else if (!strncmp(a, "-T", 2) && a[2]) parr_add(&L.script_files, a + 2);
         else if (!strcmp(a, "-r") || !strcmp(a, "--relocatable") || !strcmp(a, "-i")) L.relocatable = 1;
@@ -2311,7 +2331,7 @@ int ld_main(int argc, char **argv)
         else if (!strcmp(a, "--end-group") || !strcmp(a, "-)")) { group_depth--; parr_add(&inputs, "--end-group"); parr_add(&input_whole, 0); }
         else if (!strcmp(a, "--strip-debug") || !strcmp(a, "-S")) L.strip_debug = 1;
         else if (!strcmp(a, "--strip-all") || !strcmp(a, "-s")) L.strip_all = 1;
-        else if (!strcmp(a, "--build-id")) L.build_id = 1;
+        else if (!strcmp(a, "--build-id")) L.build_id = !(val && !strcmp(val, "none")); /* --build-id=none: none */
         else if (!strcmp(a, "--orphan-handling")) { char *v = ARG(); L.orphan_warn = !strcmp(v, "warn") || !strcmp(v, "error"); }
         else if (!strcmp(a, "--no-warn-rwx-segments") || !strcmp(a, "--warn-rwx-segments") || !strcmp(a, "--no-ld-generated-unwind-info") ||
                  !strcmp(a, "--no-dynamic-linker") || !strcmp(a, "--eh-frame-hdr") || !strcmp(a, "--hash-style") || !strcmp(a, "--gc-sections") ||

@@ -290,7 +290,7 @@ assembler), 149 (the code mode restored for each assembler pass), 150 (`(%base, 
 on OVMF and boots the system: it reads grub.cfg from a FAT partition and loads the x86_64 kernel
 and initramfs, which come up to the Autarkeia banner. Since fix 152 the i386-pc boot sector
 sources assemble too: boot.S and diskboot.S give 512-byte images byte-identical to GNU as's
-(linked by GNU ld at 0x7c00, since tld has no `-Ttext` yet). Since fix 153 (`-S`) tcc makes the
+(linked at 0x7c00 by GNU ld and, since tld has `-Ttext`, by tld: the same images). Since fix 153 (`-S`) tcc makes the
 i386-pc rs_decoder.h, and startup_raw.S assembles with it #included; its decoder part links
 byte-identical to gcc + GNU as. Since fix 154 tcc has `-mrtd` and GCC's reading of `cdecl`
 (caller pops, registers kept), the i386-pc calling convention. Since fix 155 tcc has
@@ -299,13 +299,14 @@ visibility pragma) and the image still boots. Since fix 156 (`_Pragma`, GCC's in
 macros) and tld's `strip --strip-unneeded` the wrapper's predefines, `-D_Pragma(x)=` and the
 `.stab` removal are gone; GRUB still needs `-D__GNUC__=15 -D__GNUC_MINOR__=3` in its
 TARGET_CC (its headers require gcc 5.1 or clang 8 by version macro), as the kernel's tcc-kcc
-passes it. The i386-pc target as a whole was
+passes it. Since tld has `-Ttext`/`-N` with GNU ld's default symbols, `strip -o`,
+`objcopy --add-section`, `nm -P`, `-mEMU` and `--build-id=none`, the trial's binutils shims
+are plain calls of tld and its compiler wrapper passes the link options to tld as they are. The i386-pc target as a whole was
 not built again. GRUB's host tools were still built by gcc, and the trial needed workarounds for
 these open gaps:
 
 | Gap | Where | Effect on GRUB |
 |---|---|---|
-| no `-Ttext`, no `__bss_start`/`_edata`/`_end`; strip without `-o`; objcopy without `--add-section`; nm without `-P` | tld | link and module packaging |
 | a segment override equal to the default segment is kept (`%ds:(%si)`), GNU as drops it | tcc assembler | one byte longer, the same effect (relocator16.S) |
 | `(,%esi,4)` without a displacement rejected (`0(,%esi,4)` works) | tcc assembler | none seen in GRUB yet |
 | a jump to a global label of the same section stays long with its relocation; GNU as (without `-mshared`) resolves and shortens it | tcc assembler | none seen in GRUB yet (the kernel's setup header.S: one byte) |

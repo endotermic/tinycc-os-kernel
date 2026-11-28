@@ -1,13 +1,15 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* objcopy: the subset Kbuild uses (-O binary, -j, -R/--remove-section, -S, --strip-debug, --prefix-symbols,
    --set-section-flags, -w --strip-unneeded-symbol, plain copy), and --strip-unneeded (GRUB's modules: the
-   debug sections, also tcc's .stab, and the local symbols no relocation needs). */
+   debug sections, also tcc's .stab, and the local symbols no relocation needs), -K, strip -o OUT and
+   --add-section NAME=FILE. */
 #include "tld.h"
 #include <errno.h>
 #include <unistd.h>
 #include <sys/stat.h>
 
-static PArr remove_pats, keep_only, flag_sets, strip_sym_pats, redefines, strip_keep;
+static PArr remove_pats, keep_only, flag_sets, strip_sym_pats, redefines, strip_keep, add_secs;
+static const char *out_file;
 static int out_binary, strip_all, strip_debug, strip_unneeded, wildcard;
 static const char *prefix_symbols;
 
@@ -119,7 +121,7 @@ static void copy_elf(GElf *e, const char *out)
     for (i = 1; i < e->nsecs; i++)
         if (newidx[i] == 0)
             newidx[i] = n++;
-    ws = xcalloc(n + 1, sizeof *ws);
+    ws = xcalloc(n + add_secs.n + 1, sizeof *ws);
     /* symbol table rewrite */
     if (e->symtab_idx >= 0 && newidx[e->symtab_idx] > 0) {
         int keep_count = 0;
@@ -213,6 +215,20 @@ static void copy_elf(GElf *e, const char *out)
         }
     }
     (void)symtab_new; (void)strtab_new;
+    /* --add-section NAME=FILE: a section with FILE's contents, PROGBITS without flags, after the
+       others, as GNU objcopy adds it (GRUB's .modname and .moddeps) */
+    {
+        char *spec;
+        PARR_FOREACH(char *, spec, add_secs) {
+            char *eq = strchr(spec, '=');
+            size_t size;
+            WSec *x = &ws[n++];
+            if (!eq || eq == spec) fatal("--add-section %s: NAME=FILE expected", spec);
+            x->name = xstrndup(spec, eq - spec);
+            x->data = read_file(eq + 1, &size);
+            x->size = size; x->type = SHT_PROGBITS; x->addralign = 1;
+        }
+    }
     /* file layout: keep the original offsets of sections with contents (program headers rely on them);
        rebuilt sections (.symtab/.strtab) go after the last original one */
     {
@@ -272,6 +288,8 @@ int objcopy_main(int argc, char **argv)
         else if (!strcmp(a, "-g") || !strcmp(a, "--strip-debug")) strip_debug = 1;
         else if (!strcmp(a, "--strip-unneeded")) strip_unneeded = 1;
         else if (!strcmp(a, "-K") || !strcmp(a, "--keep-symbol")) parr_add(&strip_keep, ARG());
+        else if (!strcmp(a, "-o")) out_file = ARG(); /* strip -o OUT IN */
+        else if (!strcmp(a, "--add-section")) parr_add(&add_secs, ARG());
         else if (!strcmp(a, "-w") || !strcmp(a, "--wildcard")) wildcard = 1;
         else if (!strcmp(a, "--strip-unneeded-symbol") || !strcmp(a, "--strip-symbol") || !strcmp(a, "-N")) parr_add(&strip_sym_pats, ARG());
         else if (!strcmp(a, "--set-section-flags")) parr_add(&flag_sets, ARG());
@@ -283,7 +301,7 @@ int objcopy_main(int argc, char **argv)
 #undef ARG
     }
     if (files.n < 1) fatal("usage: objcopy [options] in [out]");
-    in = files.p[0]; out = files.n > 1 ? files.p[1] : NULL;
+    in = files.p[0]; out = files.n > 1 ? files.p[1] : out_file;
     e = gelf_open(in);
     if (out_binary) {
         write_binary(e, out ? out : in);
