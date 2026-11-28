@@ -301,18 +301,19 @@ macros) and tld's `strip --strip-unneeded` the wrapper's predefines, `-D_Pragma(
 TARGET_CC (its headers require gcc 5.1 or clang 8 by version macro), as the kernel's tcc-kcc
 passes it. Since tld has `-Ttext`/`-N` with GNU ld's default symbols, `strip -o`,
 `objcopy --add-section`, `nm -P`, `-mEMU` and `--build-id=none`, the trial's binutils shims
-are plain calls of tld and its compiler wrapper passes the link options to tld as they are. The i386-pc target as a whole was
+are plain calls of tld and its compiler wrapper passes the link options to tld as they are. Since fix 157 a segment
+override equal to the default segment (relocator16.S `%ds:(%si)`) is left out, as GNU as does. The i386-pc target as a whole was
 not built again. GRUB's host tools were still built by gcc, and the trial needed workarounds for
 these open gaps:
 
 | Gap | Where | Effect on GRUB |
 |---|---|---|
-| a segment override equal to the default segment is kept (`%ds:(%si)`), GNU as drops it | tcc assembler | one byte longer, the same effect (relocator16.S) |
 | `(,%esi,4)` without a displacement rejected (`0(,%esi,4)` works) | tcc assembler | none seen in GRUB yet |
 | a jump to a global label of the same section stays long with its relocation; GNU as (without `-mshared`) resolves and shortens it | tcc assembler | none seen in GRUB yet (the kernel's setup header.S: one byte) |
 | `lodsb` with explicit operands (`lodsb (%si), %al`) rejected, plain `lodsb` works | tcc assembler | i386-pc cdboot.S and lnxboot.S |
 | `shl`/`shr`/`sar` by 1 in 3 bytes (`c1 /4 01`), GNU as uses the 2-byte `d1 /4` | tcc assembler | one byte longer, the same effect (i386-pc startup_raw.S) |
 | with `-mcmodel=large` an inline asm memory operand (`"m"`) of a global prints as `sym(%rip)` (PC32) | tcc | none in GRUB's modules (all verify) |
+| a plain number before `(%rip)` is encoded 4 less (`lea (%rip), %rax` gives `-4(%rip)`), GNU as keeps the number | tcc assembler | none in GRUB (the kernel's UML stub has `lea 0(%rip)`; UML is not built) |
 | `asorti` | host awk (no gawk) | genmoddep.awk |
 
 ## Open questions

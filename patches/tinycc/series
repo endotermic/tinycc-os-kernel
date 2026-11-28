@@ -187,3 +187,5 @@ compatibility/0185-x86_64-mcmodel-large-a-symbol-that-may-be-defined-el.patch
 compatibility/0186-tests-195_x86_64_mcmodel_large-the-case-of-the-previ.patch
 compatibility/0187-_Pragma-with-whitespace-before-its-parenthesis-tcc-E.patch
 compatibility/0188-tests-196_pragma_predefs-the-case-of-the-previous-co.patch
+compatibility/0189-a-segment-override-equal-to-the-default-segment-of-t.patch
+compatibility/0190-tests-197_asm_seg_default-the-case-of-the-previous-c.patch

@@ -97,6 +97,7 @@ that work, so one patch may hold several entries and one entry may span two patc
 | | | | | 154 | tinycc 0183 |
 | | | | | 155 | tinycc 0185 |
 | | | | | 156 | tinycc 0187 |
+| | | | | 157 | tinycc 0189 |
 
 Tests: tinycc 0083-0091, 0100 and 0105 (see "Tests" below; 0106, 0108 and 0109 carry their
 cases too); 0101 is the asm opcodes of the drivers build (AES-NI, PCLMULQDQ, movntdqa; no fix number,
@@ -184,6 +185,7 @@ both musl guests print ALL TESTS PASSED with them (2026-10-23).
 | `tests/tests2/191_asm_addr16.c` | i386, x86_64 (compiled with `-c`, compares its own bytes with GNU as; an assembler error without the fix) | 151 |
 | `tests/tests2/192_asm_jump_relax.c` | i386, x86_64 (the sizes are label differences, the code runs; "attempt to .org backwards" without the fix) | 152 |
 | `tests/tests2/196_pragma_predefs.c` | i386, x86_64 (run, assembled with `-x assembler-with-cpp`, and the `#pragma` lines of its `-E` output; it does not compile without the fix) | 156 |
+| `tests/tests2/197_asm_seg_default.c` | i386, x86_64 (the bytes of 16- and 32-bit instructions with segment overrides, the same as GNU as's; on x86_64 also 64-bit code against GNU as's bytes) | 157 |
 | `tests/tests2/195_x86_64_mcmodel_large.c` | x86_64 (compiled with `-mcmodel=large -c`, reads its own object: only R_X86_64_64 against the globals, then runs; GOTPCREL and PC32 without the fix) | 155 |
 | `tests/tests2/194_i386_mrtd.c` | i386 (run with `-mrtd -mregparm=3`; assembly callees and callers in GCC's convention, the stack pointer checked around each call; wrong values and a moved stack pointer without the fix) | 154 |
 | `tests/tests2/193_asm_output.c` | i386, x86_64 (compiled with `-S`, run from its .s, then the asm text of the comment printed; only that text without the fix) | 153 |
@@ -3884,3 +3886,31 @@ then corrupted memory.
     boot found the trial's strip shim dropping `-K`: with tld's real `--strip-unneeded`
     the static grub_mod_init/grub_mod_fini went and GRUB stopped at "grub rescue>"; the
     shim passes `-K` on now.
+
+157. 2026-11-28, COMMITTED (patches/tinycc/compatibility/0189, test 0190 =
+    tests2/197_asm_seg_default), `i386-asm.c` (asm_opcode()). Problem: a segment override
+    equal to the segment the memory operand uses anyway was kept, where GNU as leaves it
+    out: GRUB's relocator16.S `movb %ds:(%si), %dl` (three such lines) came out one byte
+    longer each, with the same effect. Fix: before the prefix is written, the default
+    segment of the memory operand is worked out as GNU as does it: %ss for a base of %bp
+    (16-bit addresses: `(%bp)`, `(%bp,%si)`, `(%bp,%di)`), %ebp/%rbp or %esp/%rsp, %ds for
+    every other base, an index alone, an absolute address and %rip; %r12 and %r13 take %ds
+    (GNU as keeps `%ss:(%r12)`). An override equal to it is left out. lea loses its override
+    in every case (GNU as drops it with "segment override on `lea' is ineffectual"; tcc
+    does not warn, as -Werror would make that an error). A segment register written as a
+    prefix of its own (`ds; mov (%eax), %eax`) is kept, as with GNU as.
+    Verification: 52 instructions with overrides (16-, 32- and 64-bit code: each base,
+    index alone, absolute, %rip, the moffs forms, lea, call/jmp indirect, cs/es/fs kept,
+    explicit `ds;`/`ss;` prefixes) assemble byte-identical to GNU as with the x86_64 and the
+    i386 tcc; 197_asm_seg_default (x86_64, and i386 through build/i386/musl-tcc) gives the
+    same output, and without the fix 25 of its lines differ and the 64-bit check fails;
+    `make test` ALL TESTS PASSED; asmtest the same 6 lines. The kernel is not affected:
+    its only %ds/%ss overrides (entry_32.S `%ss:-4(%eax)`, head_32.S `%ss:early_recursion_flag`)
+    are not the default segment of their operand and stay, and it has no lea with an
+    override. GRUB's x86_64-efi trial rebuilt from clean: relocator16.S's three lines lose
+    the 0x3e prefix (the alignment after them keeps .text at 0x19f bytes), all 293 modules
+    verify, and the image boots the kernel to the Autarkeia banner (first try).
+    Found on the way, not fixed (a row of the GRUB table in docs/INSTALLER.md): a plain
+    number before `(%rip)` is encoded 4 less (`lea (%rip), %rax` and `lea 0(%rip), %rax`
+    give `-4(%rip)`, `8(%rip)` gives 4); symbols and labels are right. Nothing built uses
+    it (the kernel's UML stub has `lea 0(%rip)`; UML is not built).
