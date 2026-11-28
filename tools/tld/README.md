@@ -8,7 +8,7 @@ after the compiler:
 |---|---|
 | `ld` (also when the binary is called `tld`) | static linker for ELF64 x86-64 and ELF32 i386 relocatable inputs, GNU linker scripts (the subset in the kernel's `vmlinux.lds`, `setup.ld`, `realmode.lds`, `compressed/vmlinux.lds`, `vdso64.lds`), `-r`, `--emit-relocs`, `-shared` with VERSION scripts (the vDSO), `-pie` as a static link that refuses run-time relocations |
 | `nm` | default, `-n`, `-S`, `-u`, `-g`, `-p`, `-r`, archives; GNU symbol classes and output format |
-| `objcopy` / `strip` | `-O binary` (with `-R`, `-j`, `-S`), ELF→ELF copy with `-R/--remove-section=glob` (incl. `!glob`), `-S`, `--strip-debug`, `--set-section-flags SEC=…`, `-w --strip-unneeded-symbol=glob`, in-place operation |
+| `objcopy` / `strip` | `-O binary` (with `-R`, `-j`, `-S`), ELF→ELF copy with `-R/--remove-section=glob` (incl. `!glob`), `-S`, `--strip-debug`, `--strip-unneeded` (the debug sections, tcc's `.stab` included, and the local symbols no relocation uses; GRUB's modules), `-K/--keep-symbol`, `--set-section-flags SEC=…`, `-w --strip-unneeded-symbol=glob`, in-place operation; a relocation section goes with the section it relocates |
 | `readelf` | `-r` / `-rW` (relocations), GNU-like output; everything else is unimplemented |
 | `ar` | `c r q s S T D P t x`; thin archives byte-identical to GNU ar's deterministic output (member names relative to the archive directory, like bfd) |
 

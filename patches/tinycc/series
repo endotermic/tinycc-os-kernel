@@ -185,3 +185,5 @@ compatibility/0183-i386-mrtd-the-callee-pops-its-stack-arguments-unless.patch
 compatibility/0184-tests-194_i386_mrtd-the-case-of-the-previous-commit.patch
 compatibility/0185-x86_64-mcmodel-large-a-symbol-that-may-be-defined-el.patch
 compatibility/0186-tests-195_x86_64_mcmodel_large-the-case-of-the-previ.patch
+compatibility/0187-_Pragma-with-whitespace-before-its-parenthesis-tcc-E.patch
+compatibility/0188-tests-196_pragma_predefs-the-case-of-the-previous-co.patch

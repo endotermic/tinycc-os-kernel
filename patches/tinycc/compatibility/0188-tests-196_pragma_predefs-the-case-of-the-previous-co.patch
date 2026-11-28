@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Sat, 28 Nov 2026 17:16:14 +0200
+Subject: [PATCH] tests: 196_pragma_predefs, the case of the previous commit
+
+---
+ tests/tests2/196_pragma_predefs.c      | 70 ++++++++++++++++++++++++++
+ tests/tests2/196_pragma_predefs.expect |  5 ++
+ tests/tests2/Makefile                  |  3 ++
+ 3 files changed, 78 insertions(+)
+ create mode 100644 tests/tests2/196_pragma_predefs.c
+ create mode 100644 tests/tests2/196_pragma_predefs.expect
+
+diff --git a/tests/tests2/196_pragma_predefs.c b/tests/tests2/196_pragma_predefs.c
+new file mode 100644
+index 0000000..4628a16
+--- /dev/null
++++ b/tests/tests2/196_pragma_predefs.c
+@@ -0,0 +1,70 @@
++/* i386, x86_64 (tinycc-os-kernel fix 156): GRUB's build without its tcc
++   workarounds.  (1) _Pragma with a space before the parenthesis, also with
++   -E, which now writes the "#pragma ..." line as GCC does (tcc stopped with
++   "'(' expected"), and in a preprocessed assembler file, where it reached the
++   assembler ("bad expression syntax"): GRUB's config.h has
++   _Pragma ("GCC diagnostic ignored \"-Wtype-limits\"").  (2) GCC's integer
++   type macros for Linux (GRUB's config.h: "typedef __INT_FAST32_TYPE__
++   int_fast32_t;"), checked against the sizes and limits they describe.
++   The Makefile runs this file, assembles it (-x assembler-with-cpp) and
++   prints the pragma lines of its -E output. */
++#define DIAG_PUSH _Pragma ("GCC diagnostic push")
++_Pragma ("GCC diagnostic ignored \"-Wtype-limits\"")
++
++#ifdef __ASSEMBLER__
++    .text
++DIAG_PUSH
++    .globl asm_after_pragma
++asm_after_pragma:
++    ret
++#else
++#include <stdio.h>
++
++DIAG_PUSH
++typedef __INT_FAST32_TYPE__ int_fast32_t;   /* GRUB's config.h */
++typedef __UINT_FAST32_TYPE__ uint_fast32_t;
++_Pragma("GCC diagnostic pop")
++
++static int bad;
++#define CHECK(name, cond) do { if (!(cond)) printf("WRONG: %s\n", name), bad++; } while (0)
++#define SIGNED(t) ((t)-1 < 0)
++
++int main(void)
++{
++    int_fast32_t f = -1;
++    CHECK("int_fast32_t", f < 0 && sizeof f >= 4);
++    CHECK("uint_fast32_t", (uint_fast32_t)-1 > 0);
++    CHECK("exact types", sizeof(__INT8_TYPE__) == 1 && sizeof(__INT16_TYPE__) == 2
++          && sizeof(__INT32_TYPE__) == 4 && sizeof(__INT64_TYPE__) == 8
++          && sizeof(__UINT8_TYPE__) == 1 && sizeof(__UINT16_TYPE__) == 2
++          && sizeof(__UINT32_TYPE__) == 4 && sizeof(__UINT64_TYPE__) == 8);
++    CHECK("signedness", SIGNED(__INT8_TYPE__) && !SIGNED(__UINT8_TYPE__)
++          && SIGNED(__INT_LEAST16_TYPE__) && !SIGNED(__UINT_LEAST64_TYPE__)
++          && SIGNED(__INT_FAST64_TYPE__) && !SIGNED(__UINT_FAST16_TYPE__)
++          && SIGNED(__INTMAX_TYPE__) && !SIGNED(__UINTMAX_TYPE__)
++          && SIGNED(__SIG_ATOMIC_TYPE__) && !SIGNED(__CHAR16_TYPE__) && !SIGNED(__CHAR32_TYPE__));
++    CHECK("least types", sizeof(__INT_LEAST8_TYPE__) == 1 && sizeof(__INT_LEAST16_TYPE__) == 2
++          && sizeof(__INT_LEAST32_TYPE__) == 4 && sizeof(__INT_LEAST64_TYPE__) == 8);
++    CHECK("fast types", sizeof(__INT_FAST8_TYPE__) == 1 && sizeof(__INT_FAST16_TYPE__) == sizeof(void *)
++          && sizeof(__INT_FAST32_TYPE__) == sizeof(void *) && sizeof(__INT_FAST64_TYPE__) == 8);
++    CHECK("max values", __INT8_MAX__ == 127 && __UINT16_MAX__ == 65535
++          && __INT32_MAX__ == 2147483647 && __UINT32_MAX__ == 4294967295U
++          && __INT64_MAX__ == 9223372036854775807LL && __UINT64_MAX__ + 1 == 0
++          && __INTMAX_MAX__ == __INT64_MAX__ && __SIZE_MAX__ == (__SIZE_TYPE__)-1
++          && __PTRDIFF_MAX__ == __INTPTR_MAX__ && __UINTPTR_MAX__ == (__UINTPTR_TYPE__)-1
++          && __INT_FAST16_MAX__ == (__INT_FAST16_TYPE__)((__UINT_FAST16_TYPE__)-1 >> 1));
++    CHECK("min values", __WCHAR_MIN__ == -__WCHAR_MAX__ - 1 && __WINT_MIN__ == 0
++          && __SIG_ATOMIC_MIN__ == -__SIG_ATOMIC_MAX__ - 1);
++    CHECK("constants", sizeof(__INT64_C(1)) == 8 && sizeof(__UINT64_C(1)) == 8
++          && __UINT32_C(0) - 1 > 0 && sizeof(__INTMAX_C(1)) == 8);
++    CHECK("widths", __SCHAR_WIDTH__ == 8 && __SHRT_WIDTH__ == 16 && __INT_WIDTH__ == 32
++          && __LONG_WIDTH__ == 8 * sizeof(long) && __SIZE_WIDTH__ == 8 * sizeof(__SIZE_TYPE__)
++          && __INT_FAST32_WIDTH__ == 8 * sizeof(__INT_FAST32_TYPE__) && __INTMAX_WIDTH__ == 64);
++    CHECK("sizeofs", __SIZEOF_SHORT__ == sizeof(short) && __SIZEOF_FLOAT__ == sizeof(float)
++          && __SIZEOF_DOUBLE__ == sizeof(double) && __SIZEOF_LONG_DOUBLE__ == sizeof(long double)
++          && __SIZEOF_SIZE_T__ == sizeof(__SIZE_TYPE__) && __SIZEOF_WCHAR_T__ == sizeof(__WCHAR_TYPE__)
++          && __SIZEOF_WINT_T__ == sizeof(__WINT_TYPE__) && __SIZEOF_PTRDIFF_T__ == sizeof(__PTRDIFF_TYPE__));
++    printf("%d wrong\n", bad);
++    return 0;
++}
++#endif
+diff --git a/tests/tests2/196_pragma_predefs.expect b/tests/tests2/196_pragma_predefs.expect
+new file mode 100644
+index 0000000..0078dac
+--- /dev/null
++++ b/tests/tests2/196_pragma_predefs.expect
+@@ -0,0 +1,5 @@
++0 wrong
++assembled
++#pragma GCC diagnostic ignored "-Wtype-limits"
++#pragma GCC diagnostic push
++#pragma GCC diagnostic pop
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index a21edad..1958d1c 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -31,6 +31,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 190_asm_base_scale.test # x86 asm
+  SKIP += 191_asm_addr16.test # x86 asm, ELF objects
+  SKIP += 192_asm_jump_relax.test # x86 asm
++ SKIP += 196_pragma_predefs.test # x86 asm, Linux predefines
+  SKIP += 193_asm_output.test # x86 -S output
+ endif
+ ifeq ($(CONFIG_backtrace),no)
+@@ -203,6 +204,8 @@ endif
+ 194_i386_mrtd.test: GEN = $(GEN-TCC)
+ 195_x86_64_mcmodel_large.test: T1 = ( $(TCC) -mcmodel=large -c $1 -o $*.o && $(TCC) -mcmodel=large -run $1 $*.o && rm -f $*.o )
+ 195_x86_64_mcmodel_large.test: GEN = $(GEN-TCC)
++196_pragma_predefs.test: T1 = ( $(TCC) -run $1 && $(TCC) -x assembler-with-cpp -c $1 -o $*.o && echo assembled && $(TCC) -E -P $1 | grep '^\#pragma' && rm -f $*.o )
++196_pragma_predefs.test: GEN = $(GEN-TCC)
+ # the asm test reads its own object: compiled with -c first
+ 188_asm_small_pcrel.test: T1 = ( $(TCC) -c $1 -o $*.o && $(TCC) -run $1 $*.o && rm -f $*.o )
+ 188_asm_small_pcrel.test: GEN = $(GEN-TCC)

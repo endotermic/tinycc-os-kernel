@@ -96,6 +96,7 @@ that work, so one patch may hold several entries and one entry may span two patc
 | | | | | 153 | tinycc 0181 |
 | | | | | 154 | tinycc 0183 |
 | | | | | 155 | tinycc 0185 |
+| | | | | 156 | tinycc 0187 |
 
 Tests: tinycc 0083-0091, 0100 and 0105 (see "Tests" below; 0106, 0108 and 0109 carry their
 cases too); 0101 is the asm opcodes of the drivers build (AES-NI, PCLMULQDQ, movntdqa; no fix number,
@@ -182,6 +183,7 @@ both musl guests print ALL TESTS PASSED with them (2026-10-23).
 | `tests/tests2/190_asm_base_scale.c` | i386, x86_64 (an assembler error without the fix) | 150 |
 | `tests/tests2/191_asm_addr16.c` | i386, x86_64 (compiled with `-c`, compares its own bytes with GNU as; an assembler error without the fix) | 151 |
 | `tests/tests2/192_asm_jump_relax.c` | i386, x86_64 (the sizes are label differences, the code runs; "attempt to .org backwards" without the fix) | 152 |
+| `tests/tests2/196_pragma_predefs.c` | i386, x86_64 (run, assembled with `-x assembler-with-cpp`, and the `#pragma` lines of its `-E` output; it does not compile without the fix) | 156 |
 | `tests/tests2/195_x86_64_mcmodel_large.c` | x86_64 (compiled with `-mcmodel=large -c`, reads its own object: only R_X86_64_64 against the globals, then runs; GOTPCREL and PC32 without the fix) | 155 |
 | `tests/tests2/194_i386_mrtd.c` | i386 (run with `-mrtd -mregparm=3`; assembly callees and callers in GCC's convention, the stack pointer checked around each call; wrong values and a moved stack pointer without the fix) | 154 |
 | `tests/tests2/193_asm_output.c` | i386, x86_64 (compiled with `-S`, run from its .s, then the asm text of the comment printed; only that text without the fix) | 153 |
@@ -3831,3 +3833,54 @@ then corrupted memory.
     image boots the x86_64 kernel and initramfs on OVMF to the Autarkeia banner. The
     kernel uses `-mcmodel=kernel` (and `small` in the decompressor and EFI stub), so it
     is not affected.
+
+156. 2026-11-28, COMMITTED (patches/tinycc/compatibility/0187, test 0188 =
+    tests2/196_pragma_predefs), `tccpp.c` (pragma_next(), pragma_operator(), next()),
+    `include/tccdefs.h`; and tld (tools/tld/objcopy.c, a repository change). Problem: GRUB's
+    build needed three workarounds in the trial's compiler wrapper. (1) `_Pragma`: tcc -E
+    stopped with "'(' expected" at GRUB's config.h `_Pragma ("GCC diagnostic ignored
+    \"-Wtype-limits\"")` (in -E mode whitespace is a token, and the space before the
+    parenthesis was not skipped), and in a preprocessed assembler file (boot.S includes
+    config.h) `_Pragma` was not handled at all and reached the assembler ("bad expression
+    syntax"); the wrapper passed `-D_Pragma(x)=` with -E. (2) GCC's integer type macros:
+    config.h has `typedef __INT_FAST32_TYPE__ int_fast32_t;` (516 errors without the
+    wrapper's `-D__INT_FAST32_TYPE__=int ...`); tcc defined only `__INT32_TYPE__`,
+    `__INT64_TYPE__`, `__INTPTR_TYPE__`/`__UINTPTR_TYPE__` of that family. (3) `.stab` from
+    `-g`: GRUB compiles with `-g` and strips its modules with `strip --strip-unneeded -K
+    grub_mod_init ...`; tld's strip accepted `--strip-unneeded` and ignored it, so tcc's
+    `.stab` (and any `.debug_*`) stayed, and a shim removed them by name. Fix: (1)
+    pragma_operator() skips whitespace tokens, takes the raw string form of -E (quotes off,
+    `\"` and `\\` unescaped) and with -E writes `#pragma <text>` on a line of its own, as
+    GCC does; next() handles `_Pragma` in assembler files too. (2) tccdefs.h defines the
+    rest of GCC's family for Linux targets: the exact-width, least and fast types, intmax,
+    sig_atomic, char16/char32, their `_MAX__`, `_MIN__`, `_WIDTH__` and `_C()` macros and the
+    missing `__SIZEOF_*__` (not `__SIZEOF_FLOAT80__`/`__SIZEOF_FLOAT128__`: tcc has no such
+    types), with GCC's values for LP64 (fast16/32 = long) and ILP32 (= int); other systems
+    differ (FreeBSD's fast types are int on 64-bit too) and are left as they were. (3) tld
+    strip `--strip-unneeded` removes the debug sections (`.stab*` included) and the local
+    symbols that no remaining relocation uses (section symbols stay), `-K/--keep-symbol`
+    keeps a symbol, and a relocation section now goes with the section it relocates
+    (`.rela.stab`; before, it stayed with sh_info 0, also after `--strip-debug`). Not
+    changed: `__GNUC__`. GRUB stops without it (safemath.h: "gcc 5.1 or newer or clang
+    8.0 or newer is required"), but tcc does not claim to be GCC by default: every
+    userland build would read its headers differently. GRUB's build passes
+    `-D__GNUC__=15 -D__GNUC_MINOR__=3`, as the kernel's tcc-kcc does (docs/INSTALLER.md).
+    Verification: tcc -E of the cases gives GCC's `#pragma` lines (except `_Pragma("once")`,
+    which GCC executes and drops, and tcc writes); GRUB's boot.S assembles to its 512 bytes
+    without `-D_Pragma`; the predefines checked by meaning against gcc on both arches (each
+    type's size and signedness, each limit's value and type size, each width and
+    `__SIZEOF_*__`, each `_C()`: 118 lines the same on x86_64 and on i386); 196_pragma_predefs
+    (x86_64, i386 through build/i386/musl-tcc, and gcc: "0 wrong"; the same `#pragma` lines
+    as gcc -E; it does not compile without the fix); `make test` ALL TESTS PASSED; asmtest
+    the same 6 lines. tld strip on a tcc `-g` object gives GNU strip's result (debug
+    sections and their relocation sections gone, the same symbols except one unused
+    section symbol GNU drops, .text identical). Both kernels built from scratch with the
+    new tcc and tld: vmlinux sections the same as the builds before, except the build time
+    and compiler version strings in .data; vmlinux.lds, compressed/vmlinux.lds and
+    realmode.bin identical, setup.bin different only in the version string and the
+    payload size fields that follow from it. GRUB's x86_64-efi trial rebuilt from clean
+    without the predefine, `_Pragma` and `.stab` workarounds (only `-D__GNUC__` kept): all
+    293 modules verify, and the image boots the kernel to the Autarkeia banner. The first
+    boot found the trial's strip shim dropping `-K`: with tld's real `--strip-unneeded`
+    the static grub_mod_init/grub_mod_fini went and GRUB stopped at "grub rescue>"; the
+    shim passes `-K` on now.

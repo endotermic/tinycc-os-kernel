@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* objcopy: the subset Kbuild uses (-O binary, -j, -R/--remove-section, -S, --strip-debug, --prefix-symbols,
-   --set-section-flags, -w --strip-unneeded-symbol, plain copy). */
+   --set-section-flags, -w --strip-unneeded-symbol, plain copy), and --strip-unneeded (GRUB's modules: the
+   debug sections, also tcc's .stab, and the local symbols no relocation needs). */
 #include "tld.h"
 #include <errno.h>
 #include <unistd.h>
 #include <sys/stat.h>
 
-static PArr remove_pats, keep_only, flag_sets, strip_sym_pats, redefines;
+static PArr remove_pats, keep_only, flag_sets, strip_sym_pats, redefines, strip_keep;
 static int out_binary, strip_all, strip_debug, strip_unneeded, wildcard;
 static const char *prefix_symbols;
 
@@ -49,7 +50,7 @@ static int section_removed(GElf *e, int i)
     if (i == 0) return 0;
     if (keep_only.n) return !pat_matches_list(&keep_only, s->name);
     if (pat_matches_list(&remove_pats, s->name)) return 1;
-    if ((strip_all || strip_debug) && is_debug_sec(s->name)) return 1;
+    if ((strip_all || strip_debug || strip_unneeded) && is_debug_sec(s->name)) return 1;
     if (strip_all && (s->type == SHT_SYMTAB || (i == e->strtab_idx && e->symtab_idx >= 0))) return 1;
     if (strip_all && gelf_is_rel_section(s) && e->e_type != ET_REL) return 1;
     return 0;
@@ -108,14 +109,27 @@ static void copy_elf(GElf *e, const char *out)
 
     memset(&w, 0, sizeof w);
     w.is64 = e->is64; w.e_type = e->e_type; w.e_machine = e->e_machine; w.e_entry = e->e_entry; w.e_flags = e->e_flags;
-    for (i = 1; i < e->nsecs; i++) {
-        if (i == e->shstrndx) { newidx[i] = -1; continue; }
-        newidx[i] = section_removed(e, i) ? -1 : n++;
-    }
+    /* the sections that go, then their relocation sections (.rela.stab with .stab) */
+    for (i = 1; i < e->nsecs; i++)
+        newidx[i] = i == e->shstrndx || section_removed(e, i) ? -1 : 0;
+    for (i = 1; i < e->nsecs; i++)
+        if (newidx[i] == 0 && gelf_is_rel_section(&e->secs[i]) && e->secs[i].info > 0
+            && e->secs[i].info < (uint32_t)e->nsecs && newidx[e->secs[i].info] < 0)
+            newidx[i] = -1;
+    for (i = 1; i < e->nsecs; i++)
+        if (newidx[i] == 0)
+            newidx[i] = n++;
     ws = xcalloc(n + 1, sizeof *ws);
     /* symbol table rewrite */
     if (e->symtab_idx >= 0 && newidx[e->symtab_idx] > 0) {
         int keep_count = 0;
+        /* --strip-unneeded: the symbols the remaining relocations use */
+        char *used = xcalloc(e->nsyms ? e->nsyms : 1, 1);
+        for (i = 1; i < e->nsecs; i++)
+            if (newidx[i] > 0 && gelf_is_rel_section(&e->secs[i]))
+                for (int k = 0; k < e->secs[i].nrels; k++)
+                    if (e->secs[i].rels[k].sym < (uint32_t)e->nsyms)
+                        used[e->secs[i].rels[k].sym] = 1;
         symmap = xmalloc((e->nsyms ? e->nsyms : 1) * sizeof *symmap);
         strtab_init(&strtab);
         symdata = xmalloc((e->nsyms ? e->nsyms : 1) * welf_sym_size(e->is64));
@@ -126,7 +140,10 @@ static void copy_elf(GElf *e, const char *out)
             if (i > 0) {
                 if (s.shndx > 0 && s.shndx < e->nsecs && newidx[s.shndx] < 0) drop = 1;
                 if (strip_sym_pats.n && pat_matches_list(&strip_sym_pats, s.name)) drop = 1;
-                if (strip_debug && ELF32_ST_TYPE(s.info) != STT_FILE && s.shndx > 0 && s.shndx < e->nsecs && is_debug_sec(e->secs[s.shndx].name)) drop = 1;
+                if ((strip_debug || strip_unneeded) && ELF32_ST_TYPE(s.info) != STT_FILE && s.shndx > 0 && s.shndx < e->nsecs && is_debug_sec(e->secs[s.shndx].name)) drop = 1;
+                /* --strip-unneeded: local symbols (not section ones) that no relocation uses */
+                if (strip_unneeded && ELF32_ST_BIND(s.info) == STB_LOCAL && ELF32_ST_TYPE(s.info) != STT_SECTION
+                    && !used[i] && !(strip_keep.n && pat_matches_list(&strip_keep, s.name))) drop = 1;
             }
             if (drop) continue;
             if (s.shndx > 0 && s.shndx < e->nsecs) s.shndx = (uint16_t)newidx[s.shndx];
@@ -137,6 +154,7 @@ static void copy_elf(GElf *e, const char *out)
             welf_put_sym(e->is64, symdata + (size_t)keep_count * welf_sym_size(e->is64), &s);
             symmap[i] = keep_count++;
         }
+        free(used);
         symsize = (uint64_t)keep_count * welf_sym_size(e->is64);
         if (first_global > keep_count) first_global = keep_count;
     }
@@ -253,6 +271,7 @@ int objcopy_main(int argc, char **argv)
         else if (!strcmp(a, "-S") || !strcmp(a, "--strip-all")) strip_all = 1;
         else if (!strcmp(a, "-g") || !strcmp(a, "--strip-debug")) strip_debug = 1;
         else if (!strcmp(a, "--strip-unneeded")) strip_unneeded = 1;
+        else if (!strcmp(a, "-K") || !strcmp(a, "--keep-symbol")) parr_add(&strip_keep, ARG());
         else if (!strcmp(a, "-w") || !strcmp(a, "--wildcard")) wildcard = 1;
         else if (!strcmp(a, "--strip-unneeded-symbol") || !strcmp(a, "--strip-symbol") || !strcmp(a, "-N")) parr_add(&strip_sym_pats, ARG());
         else if (!strcmp(a, "--set-section-flags")) parr_add(&flag_sets, ARG());
@@ -265,7 +284,6 @@ int objcopy_main(int argc, char **argv)
     }
     if (files.n < 1) fatal("usage: objcopy [options] in [out]");
     in = files.p[0]; out = files.n > 1 ? files.p[1] : NULL;
-    (void)strip_unneeded;
     e = gelf_open(in);
     if (out_binary) {
         write_binary(e, out ? out : in);
