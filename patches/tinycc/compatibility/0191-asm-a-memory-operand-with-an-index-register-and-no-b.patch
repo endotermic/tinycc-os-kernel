@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Sat, 28 Nov 2026 21:00:33 +0200
+Subject: [PATCH] asm: a memory operand with an index register and no base or
+ displacement, "(,%esi,4)", is taken with displacement 0 as GNU as does (tcc
+ read the parenthesis as the start of a displacement expression: "bad
+ expression syntax [,]"; libgcrypt's rijndael-vaes-avx2: "leal (, %ecx, 4),
+ %ecx")
+
+---
+ i386-asm.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 0e17969..3c86219 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -529,10 +529,11 @@ static void parse_operand(TCCState *s1, Operand *op)
+             asm_expr(s1, &e);
+             op->e = e;
+         } else {
+-            /* "(%reg...)" or a displacement expression that starts with a
++            /* "(%reg...)", "(,%index,scale)" without a displacement (GNU as
++               takes 0) or a displacement expression that starts with a
+                parenthesis: "(\i + 12)*4(%rsi)" in the kernel's SHA code */
+             next();
+-            if (tok == '%' || (tok >= TOK_IDENT && asm_reg_alias(tok))) {
++            if (tok == '%' || tok == ',' || (tok >= TOK_IDENT && asm_reg_alias(tok))) {
+                 unget_tok('(');
+                 op->e.v = 0;
+                 op->e.sym = NULL;

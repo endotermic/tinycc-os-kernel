@@ -189,3 +189,5 @@ compatibility/0187-_Pragma-with-whitespace-before-its-parenthesis-tcc-E.patch
 compatibility/0188-tests-196_pragma_predefs-the-case-of-the-previous-co.patch
 compatibility/0189-a-segment-override-equal-to-the-default-segment-of-t.patch
 compatibility/0190-tests-197_asm_seg_default-the-case-of-the-previous-c.patch
+compatibility/0191-asm-a-memory-operand-with-an-index-register-and-no-b.patch
+compatibility/0192-tests-198_asm_index_only-the-case-of-the-previous-co.patch

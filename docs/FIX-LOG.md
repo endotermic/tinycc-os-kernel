@@ -98,6 +98,7 @@ that work, so one patch may hold several entries and one entry may span two patc
 | | | | | 155 | tinycc 0185 |
 | | | | | 156 | tinycc 0187 |
 | | | | | 157 | tinycc 0189 |
+| | | | | 158 | tinycc 0191 |
 
 Tests: tinycc 0083-0091, 0100 and 0105 (see "Tests" below; 0106, 0108 and 0109 carry their
 cases too); 0101 is the asm opcodes of the drivers build (AES-NI, PCLMULQDQ, movntdqa; no fix number,
@@ -186,6 +187,7 @@ both musl guests print ALL TESTS PASSED with them (2026-10-23).
 | `tests/tests2/192_asm_jump_relax.c` | i386, x86_64 (the sizes are label differences, the code runs; "attempt to .org backwards" without the fix) | 152 |
 | `tests/tests2/196_pragma_predefs.c` | i386, x86_64 (run, assembled with `-x assembler-with-cpp`, and the `#pragma` lines of its `-E` output; it does not compile without the fix) | 156 |
 | `tests/tests2/197_asm_seg_default.c` | i386, x86_64 (the bytes of 16- and 32-bit instructions with segment overrides, the same as GNU as's; on x86_64 also 64-bit code against GNU as's bytes) | 157 |
+| `tests/tests2/198_asm_index_only.c` | i386, x86_64 (the bytes of index-only operands in 32-bit code, GNU as's, and `lea (,%reg,N)` run; it does not compile without the fix) | 158 |
 | `tests/tests2/195_x86_64_mcmodel_large.c` | x86_64 (compiled with `-mcmodel=large -c`, reads its own object: only R_X86_64_64 against the globals, then runs; GOTPCREL and PC32 without the fix) | 155 |
 | `tests/tests2/194_i386_mrtd.c` | i386 (run with `-mrtd -mregparm=3`; assembly callees and callers in GCC's convention, the stack pointer checked around each call; wrong values and a moved stack pointer without the fix) | 154 |
 | `tests/tests2/193_asm_output.c` | i386, x86_64 (compiled with `-S`, run from its .s, then the asm text of the comment printed; only that text without the fix) | 153 |
@@ -3914,3 +3916,22 @@ then corrupted memory.
     number before `(%rip)` is encoded 4 less (`lea (%rip), %rax` and `lea 0(%rip), %rax`
     give `-4(%rip)`, `8(%rip)` gives 4); symbols and labels are right. Nothing built uses
     it (the kernel's UML stub has `lea 0(%rip)`; UML is not built).
+
+158. 2026-11-28, COMMITTED (patches/tinycc/compatibility/0191, test 0192 =
+    tests2/198_asm_index_only), `i386-asm.c` (parse_operand()). Problem: a memory operand
+    with an index register and neither base nor displacement, `(,%esi,4)`, stopped with
+    "bad expression syntax [,]": after a `(` that is not followed by a register, tcc took
+    the parenthesis for the start of a displacement expression ("(\i + 12)*4(%rsi)").
+    `0(,%esi,4)` worked. GNU as takes displacement 0 (SIB with no base and a 32-bit zero
+    displacement). Found in GRUB's sources: libgcrypt's rijndael-vaes-avx2-i386.S `leal (,
+    %ecx, 4), %ecx` and -amd64.S `leal (, %r9d, 4), %eax` (not in GRUB's build today).
+    Fix: a `,` after the `(` starts the base/index part too, as a register does.
+    Verification: index-only operands in 16-bit (with a 32-bit index), 32- and 64-bit code
+    (scale 1, 2, 4, 8 and none, `%fs:`, an immediate store, `sym(,%esi,4)`, `%r12` as
+    index, a 32-bit index in 64-bit code) and the two libgcrypt lines assemble
+    byte-identical to GNU as with the x86_64 and the i386 tcc; `(,%si)` is rejected by both
+    (16-bit addresses have no index-only form). 198_asm_index_only (x86_64, and i386
+    through build/i386/musl-tcc) gives the same output, and does not compile without the
+    fix; `make test` ALL TESTS PASSED; asmtest the same 6 lines. Only input that was an
+    error before is read differently, so the kernel and the GRUB trial (which assembled
+    before) are not affected and were not rebuilt.
