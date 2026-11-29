@@ -195,3 +195,5 @@ compatibility/0193-asm-a-jmp-or-jcc-to-a-global-label-of-the-same-secti.patch
 compatibility/0194-tests-199_asm_global_jump-the-case-of-the-previous-c.patch
 compatibility/0195-asm-the-string-instructions-with-their-operands-writ.patch
 compatibility/0196-tests-200_asm_string_operands-the-case-of-the-previo.patch
+compatibility/0197-a-shift-or-rotate-by-the-constant-1-takes-the-2-byte.patch
+compatibility/0198-tests-201_asm_shift_one-the-case-of-the-previous-com.patch

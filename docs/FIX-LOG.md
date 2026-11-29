@@ -101,6 +101,7 @@ that work, so one patch may hold several entries and one entry may span two patc
 | | | | | 158 | tinycc 0191 |
 | | | | | 159 | tinycc 0193 |
 | | | | | 160 | tinycc 0195 |
+| | | | | 161 | tinycc 0197 |
 
 Tests: tinycc 0083-0091, 0100 and 0105 (see "Tests" below; 0106, 0108 and 0109 carry their
 cases too); 0101 is the asm opcodes of the drivers build (AES-NI, PCLMULQDQ, movntdqa; no fix number,
@@ -192,6 +193,7 @@ both musl guests print ALL TESTS PASSED with them (2026-10-23).
 | `tests/tests2/198_asm_index_only.c` | i386, x86_64 (the bytes of index-only operands in 32-bit code, GNU as's, and `lea (,%reg,N)` run; it does not compile without the fix) | 158 |
 | `tests/tests2/199_asm_global_jump.c` | i386, x86_64 (compiled with `-c`, reads its own object: the sizes of the jumps and the relocations of its section, then runs the code; 188_asm_small_pcrel and 192_asm_jump_relax retargeted) | 159 |
 | `tests/tests2/200_asm_string_operands.c` | i386, x86_64 (the bytes of string instructions with operands in 16- and 32-bit code, GNU as's; on x86_64 also 64-bit code against GNU as's bytes; it does not compile without the fix) | 160 |
+| `tests/tests2/201_asm_shift_one.c` | i386, x86_64 (the bytes of shifts and rotates by 1 and of sal, GNU as's; on x86_64 also 64-bit code against GNU as's bytes; three C functions searched for the 3-byte form and run) | 161 |
 | `tests/tests2/195_x86_64_mcmodel_large.c` | x86_64 (compiled with `-mcmodel=large -c`, reads its own object: only R_X86_64_64 against the globals, then runs; GOTPCREL and PC32 without the fix) | 155 |
 | `tests/tests2/194_i386_mrtd.c` | i386 (run with `-mrtd -mregparm=3`; assembly callees and callers in GCC's convention, the stack pointer checked around each call; wrong values and a moved stack pointer without the fix) | 154 |
 | `tests/tests2/193_asm_output.c` | i386, x86_64 (compiled with `-S`, run from its .s, then the asm text of the comment printed; only that text without the fix) | 153 |
@@ -4007,3 +4009,36 @@ then corrupted memory.
     from tcc, while GNU as, which can compute such a difference only after relaxation,
     uses the 16- or 32-bit one. Only input that was an error before is read differently,
     so the kernel and the GRUB x86_64-efi trial are not affected and were not rebuilt.
+
+161. 2026-11-29, COMMITTED (patches/tinycc/compatibility/0197, test 0198 =
+    tests2/201_asm_shift_one), `i386-asm.c` (asm_opcode()), `i386-tok.h` (sal),
+    `i386-gen.c` and `x86_64-gen.c` (gen_opi()). Problem: a shift or rotate by the constant
+    1 took the 3-byte form `c1 /n 01`, where GNU as and GCC use the 2-byte `d1 /n`, in the
+    assembler (`shl $1, %eax`) and in both code generators (`x << 1`): GRUB's rs_decoder.h,
+    which tcc makes with -S (fix 153) from its code generator's bytes, made i386-pc
+    startup_raw.S one byte longer per shift. And `sal`, GNU as's other name of `shl`
+    (/4), was missing ("unknown opcode"): gcc's rs_decoder.h writes `sall $9, %eax`. Fix:
+    the assembler drops a count operand of constant value 1 (no symbol; `$1`, `$1+0`,
+    `$(2-1)`, a `.set` symbol) before the table is searched, so the 1-operand d0/d1 entry
+    takes the instruction; the code generators write `d1 /n` for a constant count of 1;
+    `sal`/`salb`/`salw`/`sall`/`salq` are tokens after `sar`, which OPC_SHIFT now counts to
+    8, with /4. Not the same as GNU as: a count that is a difference of labels (`shl
+    $L2-L1, %eax`) is known to GNU as only after relaxation, and it keeps `c1 /n 01`; tcc
+    takes `d1` (the label-difference row of the GRUB table). A shift count with a symbol
+    (`shl $sym, %eax`, R_386_8) is still rejected, as before.
+    Verification: shifts and rotates by 1 of every kind (registers of each size, memory,
+    segment override, the 1-operand form, %cl, other counts, expressions) and sal, in 16-,
+    32- and 64-bit code, byte-identical to GNU as with both tccs (except the label
+    difference above); gcc's rs_decoder.h for i386-pc assembles byte-identical to GNU as;
+    the code generators give `d1 e0`/`d1 e8`/`d1 f8` (and REX.W forms) for x << 1, x >> 1.
+    201_asm_shift_one (x86_64, and i386 through build/i386/musl-tcc: the same output;
+    without the fix it stops at `sal`); `make test` ALL TESTS PASSED (tcc compiling itself
+    included); asmtest the same 6 lines; 156_codegen_arith also on i386. Changing the
+    token list needs a clean rebuild of tcc (`make clean`): an object built with the old
+    list made `sal` fail on x86_64 only, and `make clean` removes i386-libtcc1.a, which
+    build/i386/musl-tcc links (`make i386-libtcc1.a`). Both kernels built from scratch
+    (build/<arch>/linux-sh1): the same warnings and objtool results as before, vmlinux text
+    9632 bytes smaller on x86_64 and 7412 on i386.
+    devices-test with them: 18 checks, 0 failed, on x86_64 and on i386. GRUB's x86_64-efi
+    trial rebuilt from clean: all 293 modules verify, and the image boots the kernel to the
+    Autarkeia banner (first try).

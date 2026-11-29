@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Sun, 29 Nov 2026 21:18:28 +0200
+Subject: [PATCH] tests: 201_asm_shift_one, the case of the previous commit
+
+---
+ tests/tests2/201_asm_shift_one.c      | 122 ++++++++++++++++++++++++++
+ tests/tests2/201_asm_shift_one.expect |  28 ++++++
+ tests/tests2/Makefile                 |   1 +
+ 3 files changed, 151 insertions(+)
+ create mode 100644 tests/tests2/201_asm_shift_one.c
+ create mode 100644 tests/tests2/201_asm_shift_one.expect
+
+diff --git a/tests/tests2/201_asm_shift_one.c b/tests/tests2/201_asm_shift_one.c
+new file mode 100644
+index 0000000..01b0a85
+--- /dev/null
++++ b/tests/tests2/201_asm_shift_one.c
+@@ -0,0 +1,122 @@
++/* i386, x86_64 (tinycc-os-kernel fix 161): a shift or rotate by the
++   constant 1 takes the 2-byte form d0/d1 /n, as with GNU as: "shl $1, %eax"
++   is d1 e0, not c1 e0 01 (GRUB's i386-pc startup_raw.S came out one byte
++   longer per such shift); a count that is an expression of value 1 counts
++   too ("$(2-1)", a .set symbol).  And sal, GNU as's other name of shl
++   (/4), was missing.  The bytes are GNU as's; the code does not run.
++   tcc's code generators wrote "c1 e0 01" for x << 1 too (GRUB's
++   rs_decoder.h, made by tcc -S, in startup_raw.S): three C functions are
++   searched for the 3-byte form and run. */
++#include <stdio.h>
++
++#ifdef __x86_64__
++#define PTR ".quad"
++#else
++#define PTR ".long"
++#endif
++#define I(s) "  " s "\n1:\n  .pushsection .data\n  " PTR " 1b\n  .popsection\n"
++
++extern unsigned char sh_start[];
++extern unsigned char *sh_ends[];
++
++static const char *text[] = {
++#define X(s) s,
++#define CASES \
++    X(".code32") \
++    X("shl $1, %eax") X("shr $1, %eax") X("sar $1, %ax") X("rol $1, %ecx") \
++    X("ror $1, %dl") X("rcl $1, %ebx") X("rcr $1, %si") X("shll $1, (%eax)") \
++    X("shrb $1, 4(%esi)") X("shl %eax") X("shl $2, %eax") X("shl %cl, %eax") \
++    X("shl $1+0, %eax") X("shl $ONE, %eax") X("shl $(2-1), %ebx") \
++    X("sal $1, %eax") X("salb $1, (%edi)") X("sal $3, %eax") X("sal %cl, %eax") \
++    X("sal %eax") X("shll $1, %fs:(%eax)") \
++    X(".code16") \
++    X("shr $1, %ax") X("shl $1, %eax") X("sal $1, %ax") X("sarl $1, (%si)")
++    CASES
++#undef X
++};
++
++__asm__(
++    "  .set ONE, 1\n"
++    "  .text\n"
++    "  .globl sh_start, sh_ends\n"
++    "  .pushsection .data\n"
++    "sh_ends:\n"
++    "  .popsection\n"
++    "sh_start:\n"
++#define X(s) I(s)
++    CASES
++#undef X
++#ifdef __x86_64__
++    "  .code64\n"
++#else
++    "  .code32\n"
++#endif
++    );
++
++#ifdef __x86_64__
++/* 64-bit code, checked against the bytes of GNU as: silent when they match */
++extern unsigned char s64_start[], s64_end[];
++__asm__(
++    "  .text\n"
++    "  .globl s64_start, s64_end\n"
++    "s64_start:\n"
++    "  shl $1, %rax\n"          /* 48 d1 e0 */
++    "  sar $1, %r9d\n"          /* 41 d1 f9 */
++    "  shrq $1, 8(%rsp)\n"      /* 48 d1 6c 24 08 */
++    "  rol $1, %r12b\n"         /* 41 d0 c4 */
++    "  sal $1, %rdx\n"          /* 48 d1 e2 */
++    "  sal $3, %eax\n"          /* c1 e0 03 */
++    "s64_end:\n");
++static const unsigned char gas64[] = {
++    0x48, 0xd1, 0xe0, 0x41, 0xd1, 0xf9, 0x48, 0xd1, 0x6c, 0x24, 0x08,
++    0x41, 0xd0, 0xc4, 0x48, 0xd1, 0xe2, 0xc1, 0xe0, 0x03 };
++#endif
++
++int shl1(int x) { return x << 1; }
++unsigned shr1(unsigned x) { return x >> 1; }
++int sar1(int x) { return x >> 1; }
++
++/* the form of the shift by 1 in the first bytes of the function */
++static const char *shift_form(void *fn)
++{
++    unsigned char *q = fn;
++    int i;
++    for (i = 0; i < 40; i++) {
++        if (q[i] == 0xc1 && (q[i + 1] & 0xc0) == 0xc0 && ((q[i + 1] >> 3) & 7) >= 4 && q[i + 2] == 1)
++            return "3 bytes";
++        if (q[i] == 0xd1 && (q[i + 1] & 0xc0) == 0xc0 && ((q[i + 1] >> 3) & 7) >= 4)
++            return "2 bytes";
++    }
++    return "not found";
++}
++
++int main(void)
++{
++    unsigned char *p = sh_start;
++    int i;
++
++    printf("C: shl1 %s %d, shr1 %s %u, sar1 %s %d\n", shift_form(shl1), shl1(-21),
++           shift_form(shr1), shr1(0x80000001u), shift_form(sar1), sar1(-21));
++
++    for (i = 0; i < (int)(sizeof text / sizeof *text); i++) {
++        if (text[i][0] == '.') {
++            printf("%s\n", text[i]);   /* also has an entry, of no bytes */
++            continue;
++        }
++        printf("  %-24s", text[i]);
++        for (; p < sh_ends[i]; p++)
++            printf(" %02x", *p);
++        printf("\n");
++    }
++#ifdef __x86_64__
++    if (s64_end - s64_start != sizeof gas64)
++        printf("64-bit: %d bytes, GNU as %d\n", (int)(s64_end - s64_start), (int)sizeof gas64);
++    else
++        for (i = 0; i < (int)sizeof gas64; i++)
++            if (s64_start[i] != gas64[i]) {
++                printf("64-bit: byte %d is %02x, GNU as %02x\n", i, s64_start[i], gas64[i]);
++                break;
++            }
++#endif
++    return 0;
++}
+diff --git a/tests/tests2/201_asm_shift_one.expect b/tests/tests2/201_asm_shift_one.expect
+new file mode 100644
+index 0000000..b5c7b23
+--- /dev/null
++++ b/tests/tests2/201_asm_shift_one.expect
+@@ -0,0 +1,28 @@
++C: shl1 2 bytes -42, shr1 2 bytes 1073741824, sar1 2 bytes -11
++.code32
++  shl $1, %eax             d1 e0
++  shr $1, %eax             d1 e8
++  sar $1, %ax              66 d1 f8
++  rol $1, %ecx             d1 c1
++  ror $1, %dl              d0 ca
++  rcl $1, %ebx             d1 d3
++  rcr $1, %si              66 d1 de
++  shll $1, (%eax)          d1 20
++  shrb $1, 4(%esi)         d0 6e 04
++  shl %eax                 d1 e0
++  shl $2, %eax             c1 e0 02
++  shl %cl, %eax            d3 e0
++  shl $1+0, %eax           d1 e0
++  shl $ONE, %eax           d1 e0
++  shl $(2-1), %ebx         d1 e3
++  sal $1, %eax             d1 e0
++  salb $1, (%edi)          d0 27
++  sal $3, %eax             c1 e0 03
++  sal %cl, %eax            d3 e0
++  sal %eax                 d1 e0
++  shll $1, %fs:(%eax)      64 d1 20
++.code16
++  shr $1, %ax              d1 e8
++  shl $1, %eax             66 d1 e0
++  sal $1, %ax              d1 e0
++  sarl $1, (%si)           66 d1 3c
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 59d108a..7aac2d1 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -36,6 +36,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 198_asm_index_only.test # x86 asm
+  SKIP += 199_asm_global_jump.test # x86 asm, ELF objects
+  SKIP += 200_asm_string_operands.test # x86 asm
++ SKIP += 201_asm_shift_one.test # x86 asm
+  SKIP += 193_asm_output.test # x86 -S output
+ endif
+ ifeq ($(CONFIG_backtrace),no)
