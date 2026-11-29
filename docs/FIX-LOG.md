@@ -100,6 +100,7 @@ that work, so one patch may hold several entries and one entry may span two patc
 | | | | | 157 | tinycc 0189 |
 | | | | | 158 | tinycc 0191 |
 | | | | | 159 | tinycc 0193 |
+| | | | | 160 | tinycc 0195 |
 
 Tests: tinycc 0083-0091, 0100 and 0105 (see "Tests" below; 0106, 0108 and 0109 carry their
 cases too); 0101 is the asm opcodes of the drivers build (AES-NI, PCLMULQDQ, movntdqa; no fix number,
@@ -190,6 +191,7 @@ both musl guests print ALL TESTS PASSED with them (2026-10-23).
 | `tests/tests2/197_asm_seg_default.c` | i386, x86_64 (the bytes of 16- and 32-bit instructions with segment overrides, the same as GNU as's; on x86_64 also 64-bit code against GNU as's bytes) | 157 |
 | `tests/tests2/198_asm_index_only.c` | i386, x86_64 (the bytes of index-only operands in 32-bit code, GNU as's, and `lea (,%reg,N)` run; it does not compile without the fix) | 158 |
 | `tests/tests2/199_asm_global_jump.c` | i386, x86_64 (compiled with `-c`, reads its own object: the sizes of the jumps and the relocations of its section, then runs the code; 188_asm_small_pcrel and 192_asm_jump_relax retargeted) | 159 |
+| `tests/tests2/200_asm_string_operands.c` | i386, x86_64 (the bytes of string instructions with operands in 16- and 32-bit code, GNU as's; on x86_64 also 64-bit code against GNU as's bytes; it does not compile without the fix) | 160 |
 | `tests/tests2/195_x86_64_mcmodel_large.c` | x86_64 (compiled with `-mcmodel=large -c`, reads its own object: only R_X86_64_64 against the globals, then runs; GOTPCREL and PC32 without the fix) | 155 |
 | `tests/tests2/194_i386_mrtd.c` | i386 (run with `-mrtd -mregparm=3`; assembly callees and callers in GCC's convention, the stack pointer checked around each call; wrong values and a moved stack pointer without the fix) | 154 |
 | `tests/tests2/193_asm_output.c` | i386, x86_64 (compiled with `-S`, run from its .s, then the asm text of the comment printed; only that text without the fix) | 153 |
@@ -3971,3 +3973,37 @@ then corrupted memory.
     devices-test with the new kernels and the existing initramfs: 18 checks, 0 failed, on
     x86_64 and on i386. GRUB's x86_64-efi trial rebuilt from clean: all 293 modules verify,
     and the image boots the kernel to the Autarkeia banner (first try).
+
+160. 2026-11-29, COMMITTED (patches/tinycc/compatibility/0195, test 0196 =
+    tests2/200_asm_string_operands), `i386-asm.c` (asm_opcode(), new asm_string_insn()),
+    `x86_64-asm.h` (xlatb). Problem: the string instructions were accepted only without
+    operands; GRUB's i386-pc cdboot.S and lnxboot.S write `lodsb (%si), %al`, and tcc
+    stopped with "bad operand with opcode 'lodsb'". GNU as accepts the operands as
+    documentation it checks: `lods`, `stos`, `movs`, `scas`, `cmps`, `ins`, `outs` (with
+    and without size suffix) and `xlat`/`xlatb`. Fix: before the table is searched, the
+    operands of these instructions are checked and dropped: a memory operand is (%si),
+    (%di) or, for xlat, (%bx) without displacement, all of one address size (16, 32 or 64
+    bit; 0x67 when it is not that of the code), the accumulator (%al/%ax/%eax/%rax) gives
+    the size of a mnemonic without suffix and must agree with a suffix (without either, the
+    size of the code, as GNU as takes it after a warning), (%dx) is the port of ins/outs;
+    the segment override of the source becomes the segment prefix (none for %ds, as since
+    fix 157) and that of the destination must be %es. Each operand may now carry its own
+    segment override while it is parsed (movs has two); any other instruction still takes
+    one at most. The no-operand path of asm_opcode() writes the segment prefix too
+    (`xlat %es:(%ebx)`). `xlatb` was missing.
+    Verification: 46 instructions (16-, 32- and 64-bit code, every form above, `rep`, the
+    segment and address-size prefixes) assemble byte-identical to GNU as with the x86_64
+    and the i386 tcc. Errors where GNU as stops too (wrong segment of the destination,
+    accumulator size against the suffix, mixed address sizes, another register); tcc also
+    rejects what GNU as only warns about and assembles anyway: the wrong index register
+    (`lodsb (%di), %al`) and a displacement (`lodsb 2(%si), %al`). 200_asm_string_operands
+    (x86_64, i386 through build/i386/musl-tcc, and gcc + GNU as: the same output; it does
+    not compile without the fix); `make test` ALL TESTS PASSED; asmtest the same 6 lines.
+    GRUB's cdboot.S and lnxboot.S assemble now, their `lodsb` the same as with GNU as;
+    the files as a whole are not byte-identical because of another gap (a row of the GRUB
+    table in docs/INSTALLER.md): a displacement or immediate that is a difference of two
+    labels with a jump or an alignment between them (`movl %cs: bi_length -
+    LOCAL(next)(%bx), %ecx`, `subw $(LOCAL(normalize) - start), %bx`) gets the 8-bit form
+    from tcc, while GNU as, which can compute such a difference only after relaxation,
+    uses the 16- or 32-bit one. Only input that was an error before is read differently,
+    so the kernel and the GRUB x86_64-efi trial are not affected and were not rebuilt.

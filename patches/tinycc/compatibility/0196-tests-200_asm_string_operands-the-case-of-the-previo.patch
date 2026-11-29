@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Sun, 29 Nov 2026 20:38:35 +0200
+Subject: [PATCH] tests: 200_asm_string_operands, the case of the previous
+ commit
+
+---
+ tests/tests2/200_asm_string_operands.c      | 111 ++++++++++++++++++++
+ tests/tests2/200_asm_string_operands.expect |  33 ++++++
+ tests/tests2/Makefile                       |   1 +
+ 3 files changed, 145 insertions(+)
+ create mode 100644 tests/tests2/200_asm_string_operands.c
+ create mode 100644 tests/tests2/200_asm_string_operands.expect
+
+diff --git a/tests/tests2/200_asm_string_operands.c b/tests/tests2/200_asm_string_operands.c
+new file mode 100644
+index 0000000..c1022d1
+--- /dev/null
++++ b/tests/tests2/200_asm_string_operands.c
+@@ -0,0 +1,111 @@
++/* i386, x86_64 (tinycc-os-kernel fix 160): the string instructions with
++   their operands written out, as GNU as accepts them: "lodsb (%si), %al"
++   (GRUB's i386-pc cdboot.S and lnxboot.S), "stos %ax, %es:(%di)", "movs
++   %fs:(%si), %es:(%di)", "insb (%dx), (%di)", "outs %cs:(%si), (%dx)",
++   "xlat (%bx)", and xlatb.  The accumulator gives the size of a mnemonic
++   without suffix (without one the size of the code, as GNU as takes it), the
++   segment of the source becomes the prefix (none for %ds), the address
++   size of the operands may need 0x67.  tcc stopped with "bad operand with
++   opcode".  The bytes are GNU as's; the code does not run. */
++#include <stdio.h>
++
++#ifdef __x86_64__
++#define PTR ".quad"
++#else
++#define PTR ".long"
++#endif
++#define I(s) "  " s "\n1:\n  .pushsection .data\n  " PTR " 1b\n  .popsection\n"
++
++extern unsigned char str_start[];
++extern unsigned char *str_ends[];
++
++static const char *text[] = {
++#define X(s) s,
++#define CASES \
++    X(".code16") \
++    X("lodsb (%si), %al") X("lodsw (%si), %ax") X("lods (%si), %al") \
++    X("lods %ds:(%si), %ax") X("lods %es:(%si), %al") X("lodsl (%esi), %eax") \
++    X("stosb %al, (%di)") X("stos %ax, %es:(%di)") X("movsb (%si), (%di)") \
++    X("movsw %ds:(%si), %es:(%di)") X("movsl %fs:(%si), %es:(%di)") \
++    X("scasb (%di), %al") X("scas %es:(%di), %ax") X("cmpsb (%si), (%di)") \
++    X("cmpsw %es:(%si), %es:(%di)") X("insb (%dx), (%di)") X("insw (%dx), %es:(%di)") \
++    X("outsb (%si), (%dx)") X("outsw %cs:(%si), (%dx)") X("xlat (%bx)") \
++    X("xlatb %ds:(%bx)") X("rep movsb (%si), (%di)") \
++    X(".code32") \
++    X("lodsb (%esi), %al") X("lods (%esi), %eax") X("movsl (%esi), (%edi)") \
++    X("movs %ss:(%esi), %es:(%edi)") X("stosl %eax, (%edi)") X("lodsb (%si), %al") \
++    X("xlat %es:(%ebx)") X("xlatb") X("movs (%esi), (%edi)")
++    CASES
++#undef X
++};
++
++__asm__(
++    "  .text\n"
++    "  .globl str_start, str_ends\n"
++    "  .pushsection .data\n"
++    "str_ends:\n"
++    "  .popsection\n"
++    "str_start:\n"
++#define X(s) I(s)
++    CASES
++#undef X
++#ifdef __x86_64__
++    "  .code64\n"
++#endif
++    );
++
++#ifdef __x86_64__
++/* 64-bit code, checked against the bytes of GNU as: silent when they match */
++extern unsigned char s64_start[], s64_end[];
++__asm__(
++    "  .text\n"
++    "  .globl s64_start, s64_end\n"
++    "s64_start:\n"
++    "  lodsb (%rsi), %al\n"
++    "  lods (%rsi), %rax\n"
++    "  lods (%esi), %eax\n"
++    "  movsq (%rsi), (%rdi)\n"
++    "  movs %fs:(%rsi), %es:(%rdi)\n"
++    "  stos %rax, (%rdi)\n"
++    "  stosl %eax, %es:(%edi)\n"
++    "  scas (%rdi), %ax\n"
++    "  cmpsb (%rsi), (%rdi)\n"
++    "  insb (%dx), (%rdi)\n"
++    "  outsl (%rsi), (%dx)\n"
++    "  xlat (%rbx)\n"
++    "  xlatb\n"
++    "  movs (%rsi), (%rdi)\n"
++    "  rep stosq %rax, (%rdi)\n"
++    "s64_end:\n");
++static const unsigned char gas64[] = {
++    0xac, 0x48, 0xad, 0x67, 0xad, 0x48, 0xa5, 0x64, 0xa5, 0x48, 0xab, 0x67, 0xab,
++    0x66, 0xaf, 0xa6, 0x6c, 0x6f, 0xd7, 0xd7, 0xa5, 0xf3, 0x48, 0xab };
++#endif
++
++int main(void)
++{
++    unsigned char *p = str_start;
++    int i;
++
++    for (i = 0; i < (int)(sizeof text / sizeof *text); i++) {
++        if (text[i][0] == '.') {
++            printf("%s\n", text[i]);   /* also has an entry, of no bytes */
++            continue;
++        }
++        printf("  %-30s", text[i]);
++        for (; p < str_ends[i]; p++)
++            printf(" %02x", *p);
++        printf("\n");
++    }
++#ifdef __x86_64__
++    if (s64_end - s64_start != sizeof gas64)
++        printf("64-bit: %d bytes, GNU as %d\n", (int)(s64_end - s64_start), (int)sizeof gas64);
++    else
++        for (i = 0; i < (int)sizeof gas64; i++)
++            if (s64_start[i] != gas64[i]) {
++                printf("64-bit: byte %d is %02x, GNU as %02x\n", i, s64_start[i], gas64[i]);
++                break;
++            }
++#endif
++    return 0;
++}
+diff --git a/tests/tests2/200_asm_string_operands.expect b/tests/tests2/200_asm_string_operands.expect
+new file mode 100644
+index 0000000..b4a8699
+--- /dev/null
++++ b/tests/tests2/200_asm_string_operands.expect
+@@ -0,0 +1,33 @@
++.code16
++  lodsb (%si), %al               ac
++  lodsw (%si), %ax               ad
++  lods (%si), %al                ac
++  lods %ds:(%si), %ax            ad
++  lods %es:(%si), %al            26 ac
++  lodsl (%esi), %eax             67 66 ad
++  stosb %al, (%di)               aa
++  stos %ax, %es:(%di)            ab
++  movsb (%si), (%di)             a4
++  movsw %ds:(%si), %es:(%di)     a5
++  movsl %fs:(%si), %es:(%di)     64 66 a5
++  scasb (%di), %al               ae
++  scas %es:(%di), %ax            af
++  cmpsb (%si), (%di)             a6
++  cmpsw %es:(%si), %es:(%di)     26 a7
++  insb (%dx), (%di)              6c
++  insw (%dx), %es:(%di)          6d
++  outsb (%si), (%dx)             6e
++  outsw %cs:(%si), (%dx)         2e 6f
++  xlat (%bx)                     d7
++  xlatb %ds:(%bx)                d7
++  rep movsb (%si), (%di)         f3 a4
++.code32
++  lodsb (%esi), %al              ac
++  lods (%esi), %eax              ad
++  movsl (%esi), (%edi)           a5
++  movs %ss:(%esi), %es:(%edi)    36 a5
++  stosl %eax, (%edi)             ab
++  lodsb (%si), %al               67 ac
++  xlat %es:(%ebx)                26 d7
++  xlatb                          d7
++  movs (%esi), (%edi)            a5
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 22e84ee..59d108a 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -35,6 +35,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 197_asm_seg_default.test # x86 asm
+  SKIP += 198_asm_index_only.test # x86 asm
+  SKIP += 199_asm_global_jump.test # x86 asm, ELF objects
++ SKIP += 200_asm_string_operands.test # x86 asm
+  SKIP += 193_asm_output.test # x86 -S output
+ endif
+ ifeq ($(CONFIG_backtrace),no)

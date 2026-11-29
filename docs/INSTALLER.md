@@ -304,16 +304,17 @@ passes it. Since tld has `-Ttext`/`-N` with GNU ld's default symbols, `strip -o`
 are plain calls of tld and its compiler wrapper passes the link options to tld as they are. Since fix 157 a segment
 override equal to the default segment (relocator16.S `%ds:(%si)`) is left out, as GNU as does, and since fix 158 an index without base
 or displacement (`(,%esi,4)`, libgcrypt's rijndael-vaes-avx2) is accepted; since fix 159 a jump to a global label of
-the section is resolved and shortened as by GNU as. The i386-pc target as a whole was
+the section is resolved and shortened as by GNU as, and since fix 160 the string instructions take their operands
+(`lodsb (%si), %al`, i386-pc cdboot.S and lnxboot.S). The i386-pc target as a whole was
 not built again. GRUB's host tools were still built by gcc, and the trial needed workarounds for
 these open gaps:
 
 | Gap | Where | Effect on GRUB |
 |---|---|---|
-| `lodsb` with explicit operands (`lodsb (%si), %al`) rejected, plain `lodsb` works | tcc assembler | i386-pc cdboot.S and lnxboot.S |
 | `shl`/`shr`/`sar` by 1 in 3 bytes (`c1 /4 01`), GNU as uses the 2-byte `d1 /4` | tcc assembler | one byte longer, the same effect (i386-pc startup_raw.S) |
 | with `-mcmodel=large` an inline asm memory operand (`"m"`) of a global prints as `sym(%rip)` (PC32) | tcc | none in GRUB's modules (all verify) |
 | a plain number before `(%rip)` is encoded 4 less (`lea (%rip), %rax` gives `-4(%rip)`), GNU as keeps the number | tcc assembler | none in GRUB (the kernel's UML stub has `lea 0(%rip)`; UML is not built) |
+| a displacement or immediate that is a difference of two labels with a jump or an alignment between them gets the 8-bit form; GNU as, which computes it only after relaxation, uses the 16/32-bit form | tcc assembler | bytes not the same as GNU as's, the same effect (i386-pc cdboot.S, lnxboot.S; relocator16.S `add $(cont0 - start)`) |
 | `asorti` | host awk (no gawk) | genmoddep.awk |
 
 ## Open questions
