@@ -102,6 +102,7 @@ that work, so one patch may hold several entries and one entry may span two patc
 | | | | | 159 | tinycc 0193 |
 | | | | | 160 | tinycc 0195 |
 | | | | | 161 | tinycc 0197 |
+| | | | | 162 | tinycc 0199 |
 
 Tests: tinycc 0083-0091, 0100 and 0105 (see "Tests" below; 0106, 0108 and 0109 carry their
 cases too); 0101 is the asm opcodes of the drivers build (AES-NI, PCLMULQDQ, movntdqa; no fix number,
@@ -194,6 +195,7 @@ both musl guests print ALL TESTS PASSED with them (2026-10-23).
 | `tests/tests2/199_asm_global_jump.c` | i386, x86_64 (compiled with `-c`, reads its own object: the sizes of the jumps and the relocations of its section, then runs the code; 188_asm_small_pcrel and 192_asm_jump_relax retargeted) | 159 |
 | `tests/tests2/200_asm_string_operands.c` | i386, x86_64 (the bytes of string instructions with operands in 16- and 32-bit code, GNU as's; on x86_64 also 64-bit code against GNU as's bytes; it does not compile without the fix) | 160 |
 | `tests/tests2/201_asm_shift_one.c` | i386, x86_64 (the bytes of shifts and rotates by 1 and of sal, GNU as's; on x86_64 also 64-bit code against GNU as's bytes; three C functions searched for the 3-byte form and run) | 161 |
+| `tests/tests2/202_x86_64_mcmodel_large_asm.c` | x86_64 (compiled with `-mcmodel=large -c`, reads its own object: the relocations against the globals, then runs the code) | 162 |
 | `tests/tests2/195_x86_64_mcmodel_large.c` | x86_64 (compiled with `-mcmodel=large -c`, reads its own object: only R_X86_64_64 against the globals, then runs; GOTPCREL and PC32 without the fix) | 155 |
 | `tests/tests2/194_i386_mrtd.c` | i386 (run with `-mrtd -mregparm=3`; assembly callees and callers in GCC's convention, the stack pointer checked around each call; wrong values and a moved stack pointer without the fix) | 154 |
 | `tests/tests2/193_asm_output.c` | i386, x86_64 (compiled with `-S`, run from its .s, then the asm text of the comment printed; only that text without the fix) | 153 |
@@ -4042,3 +4044,23 @@ then corrupted memory.
     devices-test with them: 18 checks, 0 failed, on x86_64 and on i386. GRUB's x86_64-efi
     trial rebuilt from clean: all 293 modules verify, and the image boots the kernel to the
     Autarkeia banner (first try).
+
+162. 2026-11-30, COMMITTED (patches/tinycc/compatibility/0199, test 0200 =
+    tests2/202_x86_64_mcmodel_large_asm), `tccasm.c` (parse_asm_operands()). Problem: with
+    `-mcmodel=large` (fix 155) tcc's own code reaches a symbol that may be defined
+    elsewhere through its 64-bit address, but an inline asm memory operand ("m", "+m",
+    "=m") of such a symbol was still printed as `sym(%rip)`, with an R_X86_64_PC32, which
+    GRUB's module verifier rejects for a symbol of another module. GCC loads the address,
+    `movabs $sym, %reg`, and the operand is `(%reg)`. Fix: under -mcmodel=large, a
+    memory operand that is a non-static, non-TLS symbol (the rule of sym_is_far()) has its
+    address loaded into a register as it is parsed (the movabs of fix 155), and the
+    operand is the lvalue through that register, as for `"m"(e[i])`; a static symbol stays
+    PC-relative, as in tcc's code since fix 155 (GCC's large model takes those by movabs
+    too). Verification: "+m", "m" and "=m" of a global int, an array element, a struct
+    member and a long: no PC32 left, R_X86_64_64 only, and the results right;
+    202_x86_64_mcmodel_large_asm (tcc, and gcc -mcmodel=large: the same output; without
+    the fix five R_X86_64_PC32 against the globals); without -mcmodel=large the code and
+    relocations are unchanged; `make test` ALL TESTS PASSED; asmtest the same 6 lines. The
+    kernel uses -mcmodel=kernel and is not affected. GRUB's x86_64-efi trial rebuilt from
+    clean: all 293 modules byte-identical to the build before (none has such an operand),
+    all verify, and the image boots the kernel to the Autarkeia banner (first try).

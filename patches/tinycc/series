@@ -197,3 +197,5 @@ compatibility/0195-asm-the-string-instructions-with-their-operands-writ.patch
 compatibility/0196-tests-200_asm_string_operands-the-case-of-the-previo.patch
 compatibility/0197-a-shift-or-rotate-by-the-constant-1-takes-the-2-byte.patch
 compatibility/0198-tests-201_asm_shift_one-the-case-of-the-previous-com.patch
+compatibility/0199-mcmodel-large-an-inline-asm-memory-operand-that-is-a.patch
+compatibility/0200-tests-202_x86_64_mcmodel_large_asm-the-case-of-the-p.patch
