@@ -104,6 +104,7 @@ that work, so one patch may hold several entries and one entry may span two patc
 | | | | | 161 | tinycc 0197 |
 | | | | | 162 | tinycc 0199 |
 | | | | | 163 | tinycc 0201 |
+| | | | | 164 | tinycc 0203 |
 
 Tests: tinycc 0083-0091, 0100 and 0105 (see "Tests" below; 0106, 0108 and 0109 carry their
 cases too); 0101 is the asm opcodes of the drivers build (AES-NI, PCLMULQDQ, movntdqa; no fix number,
@@ -198,6 +199,7 @@ both musl guests print ALL TESTS PASSED with them (2026-10-23).
 | `tests/tests2/201_asm_shift_one.c` | i386, x86_64 (the bytes of shifts and rotates by 1 and of sal, GNU as's; on x86_64 also 64-bit code against GNU as's bytes; three C functions searched for the 3-byte form and run) | 161 |
 | `tests/tests2/202_x86_64_mcmodel_large_asm.c` | x86_64 (compiled with `-mcmodel=large -c`, reads its own object: the relocations against the globals, then runs the code) | 162 |
 | `tests/tests2/203_x86_64_asm_rip_number.c` | x86_64 (runs code that computes and reads through `N(%rip)`, also with an immediate after it, and compares other encodings with GNU as's bytes) | 163 |
+| `tests/tests2/204_asm_late_difference.c` | i386, x86_64 (the bytes of instructions with label differences as immediates and displacements, in 32- and 16-bit code, GNU as's) | 164 |
 | `tests/tests2/195_x86_64_mcmodel_large.c` | x86_64 (compiled with `-mcmodel=large -c`, reads its own object: only R_X86_64_64 against the globals, then runs; GOTPCREL and PC32 without the fix) | 155 |
 | `tests/tests2/194_i386_mrtd.c` | i386 (run with `-mrtd -mregparm=3`; assembly callees and callers in GCC's convention, the stack pointer checked around each call; wrong values and a moved stack pointer without the fix) | 154 |
 | `tests/tests2/193_asm_output.c` | i386, x86_64 (compiled with `-S`, run from its .s, then the asm text of the comment printed; only that text without the fix) | 153 |
@@ -4096,3 +4098,44 @@ then corrupted memory.
     checks, 0 failed. The i386 kernel has no %rip. GRUB's x86_64-efi trial rebuilt from
     clean: all 293 modules byte-identical to the build before, all verify, and the image
     boots the kernel to the Autarkeia banner (first try).
+
+164. 2026-11-30, COMMITTED (patches/tinycc/compatibility/0203, test 0204 =
+    tests2/204_asm_late_difference), `tcc.h` (ExprValue.late, Section.asm_frags),
+    `tccasm.c` (asm_frag_mark(), asm_sym_frag(), the label and .set definitions, the
+    expression parser, .align/.org, the pass rollback), `i386-asm.c` (parse_operand(),
+    imm_truncated(), asm_modrm(), the jumps). Problem: an immediate or displacement that
+    is a difference of two labels got the 8-bit form from tcc whenever the value fitted;
+    GNU as computes such a difference while it parses only when both labels are defined
+    and no variable-size item (one of its relaxed frags) lies between them, and otherwise
+    takes the full immediate or displacement: GRUB's i386-pc lnxboot.S `subw
+    $(LOCAL(normalize) - start), %bx` is 81 /5 imm16 with GNU as, 83 /5 imm8 with tcc;
+    cdboot.S `movl %cs: bi_length - LOCAL(next)(%bx), %ecx` disp16 against disp8;
+    relocator16.S `add $(LOCAL(cont0) - LOCAL(base)), %rax` imm32 against imm8. Fix: a
+    count of variable-size items per section (a direct jmp or jcc, also to an absolute
+    address; an alignment of more than 1; a .org), saved and restored with the assembler
+    passes; each label keeps the count of its section where it is defined. A difference
+    is 'late' when it involves a label defined later (asm_pass_resolve(), also the
+    deferral of pass 1) or two labels with different counts, and 'late' propagates
+    through the operators; a .set symbol whose value is a late difference makes its uses
+    late, as GNU as keeps it symbolic. A late value loses the sign-extended imm8 forms
+    (83, 6a, 6b), the 8-bit and the omitted displacement, and the shift-by-1 form of fix
+    161. Not counted, as with GNU as: a call, loop/jcxz, an indirect jmp, .fill/.space, a
+    .balign 1. And `.org new, fill` (GNU as's fill byte) was rejected ("end of line
+    expected"): it pads with that byte now.
+    Verification: 49 lines (each kind of item between, forward and backward, same label,
+    immediates of add/push/imul/shl, displacements, .set, 16-bit code) byte-identical to
+    GNU as with both tccs; GRUB's cdboot.S and lnxboot.S assemble byte-identical to gcc +
+    GNU as now, boot.S, diskboot.S and pxeboot.S link to the same images, relocator64.S
+    and relocator_asm.S assemble identically; relocator16.S and relocator32.S differ only
+    in alignment padding (a row of the GRUB table: GNU as pads code with multi-byte NOPs,
+    `0f 1f 00`, `66 90`, tcc with 0x90; it also does so for an explicit 0x90 fill).
+    204_asm_late_difference (x86_64, i386 through build/i386/musl-tcc, and gcc + GNU as:
+    the same output); `make test` ALL TESTS PASSED; asmtest the same 6 lines. Not the same
+    as GNU as (the linked result is the same): a forward call to a local label keeps a
+    relocation, which GNU as resolves. Both kernels built from scratch
+    (build/<arch>/linux-frag): vmlinux .text, .init.text and .rodata byte-identical to
+    the builds before, realmode.bin identical, setup.elf the same code (setup.bin only in
+    the build time fields); the kernel has no instruction with such a value.
+    GRUB's x86_64-efi trial rebuilt from clean: only relocator.mod changed (relocator16.S
+    and relocator32.S), the other 292 modules and kernel.img byte-identical; all verify,
+    and the image boots the kernel to the Autarkeia banner (first try).

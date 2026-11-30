@@ -201,3 +201,5 @@ compatibility/0199-mcmodel-large-an-inline-asm-memory-operand-that-is-a.patch
 compatibility/0200-tests-202_x86_64_mcmodel_large_asm-the-case-of-the-p.patch
 compatibility/0201-asm-a-plain-number-before-rip-is-the-displacement-it.patch
 compatibility/0202-tests-203_x86_64_asm_rip_number-the-case-of-the-prev.patch
+compatibility/0203-asm-an-immediate-or-displacement-that-is-a-differenc.patch
+compatibility/0204-tests-204_asm_late_difference-the-case-of-the-previo.patch

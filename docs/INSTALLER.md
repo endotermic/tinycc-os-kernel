@@ -308,13 +308,15 @@ the section is resolved and shortened as by GNU as, and since fix 160 the string
 (`lodsb (%si), %al`, i386-pc cdboot.S and lnxboot.S), and since fix 161 a shift by 1 takes the 2-byte form
 in the assembler and in the code generators (and `sal` exists), and since fix 162 an inline asm memory operand of
 a global under `-mcmodel=large` is reached through `movabs`, as GCC does; since fix 163 a plain number before
-`(%rip)` is the displacement as GNU as writes it (it was 4 less: the kernel's `_THIS_IP_` is `lea 0(%rip)`). The i386-pc target as a whole was
+`(%rip)` is the displacement as GNU as writes it (it was 4 less: the kernel's `_THIS_IP_` is `lea 0(%rip)`), and since
+fix 164 a label difference GNU as knows only after relaxation takes the long immediate or displacement, as with
+GNU as (cdboot.S and lnxboot.S are byte-identical now). The i386-pc target as a whole was
 not built again. GRUB's host tools were still built by gcc, and the trial needed workarounds for
 these open gaps:
 
 | Gap | Where | Effect on GRUB |
 |---|---|---|
-| a displacement or immediate that is a difference of two labels with a jump or an alignment between them gets the 8-bit form; GNU as, which computes it only after relaxation, uses the 16/32-bit form | tcc assembler | bytes not the same as GNU as's, the same effect (i386-pc cdboot.S, lnxboot.S; relocator16.S `add $(cont0 - start)`) |
+| alignment padding in code is a run of 0x90; GNU as uses multi-byte NOPs (`0f 1f 00`, `66 90`, also for an explicit 0x90 fill) | tcc assembler | bytes not the same as GNU as's, the same effect (relocator16.S, relocator32.S) |
 | `asorti` | host awk (no gawk) | genmoddep.awk |
 
 ## Open questions
