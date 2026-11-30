@@ -25,6 +25,9 @@ Categories:
   `links/features` (a subset of CSS: stylesheets, simple selectors, and the properties that map
   onto what Links renders: widths, alignment, colours, bold/italic/underline, display:none; and
   CSS fonts: font-family through fontconfig, font-size, FreeType default faces)
+* `grub/upstreamable` (genmoddep.awk without gawk's `asorti()`, so that any POSIX awk builds
+  GRUB; GRUB is not in `../sources.lock` yet: the tcc-built GRUB is a trial, see
+  `../docs/INSTALLER.md`)
 * `netsurf/upstreamable` (the OpenSSL 1.1 API with LibreSSL 2.7 and later; talloc's va_copy
   under compilers that report `__GNUC__` 2; `-Wl,--trace` only for a linker that has it;
   nsgenbind's and libnslog's lexer headers generated before the parsers are compiled, for

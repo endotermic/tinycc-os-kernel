@@ -312,12 +312,12 @@ a global under `-mcmodel=large` is reached through `movabs`, as GCC does; since 
 fix 164 a label difference GNU as knows only after relaxation takes the long immediate or displacement, as with
 GNU as (cdboot.S and lnxboot.S are byte-identical now); since fix 165 alignment padding in code is GNU as's nops,
 and GRUB's relocator sources assemble byte-identical to GNU as too. The i386-pc target as a whole was
-not built again. GRUB's host tools were still built by gcc, and the trial needed workarounds for
-these open gaps:
-
-| Gap | Where | Effect on GRUB |
-|---|---|---|
-| `asorti` | host awk (no gawk) | genmoddep.awk |
+not built again. GRUB's host tools were still built by gcc. The last gap, GRUB's genmoddep.awk calling gawk's
+`asorti()` (mawk, the host's awk, and busybox awk stop at it), is a GRUB patch now:
+patches/grub/upstreamable/0001 sorts the dependencies with a string insertion sort, and moddep.lst
+comes out the same; GRUB is not in sources.lock yet, the trial applies the series to GRUB 2.14.
+No gap of this track is open: every GRUB assembler file compared assembles (or links) byte-identical
+to GNU as's. What is left is building the i386-pc target as a whole and GRUB's host tools with tcc.
 
 ## Open questions
 

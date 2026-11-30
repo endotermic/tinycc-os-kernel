@@ -1,0 +1,2 @@
+# patches/grub: apply order (scripts/patch.sh); regenerate with scripts/export-patches.sh
+upstreamable/0001-genmoddep.awk-sort-the-dependencies-without-asorti.patch

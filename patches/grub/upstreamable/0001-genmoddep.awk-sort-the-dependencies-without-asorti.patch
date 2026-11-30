@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Mon, 30 Nov 2026 13:24:26 +0200
+Subject: [PATCH] genmoddep.awk: sort the dependencies without asorti()
+
+asorti() is a gawk extension, and the build stops at it with any other
+awk, although configure accepts them as AWK: mawk, the awk of Debian
+and Ubuntu, says "function asorti never defined", busybox awk "Call to
+undefined function".  Collect the dependencies and sort them with an
+insertion sort that compares them as strings, as asorti() does:
+moddep.lst gets the same dependency lists with every POSIX awk.
+---
+ grub-core/genmoddep.awk | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/grub-core/genmoddep.awk b/grub-core/genmoddep.awk
+index ab457cb..cd9d8e5 100644
+--- a/grub-core/genmoddep.awk
++++ b/grub-core/genmoddep.awk
+@@ -63,7 +63,18 @@ END {
+     }
+     modlist = ""
+     depcount[mod] = 0
+-    n = asorti(uniqmods, w)
++    # The dependencies in order, as asorti() would sort them, which is
++    # gawk only: a string insertion sort works with every POSIX awk.
++    split("", w)
++    n = 0
++    for (depmod in uniqmods)
++      w[++n] = depmod ""
++    for (i = 2; i <= n; i++) {
++      t = w[i]
++      for (j = i - 1; j >= 1 && (w[j] "") > (t ""); j--)
++        w[j + 1] = w[j]
++      w[j + 1] = t
++    }
+     for (i = 1; i <= n; i++) {
+       depmod = w[i]
+       modlist = modlist " " depmod;
+-- 
+2.55.0
+
