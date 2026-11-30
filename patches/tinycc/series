@@ -199,3 +199,5 @@ compatibility/0197-a-shift-or-rotate-by-the-constant-1-takes-the-2-byte.patch
 compatibility/0198-tests-201_asm_shift_one-the-case-of-the-previous-com.patch
 compatibility/0199-mcmodel-large-an-inline-asm-memory-operand-that-is-a.patch
 compatibility/0200-tests-202_x86_64_mcmodel_large_asm-the-case-of-the-p.patch
+compatibility/0201-asm-a-plain-number-before-rip-is-the-displacement-it.patch
+compatibility/0202-tests-203_x86_64_asm_rip_number-the-case-of-the-prev.patch

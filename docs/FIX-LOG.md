@@ -103,6 +103,7 @@ that work, so one patch may hold several entries and one entry may span two patc
 | | | | | 160 | tinycc 0195 |
 | | | | | 161 | tinycc 0197 |
 | | | | | 162 | tinycc 0199 |
+| | | | | 163 | tinycc 0201 |
 
 Tests: tinycc 0083-0091, 0100 and 0105 (see "Tests" below; 0106, 0108 and 0109 carry their
 cases too); 0101 is the asm opcodes of the drivers build (AES-NI, PCLMULQDQ, movntdqa; no fix number,
@@ -196,6 +197,7 @@ both musl guests print ALL TESTS PASSED with them (2026-10-23).
 | `tests/tests2/200_asm_string_operands.c` | i386, x86_64 (the bytes of string instructions with operands in 16- and 32-bit code, GNU as's; on x86_64 also 64-bit code against GNU as's bytes; it does not compile without the fix) | 160 |
 | `tests/tests2/201_asm_shift_one.c` | i386, x86_64 (the bytes of shifts and rotates by 1 and of sal, GNU as's; on x86_64 also 64-bit code against GNU as's bytes; three C functions searched for the 3-byte form and run) | 161 |
 | `tests/tests2/202_x86_64_mcmodel_large_asm.c` | x86_64 (compiled with `-mcmodel=large -c`, reads its own object: the relocations against the globals, then runs the code) | 162 |
+| `tests/tests2/203_x86_64_asm_rip_number.c` | x86_64 (runs code that computes and reads through `N(%rip)`, also with an immediate after it, and compares other encodings with GNU as's bytes) | 163 |
 | `tests/tests2/195_x86_64_mcmodel_large.c` | x86_64 (compiled with `-mcmodel=large -c`, reads its own object: only R_X86_64_64 against the globals, then runs; GOTPCREL and PC32 without the fix) | 155 |
 | `tests/tests2/194_i386_mrtd.c` | i386 (run with `-mrtd -mregparm=3`; assembly callees and callers in GCC's convention, the stack pointer checked around each call; wrong values and a moved stack pointer without the fix) | 154 |
 | `tests/tests2/193_asm_output.c` | i386, x86_64 (compiled with `-S`, run from its .s, then the asm text of the comment printed; only that text without the fix) | 153 |
@@ -4064,3 +4066,33 @@ then corrupted memory.
     kernel uses -mcmodel=kernel and is not affected. GRUB's x86_64-efi trial rebuilt from
     clean: all 293 modules byte-identical to the build before (none has such an operand),
     all verify, and the image boots the kernel to the Autarkeia banner (first try).
+
+163. 2026-11-30, COMMITTED (patches/tinycc/compatibility/0201, test 0202 =
+    tests2/203_x86_64_asm_rip_number), `i386-asm.c` (asm_modrm()). Problem: a plain number
+    before (%rip) was written as the number minus 4 (gen_addrpc32() takes its argument as
+    an address relative to the field), and minus the size of an immediate after it (the
+    adjustment asm_opcode() makes for a symbol): `lea (%rip), %rax` and `lea 0(%rip),
+    %rax` gave -4(%rip), `testb $0x80, 4(%rip)` read its own immediate. GNU as writes the
+    number as it is: it is relative to the end of the instruction already. Found in the
+    kernel: arch/x86/include/asm/linkage.h defines `_THIS_IP_` as `lea 0(%%rip), %0`, used
+    by local_bh_disable()/local_bh_enable(), the runtime-PM functions, the DRM and xe
+    debug printers and others, which got an address 4 bytes before the instruction after
+    the lea, inside the lea (it only feeds lockdep, tracing and debug output, so it named
+    a place in the right function). Fix: with no symbol and no PC-relative part, the
+    number is the displacement, and asm_modrm() reports no PC-relative field, so no
+    immediate adjustment follows. Not the same as GNU as, and not changed (the linked
+    result is the same): a label of the section before (%rip) (`1b(%rip)`, `.(%rip)`)
+    keeps a relocation where GNU as writes the displacement; and GNU as takes a difference
+    of labels defined later (`(.Lb-.La)(%rip)`) as an absolute address (an R_X86_64_PC32
+    against *ABS*), tcc as the number.
+    Verification: plain numbers (0, none, positive, negative, a .set symbol) before (%rip)
+    in lea, mov, test, cmp, movw, jmp and call, with and without an immediate after them:
+    byte-identical to GNU as; symbols, sym+N and @GOTPCREL unchanged. 203_x86_64_asm_rip_number
+    (tcc, and gcc + GNU as: the same output; without the fix `lea (%rip)` gives -4 and the
+    test reads the immediate); `make test` ALL TESTS PASSED; asmtest the same 6 lines. The
+    x86_64 kernel built from scratch (build/x86_64/linux-rip): the same warnings, vmlinux
+    .text differs from the build before in 752 bytes, the displacements of the 188
+    `_THIS_IP_` leas (fc ff ff ff -> 00 00 00 00), .init.text identical. devices-test with it: 18
+    checks, 0 failed. The i386 kernel has no %rip. GRUB's x86_64-efi trial rebuilt from
+    clean: all 293 modules byte-identical to the build before, all verify, and the image
+    boots the kernel to the Autarkeia banner (first try).

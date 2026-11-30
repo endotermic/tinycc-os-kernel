@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Mon, 30 Nov 2026 10:17:02 +0200
+Subject: [PATCH] asm: a plain number before (%rip) is the displacement itself,
+ as GNU as writes it ("lea (%rip), %rax" = lea 0(%rip): the address of the
+ next instruction); tcc wrote the number minus 4 and minus the size of an
+ immediate after it (the kernel's UML stub: "lea 0(%rip), %0")
+
+---
+ i386-asm.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index d616129..55c9525 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -842,6 +842,14 @@ static inline int asm_modrm(int reg, Operand *op)
+     } else if (op->reg == -2) {
+         ExprValue *pe = &op->e;
+         g(0x05 + (reg << 3));
++        if (!pe->sym && !pe->pcrel) {
++            /* a plain number is the displacement itself, already relative
++               to the end of the instruction, as GNU as writes it ("lea
++               (%rip), %rax" is lea 0(%rip): the address of the next
++               instruction); no adjustment for an immediate after it */
++            gen_le32(pe->v);
++            return 0;
++        }
+ #ifdef TCC_TARGET_X86_64
+         if (pe->sym && pe->gotoff == 2) {
+             /* sym@GOTPCREL(%rip): the GOT entry; asm_opcode() adjusts the
