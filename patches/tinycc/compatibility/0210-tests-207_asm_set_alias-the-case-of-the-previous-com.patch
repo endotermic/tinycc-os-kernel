@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Mon, 30 Nov 2026 16:10:10 +0200
+Subject: [PATCH] tests: 207_asm_set_alias, the case of the previous commit
+
+---
+ tests/tests2/207_asm_set_alias.c      | 98 +++++++++++++++++++++++++++
+ tests/tests2/207_asm_set_alias.expect |  5 ++
+ tests/tests2/Makefile                 |  3 +
+ 3 files changed, 106 insertions(+)
+ create mode 100644 tests/tests2/207_asm_set_alias.c
+ create mode 100644 tests/tests2/207_asm_set_alias.expect
+
+diff --git a/tests/tests2/207_asm_set_alias.c b/tests/tests2/207_asm_set_alias.c
+new file mode 100644
+index 0000000..34c28b0
+--- /dev/null
++++ b/tests/tests2/207_asm_set_alias.c
+@@ -0,0 +1,98 @@
++/* i386, x86_64 (tinycc-os-kernel fix 167): ".set a, b" where b is not
++   defined (yet) makes a another name of b, as with GNU as: a reference to
++   a, also one written before the .set, is a relocation against b plus the
++   offset.  The Linux kernel's x86 boot header has ".set pecompat_fstart,
++   setup_size" (a symbol of the linker script) after its uses; tcc kept
++   pecompat_fstart as an undefined symbol of its own ("undefined reference
++   to pecompat_fstart"), and a .set to a symbol that was only named so far
++   made an absolute symbol of the offset alone.  The test is compiled with
++   -c and reads its own object (the relocations of .data name arr and
++   other, not the aliases), then runs: arr is defined after the .set. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <elf.h>
++
++#ifdef __x86_64__
++typedef Elf64_Ehdr Ehdr; typedef Elf64_Shdr Shdr; typedef Elf64_Sym Esym;
++#define R_SYM(i) ELF64_R_SYM(i)
++#define PTR ".quad"
++#else
++typedef Elf32_Ehdr Ehdr; typedef Elf32_Shdr Shdr; typedef Elf32_Sym Esym;
++#define R_SYM(i) ELF32_R_SYM(i)
++#define PTR ".long"
++#endif
++
++extern char *alias_refs[];
++
++__asm__(
++    "  .data\n"
++    "  .globl alias_refs\n"
++    "alias_refs:\n"
++    "  " PTR " a_arr\n"              /* uses before the .set */
++    "  " PTR " a_arr4 - 4\n"
++    "  .set a_arr, arr\n"
++    "  .set a_arr4, arr + 8\n"
++    "  " PTR " a_arr4\n"             /* and after it */
++    "  .text\n");
++
++int arr[4] = { 10, 20, 30, 40 };     /* defined after the .set */
++
++/* a second alias whose target stays undefined in this object: only the
++   object is looked at (the program does not reference it) */
++__asm__(
++    "  .section .rodata.alias, \"a\"\n"
++    "  .weak other_symbol\n"          /* undefined, the program still links */
++    "  .set a_other, other_symbol + 12\n"
++    "  " PTR " a_other\n"
++    "  .text\n");
++
++int main(int argc, char **argv)
++{
++    FILE *fl;
++    long len;
++    int i, n, nsym = 0;
++    unsigned char *obj;
++    Shdr *sh;
++    Esym *syms = NULL;
++    char *str = NULL;
++
++    if (argc < 2 || !(fl = fopen(argv[1], "rb")))
++        return printf("usage: %s OBJ\n", argv[0]), 1;
++    fseek(fl, 0, SEEK_END);
++    len = ftell(fl);
++    rewind(fl);
++    obj = malloc(len);
++    if (fread(obj, 1, len, fl) != (size_t)len)
++        return 1;
++    fclose(fl);
++    sh = (Shdr *)(obj + ((Ehdr *)obj)->e_shoff);
++    n = ((Ehdr *)obj)->e_shnum;
++    for (i = 0; i < n; i++)
++        if (sh[i].sh_type == SHT_SYMTAB) {
++            syms = (Esym *)(obj + sh[i].sh_offset);
++            nsym = sh[i].sh_size / sizeof(Esym);
++            str = (char *)obj + sh[sh[i].sh_link].sh_offset;
++        }
++    /* the names the relocations use */
++    for (i = 0; i < n; i++) {
++        unsigned char *r;
++        int k, entsize = sh[i].sh_entsize;
++        if (sh[i].sh_type != SHT_REL && sh[i].sh_type != SHT_RELA)
++            continue;
++        for (r = obj + sh[i].sh_offset, k = 0; k < (int)(sh[i].sh_size / entsize); k++, r += entsize) {
++            unsigned long info = sh[i].sh_type == SHT_RELA
++#ifdef __x86_64__
++                ? ((Elf64_Rela *)r)->r_info : ((Elf64_Rel *)r)->r_info;
++#else
++                ? ((Elf32_Rela *)r)->r_info : ((Elf32_Rel *)r)->r_info;
++#endif
++            const char *name = (int)R_SYM(info) < nsym ? str + syms[R_SYM(info)].st_name : "?";
++            if (!strncmp(name, "a_", 2) || !strcmp(name, "arr") || !strcmp(name, "other_symbol"))
++                printf("relocation against %s\n", name);
++        }
++    }
++    printf("a_arr %d, a_arr4 - 4 %d, a_arr4 %d\n",
++           *(int *)alias_refs[0], *(int *)alias_refs[1], *(int *)alias_refs[2]);
++    return 0;
++}
+diff --git a/tests/tests2/207_asm_set_alias.expect b/tests/tests2/207_asm_set_alias.expect
+new file mode 100644
+index 0000000..82d6e91
+--- /dev/null
++++ b/tests/tests2/207_asm_set_alias.expect
+@@ -0,0 +1,5 @@
++relocation against arr
++relocation against arr
++relocation against arr
++relocation against other_symbol
++a_arr 10, a_arr4 - 4 20, a_arr4 30
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index e4f210d..9c2eef2 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -41,6 +41,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 201_asm_shift_one.test # x86 asm
+  SKIP += 204_asm_late_difference.test # x86 asm
+  SKIP += 205_asm_nop_padding.test # x86 asm
++ SKIP += 207_asm_set_alias.test # x86 asm, ELF objects
+  SKIP += 193_asm_output.test # x86 -S output
+ endif
+ ifeq ($(CONFIG_backtrace),no)
+@@ -221,6 +222,8 @@ endif
+ 188_asm_small_pcrel.test: T1 = ( $(TCC) -c $1 -o $*.o && $(TCC) -run $1 $*.o && rm -f $*.o )
+ 188_asm_small_pcrel.test: GEN = $(GEN-TCC)
+ 206_short_wchar.test: FLAGS += -fshort-wchar
++207_asm_set_alias.test: T1 = ( $(TCC) -c $1 -o $*.o && $(TCC) -run $1 $*.o && rm -f $*.o )
++207_asm_set_alias.test: GEN = $(GEN-TCC)
+ 199_asm_global_jump.test: T1 = ( $(TCC) -c $1 -o $*.o && $(TCC) -run $1 $*.o && rm -f $*.o )
+ 199_asm_global_jump.test: GEN = $(GEN-TCC)
+ 191_asm_addr16.test: T1 = ( $(TCC) -c $1 -o $*.o && $(TCC) -run $1 $*.o && rm -f $*.o )

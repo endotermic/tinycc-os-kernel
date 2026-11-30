@@ -101,6 +101,7 @@ typedef struct { uint64_t v; OSec *sec; int valid; } Val;
 static struct {
     int is64, machine;
     int relocatable, shared, pie, emit_relocs, strip_debug, strip_all, gc_sections;
+    int discard_none;   /* --discard-none: also the .L locals of merged sections */
     int bsymbolic, no_undefined, build_id, verbose, eh_frame_hdr;
     int orphan_warn;
     uint64_t maxpage;
@@ -1844,7 +1845,10 @@ static void write_output(void)
             ds = sec_of_sym(o, gs);
             if (gs->shndx != SHN_ABS && gs->shndx != SHN_COMMON && (!ds || ds->discarded || !ds->out || ds->out->removed)) continue;
             if (ds && L.strip_debug && ds->out && ds->out->is_debug) continue;
-            if (ds && !L.relocatable && (ds->g->flags & SHF_MERGE) && gs->name[0] == '.' && gs->name[1] == 'L') continue;
+            /* GNU ld drops the temporary locals of merged sections unless
+               --discard-none (the relocatable x86 kernel: --emit-relocs
+               --discard-none) */
+            if (ds && !L.relocatable && !L.discard_none && (ds->g->flags & SHF_MERGE) && gs->name[0] == '.' && gs->name[1] == 'L') continue;
             g = xcalloc(1, sizeof *g);
             *g = *gs;
             g->name = (char *)(uintptr_t)strtab_add(&strtab, gs->name);
@@ -2344,7 +2348,7 @@ int ld_main(int argc, char **argv)
         else if (!strcmp(a, "--orphan-handling")) { char *v = ARG(); L.orphan_warn = !strcmp(v, "warn") || !strcmp(v, "error"); }
         else if (!strcmp(a, "--no-warn-rwx-segments") || !strcmp(a, "--warn-rwx-segments") || !strcmp(a, "--no-ld-generated-unwind-info") ||
                  !strcmp(a, "--no-dynamic-linker") || !strcmp(a, "--eh-frame-hdr") || !strcmp(a, "--hash-style") || !strcmp(a, "--gc-sections") ||
-                 !strcmp(a, "--no-gc-sections") || !strcmp(a, "-X") || !strcmp(a, "--discard-locals") || !strcmp(a, "-N") || !strcmp(a, "-n") ||
+                 !strcmp(a, "--no-gc-sections") || !strcmp(a, "-X") || !strcmp(a, "--discard-locals") || !strcmp(a, "--discard-none") || !strcmp(a, "-N") || !strcmp(a, "-n") ||
                  !strcmp(a, "--fatal-warnings") || !strcmp(a, "--no-warn-mismatch") || !strcmp(a, "--no-relax") || !strcmp(a, "--relax") ||
                  !strcmp(a, "-static") || !strcmp(a, "--static") || !strcmp(a, "-Bstatic") || !strcmp(a, "--no-warnings") || !strcmp(a, "-w") ||
                  !strcmp(a, "--sort-common") || !strcmp(a, "--no-check-sections") || !strcmp(a, "--warn-common") || !strcmp(a, "--no-undefined-version") ||
@@ -2355,6 +2359,7 @@ int ld_main(int argc, char **argv)
                  !strcmp(a, "--version") || !strcmp(a, "--print-map") || !strcmp(a, "--no-eh-frame-hdr") || !strcmp(a, "--defsym") ||
                  !strcmp(a, "--enable-new-dtags") || !strcmp(a, "--disable-new-dtags") || !strcmp(a, "--rosegment") || !strcmp(a, "--no-rosegment")) {
             if (!strcmp(a, "--emit-relocs") || !strcmp(a, "-q")) L.emit_relocs = 1;
+            else if (!strcmp(a, "--discard-none")) L.discard_none = 1;
             else if (!strcmp(a, "-Bsymbolic") || !strcmp(a, "-Bsymbolic-functions")) L.bsymbolic = 1;
             else if (!strcmp(a, "--no-undefined")) L.no_undefined = 1;
             else if (!strcmp(a, "--eh-frame-hdr")) L.eh_frame_hdr = 1;

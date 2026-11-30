@@ -205,3 +205,7 @@ compatibility/0203-asm-an-immediate-or-displacement-that-is-a-differenc.patch
 compatibility/0204-tests-204_asm_late_difference-the-case-of-the-previo.patch
 compatibility/0205-asm-alignment-padding-in-code-is-GNU-as-s-nops-its-d.patch
 compatibility/0206-tests-205_asm_nop_padding-the-case-of-the-previous-c.patch
+compatibility/0207-fshort-wchar-which-the-Linux-kernel-passes-for-every.patch
+compatibility/0208-tests-206_short_wchar-the-case-of-the-previous-commi.patch
+compatibility/0209-asm-.set-a-b-with-b-not-defined-yet-makes-a-another-.patch
+compatibility/0210-tests-207_asm_set_alias-the-case-of-the-previous-com.patch

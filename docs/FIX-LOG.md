@@ -106,6 +106,8 @@ that work, so one patch may hold several entries and one entry may span two patc
 | | | | | 163 | tinycc 0201 |
 | | | | | 164 | tinycc 0203 |
 | | | | | 165 | tinycc 0205 |
+| | | | | 166 | tinycc 0207 |
+| | | | | 167 | tinycc 0209 |
 
 Tests: tinycc 0083-0091, 0100 and 0105 (see "Tests" below; 0106, 0108 and 0109 carry their
 cases too); 0101 is the asm opcodes of the drivers build (AES-NI, PCLMULQDQ, movntdqa; no fix number,
@@ -202,6 +204,8 @@ both musl guests print ALL TESTS PASSED with them (2026-10-23).
 | `tests/tests2/203_x86_64_asm_rip_number.c` | x86_64 (runs code that computes and reads through `N(%rip)`, also with an immediate after it, and compares other encodings with GNU as's bytes) | 163 |
 | `tests/tests2/204_asm_late_difference.c` | i386, x86_64 (the bytes of instructions with label differences as immediates and displacements, in 32- and 16-bit code, GNU as's) | 164 |
 | `tests/tests2/205_asm_nop_padding.c` | i386, x86_64 (31 alignment paddings in code against GNU as's bytes for the target: sizes, after data, 16-bit code, fill values) | 165 |
+| `tests/tests2/206_short_wchar.c` | i386, x86_64 (run with -fshort-wchar: the bytes of L"" arrays and literals, a narrow literal joined to a wide one, L'x', the __WCHAR_*__ macros; gcc -fshort-wchar's output) | 166 |
+| `tests/tests2/207_asm_set_alias.c` | i386, x86_64 (compiled with -c, reads its own object: relocations against the targets of .set aliases used before and after the .set, one target defined later, one undefined; then runs) | 167 |
 | `tests/tests2/195_x86_64_mcmodel_large.c` | x86_64 (compiled with `-mcmodel=large -c`, reads its own object: only R_X86_64_64 against the globals, then runs; GOTPCREL and PC32 without the fix) | 155 |
 | `tests/tests2/194_i386_mrtd.c` | i386 (run with `-mrtd -mregparm=3`; assembly callees and callers in GCC's convention, the stack pointer checked around each call; wrong values and a moved stack pointer without the fix) | 154 |
 | `tests/tests2/193_asm_output.c` | i386, x86_64 (compiled with `-S`, run from its .s, then the asm text of the comment printed; only that text without the fix) | 153 |
@@ -4177,3 +4181,51 @@ then corrupted memory.
     of the embedded vDSO); devices-test: 18 checks, 0 failed, on both. GRUB's x86_64-efi
     trial rebuilt from clean: one of its 293 modules and kernel.img changed, all verify,
     and the image boots the kernel to the Autarkeia banner (first try).
+
+166. 2026-11-30, COMMITTED (patches/tinycc/compatibility/0207, test 0208 =
+    tests2/206_short_wchar), `libtcc.c` (-f option table), `tcc.h` (short_wchar), `tccpp.c`
+    (tcc_predefs()), `tccgen.c` (unary() TOK_LCHAR/TOK_LSTR, the string initializer). Problem:
+    `-fshort-wchar` was accepted and ignored, and wchar_t stayed 4 bytes; the Linux kernel passes
+    it for every file (Makefile: KBUILD_CFLAGS, and the EFI stub's own flags), because UEFI's
+    strings are UCS-2: `static const efi_char16_t apple[] = L"Apple"` gave 4-byte characters
+    in a u16 array ("assignment makes integer from pointer"), the stub compared the firmware's
+    load options against a UCS-4 L"initrd=", asked the firmware for variables by UCS-4 names
+    (L"SecureBoot"), and the kernel's EFI runtime code (CONFIG_EFI) had the same strings. Also a
+    narrow literal after a wide one (`L"" CONFIG_CMDLINE` in the stub's file.c, which C joins
+    into one wide string) was appended as its raw bytes. Fix: with -fshort-wchar, a wide literal
+    has unsigned short elements (2 bytes; the tokens keep their nwchar_t values and are stored at
+    the array's element size), an array of 16-bit integers takes such a literal as its
+    initializer, L'x' is an unsigned short, and __WCHAR_TYPE__ (unsigned short), __WCHAR_MAX__
+    (0xffff), __WCHAR_MIN__ (0), __WCHAR_WIDTH__ (16) and __SIZEOF_WCHAR_T__ (2) are GCC's; the
+    concatenation widens a narrow piece that follows a wide one. Without the option nothing
+    changes. Verification: 206_short_wchar (x86_64, i386 through build/i386/musl-tcc, and gcc
+    -fshort-wchar: the same output; without the fix the arrays have 4-byte characters and tcc
+    warns); without the option the default sizes as gcc's; `make test` ALL TESTS PASSED; asmtest
+    the same 6 lines. The EFI stub's wide-string warnings (assignment from incompatible pointer type, makes integer from pointer) are gone.
+    Both kernels built from scratch with it and the EFI stub (build/<arch>/linux-efistub): 32
+    warnings fewer on each, the same objtool results; devices-test 18 checks, 0 failed, on
+    x86_64 and i386; the x86_64 kernel boots from OVMF as \EFI\BOOT\BOOTX64.EFI with no boot
+    loader (a test build with a built-in command line: the stub loads initrd= from it) through
+    its initramfs to the Autarkeia banner, and through the tcc-built GRUB x86_64-efi as well.
+
+167. 2026-11-30, COMMITTED (patches/tinycc/compatibility/0209, test 0210 =
+    tests2/207_asm_set_alias), `tccasm.c` (set_symbol(), new asm_alias_record() and
+    asm_retarget_aliases()), `tccelf.c` (tccelf_end_file()), `tcc.h`. Problem: `.set a, b` with b
+    not defined (yet) left a as an undefined symbol of its own, and a reference to a as a
+    relocation against a, which nothing defines; GNU as makes a another name of b, and the
+    relocation is against b plus the offset. The kernel's x86 boot header (arch/x86/boot/header.S,
+    without CONFIG_EFI_MIXED) has `.set pecompat_fstart, setup_size`, setup_size a symbol of
+    setup.ld, after the PE section table that uses it: with the EFI stub the setup link failed
+    with "undefined reference to `pecompat_fstart'". And when b had only been named so far (no
+    ELF symbol yet), the .set made a an absolute symbol of the offset alone, a wrong value. Fix:
+    such a .set gives b an undefined ELF symbol if it has none, leaves a undefined and records
+    the alias; at the end of the file (tccelf_end_file(), before the local labels are
+    resolved) the relocations against a local alias become relocations against b with the
+    offset added (r_addend, or the field itself on i386), whether b is defined later in the file
+    or not at all, and a is left as a local absolute symbol. A global alias is left as it was.
+    Verification: uses before and after the .set, with an offset, in 32- and 16-bit fields, and
+    a target defined later: linked, the same bytes as GNU as's object; 207_asm_set_alias
+    (x86_64, and i386 through build/i386/musl-tcc: the same output, values as with gcc + GNU
+    as); `make test` ALL TESTS PASSED; asmtest the same 6 lines.
+    With it the kernel's setup links (header.S) and the x86_64 kernel with the EFI stub boots
+    from UEFI firmware (fix 166's verification).

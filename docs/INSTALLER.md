@@ -27,6 +27,20 @@ The same disk can also be written from a Linux host: `install.sh --mode disk`.
    sources.  It can be left out with an option, not the other way round.
 4. **The host's `install.sh` gets `--mode disk`**: the same layout, file systems, system and boot
    loader written from a Linux host onto a drive or an image file.
+5. **On UEFI the kernel boots without a boot loader** (2026-11-30): the kernel has the EFI stub
+   (`CONFIG_EFI_STUB`, kernels/linux/drivers.config), the firmware starts the bzImage on the ESP
+   itself, and a firmware boot entry's load options are its command line (`root=PARTUUID=... ro
+   rootwait init=/init console=...`; an `initrd=\...` there would load an initramfs). GRUB stays
+   for BIOS. Still to settle for the installer: the boot entries need a tool to write them
+   (efibootmgr with its efivar library, built with tcc, or a small one of our own over
+   efivarfs), one entry per menu choice (graphical login, text console, ...) instead of a
+   grub.cfg menu, and the removable-media path `\EFI\BOOT\BOOTX64.EFI` has no load options, so
+   a kernel there would need its command line built in (CONFIG_CMDLINE), which cannot know the
+   root's PARTUUID; that path may keep a small fallback (GRUB, or a built-in `root=LABEL=`-like
+   rule). Measured so far: the x86_64 kernel built by tcc with the stub boots from OVMF as
+   `\EFI\BOOT\BOOTX64.EFI` (built-in command line for the test) through its initramfs to the
+   Autarkeia banner. Not yet: the i386 kernel on 32-bit UEFI (no ia32 OVMF on the host), and
+   KASLR (left out: the kernel it moves faults early).
 
 ## What exists today, and what it means for the design
 
@@ -35,7 +49,7 @@ The same disk can also be written from a Linux host: `install.sh --mode disk`.
 | The whole system runs from RAM: GRUB loads `initramfs.cpio.gz` (51 MB x86_64, 48 MB i386), `rootfstype=ramfs`, `/init` is `userland/busybox-init.c` run by `tcc -run` | an installed system is that same tree unpacked onto a disk partition; nothing on it needs a different build |
 | Guest scripts must be C run with `tcc -run` (memory: guest scripts in C) | the installer is `userland/installer.c` and the sync tool `userland/autarkeia-sync.c`, C scripts, not shell scripts |
 | busybox has `fdisk` (MBR only, no `FDISK_SUPPORT_LARGE_DISKS`, GPT read off), `mke2fs` (ext2 only), `mkfs.vfat`, `mkswap`/`swapon`, `blkid`, `cpio`, `xz`, `switch_root`, `chpasswd`; no `e2fsck`, no `sfdisk`, no GPT writer | the installer writes the GPT itself (in C); ext4 needs e2fsprogs built with tcc (decision 2) |
-| Kernel: `EFI_PARTITION`, `EXT4_FS`, `VFAT_FS`, `NLS_CODEPAGE_437`, `NLS_ISO8859_1`, `EFIVAR_FS`, NVMe, AHCI, ATA_PIIX, USB storage, SDHCI, all built in; no `EFI_STUB` | the kernel mounts a GPT ext4 root with no initramfs (`root=PARTUUID=...`); the firmware cannot start it directly, so GRUB stays the boot loader |
+| Kernel: `EFI_PARTITION`, `EXT4_FS`, `VFAT_FS`, `NLS_CODEPAGE_437`, `NLS_ISO8859_1`, `EFIVAR_FS`, NVMe, AHCI, ATA_PIIX, USB storage, SDHCI, all built in; `EFI_STUB` since 2026-11-30 (decision 5; KASLR off) | the kernel mounts a GPT ext4 root with no initramfs (`root=PARTUUID=...`); on UEFI the firmware starts it directly, on BIOS GRUB loads it |
 | GRUB is not built by tcc; the host's `grub-mkrescue` makes the ISO (`boot/mkiso.sh`); the host has `/usr/lib/grub/{i386-pc,x86_64-efi,i386-efi}` | the GRUB pieces a disk needs are made on the host at ISO build time and shipped on the ISO; the guest only copies and patches them |
 | Firmware lives xz-compressed in the ISO's `/firmware`, found by `userland/firmware-medium.c` through `tcc.firmware=ID` and `/firmware/.id` | the installer finds its payload the same way and copies `/firmware` to `/lib/firmware` on the disk (the loader takes `NAME.xz`) |
 | zlib, LibreSSL, curl and expat are already built with tcc (for links/NetSurf/fontconfig); git's own Makefile needs no autotools | git needs no new libraries (stage 1) |
