@@ -1,8 +1,9 @@
 The patches in this directory modify GRUB (https://www.gnu.org/software/grub/), which is
 released under the GNU General Public License, version 3 or later (copyright Free Software
-Foundation, Inc.).  Each patch is released under the license of the file it changes: the
+Foundation, Inc.).  Each patch is released under the license of the files it changes: the
 patch to grub-core/genmoddep.awk under that file's all-permissive notice (FSFULLR, text in
-../../LICENSES/FSFULLR.txt).  They are not part of the BSD-2-Clause license of the rest of
+../../LICENSES/FSFULLR.txt), the others under GPL-3.0-or-later (text in
+../../LICENSES/GPL-3.0-or-later.txt).  They are not part of the BSD-2-Clause license of the rest of
 this repository (see ../../REUSE.toml).
 
 GRUB is not one of the pinned sources yet (../../sources.lock): it is built by tcc only in

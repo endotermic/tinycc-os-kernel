@@ -324,7 +324,13 @@ address 0 (GNU ld: where the section would start), so the decompressor jumped no
 (tools/tld/README.md). A disk with an MBR, a FAT partition and the image written by hand (boot.img
 in the MBR, core.img from sector 1; grub-bios-setup, a host tool, tried to resolve the host's root
 partition from the module directory) boots under SeaBIOS through grub.cfg to the i386 kernel and
-its Autarkeia banner, with the one part not built by tcc noted in the table below. The last gap, GRUB's genmoddep.awk calling gawk's
+its Autarkeia banner. Its one obstacle, tcc's decompressor being too big for the room below kernel.img,
+is handled by a GRUB patch, patches/grub/workarounds/0002: kernel.img is linked at 0x9400 instead of 0x9000
+(the decompressor stays in use for every BIOS call, so it must end below the kernel); with it the image
+built entirely by tcc and tld boots the same way, and so does the patched GRUB built by gcc + GNU
+binutils (linked with `-Ttext`: this host's configure picks `--image-base`, with which GNU ld puts
+.text after the ELF headers, 0x9074 at the stock 0x9000, and grub-mkimage rejects the kernel, patch
+or not). Not booted yet: the cdboot.img, lnxboot.img and pxeboot.img ways in. The last gap, GRUB's genmoddep.awk calling gawk's
 `asorti()` (mawk, the host's awk, and busybox awk stop at it), is a GRUB patch now:
 patches/grub/upstreamable/0001 sorts the dependencies with a string insertion sort, and moddep.lst
 comes out the same; GRUB is not in sources.lock yet, the trial applies the series to GRUB 2.14.
@@ -332,7 +338,7 @@ Every GRUB assembler file compared assembles (or links) byte-identical to GNU as
 
 | Gap | Where | Effect on GRUB |
 |---|---|---|
-| tcc's code for GRUB's Reed-Solomon decoder (lib/reed_solomon.c, made into rs_decoder.h by `tcc -S`) is 2997 bytes, gcc -Os's 1305 (gcc inlines the static functions called once) | tcc code generator | lzma_decompress.img is 4208 bytes, the room before kernel.img (0x8200-0x9000) 3584: grub-mkimage stops with "Decompressor is too big", no i386-pc core.img. With gcc's rs_decoder.h (assembled by tcc, linked by tld) it is 2848 bytes and the image boots |
+| tcc's code for GRUB's Reed-Solomon decoder is 2997 bytes, gcc -Os's 1305 (1237 of tcc's code bytes are frame loads and stores of locals: no register allocator) | tcc code generator | lzma_decompress.img is 4208 bytes, more than the 3584 GRUB leaves at 0x9000; handled by patches/grub/workarounds/0002 (kernel.img at 0x9400), so GRUB's boot layout differs from upstream's by 1 KiB |
 | the efiemu runtime is compiled with `-m64 -mcmodel=large` by the i386 TARGET_CC | i386 tcc (no 64-bit code) | configure leaves efiemu out (booting an EFI system from BIOS through GRUB's EFI emulation) |
 | GRUB's host tools (grub-mkimage, grub-bios-setup, ...) | built by gcc | not tried with tcc yet |
 
