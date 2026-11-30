@@ -39,8 +39,12 @@ The same disk can also be written from a Linux host: `install.sh --mode disk`.
    root's PARTUUID; that path may keep a small fallback (GRUB, or a built-in `root=LABEL=`-like
    rule). Measured so far: the x86_64 kernel built by tcc with the stub boots from OVMF as
    `\EFI\BOOT\BOOTX64.EFI` (built-in command line for the test) through its initramfs to the
-   Autarkeia banner. Not yet: the i386 kernel on 32-bit UEFI (no ia32 OVMF on the host), and
-   KASLR (left out: the kernel it moves faults early).
+   Autarkeia banner. KASLR is on for x86_64: the moved kernel faulted early until tld's
+   `--emit-relocs` wrote the relocation of a relaxed GOT load (`mov $sym`: R_X86_64_32S, as GNU
+   ld) instead of the GOTPCRELX the kernel's relocs tool skips (41 087 absolute references were
+   missing from vmlinux.relocs); it boots through GRUB and passes devices-test. Not yet: the i386
+   kernel on 32-bit UEFI (no ia32 OVMF on the host), and KASLR on i386 (off in i386.config: the
+   moved kernel starts without the boot loader's boot_params; the loss is in the decompressor).
 
 ## What exists today, and what it means for the design
 

@@ -1321,25 +1321,34 @@ static void apply_relocs(InSec *s, uint8_t *out)
                 uint64_t fo = f - out;
                 uint8_t *opc = f - 2;
                 if (fo < 2) { reloc_error(s, r->offset, "GOTPCREL relocation at the start of a section"); continue; }
+                /* --emit-relocs writes the relocation of the new instruction (GNU ld
+                   does): PC32 for lea and the direct call/jmp, 32S/32 for an
+                   immediate, which the relocatable kernel's relocs tool must see
+                   (it takes GOTPCRELX for PC-relative: a `mov $sym' left with it
+                   was not adjusted by KASLR) */
+                int rex = (fo >= 3 && (opc[-1] & 0xf0) == 0x40) ? opc[-1] : 0;
                 if (opc[0] == 0x8b && (opc[1] & 0xc7) == 0x05) {
-                    int rex = (fo >= 3 && (opc[-1] & 0xf0) == 0x40) ? opc[-1] : 0;
                     if (!L.pie && !L.shared && r->type != R_X86_64_GOTPCREL && (rex & 8 ? fits_signed((int64_t)(S + A + 4), 32) : (S + A + 4) <= 0xffffffffULL)) {
                         /* mov sym@GOTPCREL(%rip), %reg -> mov $sym, %reg (R_X86_64_32S / R_X86_64_32) */
                         opc[0] = 0xc7; opc[1] = 0xc0 | ((opc[1] >> 3) & 7);
                         if (rex) opc[-1] = (rex & ~4) | ((rex & 4) ? 1 : 0);
                         V = S + A + 4;
                         wr32(f, (uint32_t)V);
+                        r->out_type = rex & 8 ? R_X86_64_32S : R_X86_64_32, r->out_add = 4;
                         continue;
                     }
                     opc[0] = 0x8d;                                        /* -> lea sym(%rip), %reg */
+                    r->out_type = R_X86_64_PC32;
                 } else if (opc[0] == 0xff && opc[1] == 0x15) {           /* call *sym@GOTPCREL(%rip) -> addr32 call sym */
                     opc[0] = 0x67; opc[1] = 0xe8;
+                    r->out_type = R_X86_64_PC32;
                 } else if (opc[0] == 0xff && opc[1] == 0x25) {           /* jmp *sym@GOTPCREL(%rip) -> jmp sym; nop */
                     opc[0] = 0xe9; f[4] = 0x90;
                     /* the displacement field moves one byte earlier */
                     V = S + A - (P - 1);
                     if (!fits_signed((int64_t)V, 32)) { reloc_error(s, r->offset, "relocation truncated to fit: %s", reloc_name(r->type)); continue; }
                     wr32(f - 1, (uint32_t)V);
+                    r->out_type = R_X86_64_PC32, r->out_off = -1;
                     continue;
                 } else if (r->type != R_X86_64_GOTPCREL && (opc[0] == 0x85 || (opc[0] >= 0x01 && opc[0] <= 0x3b && (opc[0] & 7) == 3)) && (opc[1] & 0xc7) == 0x05) {
                     /* test/binop sym@GOTPCREL(%rip), %reg -> op $sym, %reg (needs the address to fit in 32 bits) */
@@ -1349,6 +1358,7 @@ static void apply_relocs(InSec *s, uint8_t *out)
                     else { int op = opc[0] >> 3; opc[0] = 0x81; opc[1] = 0xc0 | (op << 3) | reg; }
                     V = S + A + 4;  /* the addend of GOTPCREL is -4 for the PC adjustment */
                     wr32(f, (uint32_t)V);
+                    r->out_type = rex & 8 ? R_X86_64_32S : R_X86_64_32, r->out_add = 4;
                     continue;
                 } else {
                     reloc_error(s, r->offset, "unsupported instruction for %s relaxation (no GOT is created)", reloc_name(r->type));
@@ -1947,6 +1957,12 @@ static void write_output(void)
                     r = xcalloc(1, sizeof *r);
                     *r = *ir;
                     r->offset = (L.relocatable ? 0 : os->addr) + s->outoff + ir->offset;
+                    if (!L.relocatable && ir->out_type) {
+                        /* a relaxed GOT load: the relocation of what it became */
+                        r->type = ir->out_type;
+                        r->offset += ir->out_off;
+                        r->addend += ir->out_add;
+                    }
                     if (ir->sym >= (uint32_t)s->obj->e->nsyms) fatal("bad relocation symbol index");
                     gs = &s->obj->e->syms[ir->sym];
                     if (ir->sym == 0) outi = 0;

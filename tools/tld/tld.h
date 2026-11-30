@@ -74,6 +74,12 @@ struct GRel {
     uint64_t offset;
     uint32_t type, sym;
     int64_t addend;         /* for REL: read from the field at load time */
+    /* a GOT load the link relaxed (apply_relocs()): what --emit-relocs writes instead,
+       the type of the new instruction's field (0: unchanged) and the changes of its
+       offset and addend */
+    uint32_t out_type;
+    int32_t out_off;
+    int64_t out_add;
 };
 
 struct GElf {
