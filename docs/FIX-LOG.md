@@ -105,6 +105,7 @@ that work, so one patch may hold several entries and one entry may span two patc
 | | | | | 162 | tinycc 0199 |
 | | | | | 163 | tinycc 0201 |
 | | | | | 164 | tinycc 0203 |
+| | | | | 165 | tinycc 0205 |
 
 Tests: tinycc 0083-0091, 0100 and 0105 (see "Tests" below; 0106, 0108 and 0109 carry their
 cases too); 0101 is the asm opcodes of the drivers build (AES-NI, PCLMULQDQ, movntdqa; no fix number,
@@ -200,6 +201,7 @@ both musl guests print ALL TESTS PASSED with them (2026-10-23).
 | `tests/tests2/202_x86_64_mcmodel_large_asm.c` | x86_64 (compiled with `-mcmodel=large -c`, reads its own object: the relocations against the globals, then runs the code) | 162 |
 | `tests/tests2/203_x86_64_asm_rip_number.c` | x86_64 (runs code that computes and reads through `N(%rip)`, also with an immediate after it, and compares other encodings with GNU as's bytes) | 163 |
 | `tests/tests2/204_asm_late_difference.c` | i386, x86_64 (the bytes of instructions with label differences as immediates and displacements, in 32- and 16-bit code, GNU as's) | 164 |
+| `tests/tests2/205_asm_nop_padding.c` | i386, x86_64 (31 alignment paddings in code against GNU as's bytes for the target: sizes, after data, 16-bit code, fill values) | 165 |
 | `tests/tests2/195_x86_64_mcmodel_large.c` | x86_64 (compiled with `-mcmodel=large -c`, reads its own object: only R_X86_64_64 against the globals, then runs; GOTPCREL and PC32 without the fix) | 155 |
 | `tests/tests2/194_i386_mrtd.c` | i386 (run with `-mrtd -mregparm=3`; assembly callees and callers in GCC's convention, the stack pointer checked around each call; wrong values and a moved stack pointer without the fix) | 154 |
 | `tests/tests2/193_asm_output.c` | i386, x86_64 (compiled with `-S`, run from its .s, then the asm text of the comment printed; only that text without the fix) | 153 |
@@ -4138,4 +4140,40 @@ then corrupted memory.
     the build time fields); the kernel has no instruction with such a value.
     GRUB's x86_64-efi trial rebuilt from clean: only relocator.mod changed (relocator16.S
     and relocator32.S), the other 292 modules and kernel.img byte-identical; all verify,
+    and the image boots the kernel to the Autarkeia banner (first try).
+
+165. 2026-11-30, COMMITTED (patches/tinycc/compatibility/0205, test 0206 =
+    tests2/205_asm_nop_padding), `i386-asm.c` (new asm_gen_nops()), `tccasm.c` (the
+    alignment directives, asm_parse_directive() as a wrapper that tracks data, the pass
+    snapshot), `tcc.h` (Section.asm_data_end). Problem: alignment padding in code was a
+    run of 0x90, where GNU as writes the nops of its default tuning: GRUB's relocator16.S
+    and relocator32.S were the only GRUB assembler files not byte-identical to GNU as's
+    after fix 164. GNU as's padding, measured for 1 to 300 bytes in each code mode (897
+    paddings) and in the edge cases: in a 64-bit object the long nops `0f 1f ...` of up to
+    11 bytes, also in its .code32 parts; in a 32-bit object lea nops (`8d 76 00`, `8d 74
+    26 00`, ... up to 8 bytes); in 16-bit code nops up to 5 bytes (`89 f6`, `8d 74 00`,
+    ...); the remainder first, then the longest; from 8 longest nops on with the long
+    ones (88 bytes) and from 3 with the others (24 and 15 bytes) a jmp over the rest first,
+    `eb rel8` up to 129 bytes, then `e9 rel32` (`66 e9 rel32` in 16-bit code). When the
+    last thing put into the section before the alignment was data (.byte, .ascii, .fill,
+    .skip ...), not an instruction, GNU as starts with a one-byte nop (labels, other
+    sections, other alignments, .org and fills of another byte keep that state). An
+    explicit 0x90 fill pads with these nops too; another fill byte is written as it is.
+    Fix: asm_gen_nops() writes that padding; the directive wrapper records in each section
+    where its last data directive ended (saved and restored with the assembler passes).
+    Not changed: the padding of a C function with an aligned attribute (gen_fill_nops()).
+    Not the same as GNU as, kept: for a padding of 130 bytes or more in 16-bit code GNU
+    as leaves out the 66 of `66 e9 rel32` when the file leaves 16-bit code later (the
+    jump then lands 2 bytes short); tcc always writes 66 e9.
+    Verification: the 897 paddings and 19 edge cases byte-identical to GNU as with both
+    tccs; GRUB's relocator16.S, relocator32.S, relocator64.S and relocator_asm.S assemble
+    byte-identical to gcc + GNU as now. 205_asm_nop_padding (x86_64, i386 through
+    build/i386/musl-tcc, and gcc + GNU as: the same output; without the fix 29 of the 31
+    cases differ); `make test` ALL TESTS PASSED; asmtest the same 6 lines. Both
+    kernels built from scratch (build/<arch>/linux-nop): the same sizes, warnings and
+    objtool results; vmlinux .text differs from the builds before in 907 bytes on x86_64
+    and 144 on i386, .init.text in 11 and 3, all of them 0x90 runs of alignment padding
+    that became GNU as's nops (i386 .rodata also in the build-ID note and 3 padding bytes
+    of the embedded vDSO); devices-test: 18 checks, 0 failed, on both. GRUB's x86_64-efi
+    trial rebuilt from clean: one of its 293 modules and kernel.img changed, all verify,
     and the image boots the kernel to the Autarkeia banner (first try).

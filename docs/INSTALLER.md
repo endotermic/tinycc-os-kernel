@@ -310,13 +310,13 @@ in the assembler and in the code generators (and `sal` exists), and since fix 16
 a global under `-mcmodel=large` is reached through `movabs`, as GCC does; since fix 163 a plain number before
 `(%rip)` is the displacement as GNU as writes it (it was 4 less: the kernel's `_THIS_IP_` is `lea 0(%rip)`), and since
 fix 164 a label difference GNU as knows only after relaxation takes the long immediate or displacement, as with
-GNU as (cdboot.S and lnxboot.S are byte-identical now). The i386-pc target as a whole was
+GNU as (cdboot.S and lnxboot.S are byte-identical now); since fix 165 alignment padding in code is GNU as's nops,
+and GRUB's relocator sources assemble byte-identical to GNU as too. The i386-pc target as a whole was
 not built again. GRUB's host tools were still built by gcc, and the trial needed workarounds for
 these open gaps:
 
 | Gap | Where | Effect on GRUB |
 |---|---|---|
-| alignment padding in code is a run of 0x90; GNU as uses multi-byte NOPs (`0f 1f 00`, `66 90`, also for an explicit 0x90 fill) | tcc assembler | bytes not the same as GNU as's, the same effect (relocator16.S, relocator32.S) |
 | `asorti` | host awk (no gawk) | genmoddep.awk |
 
 ## Open questions
