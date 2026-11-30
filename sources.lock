@@ -96,7 +96,7 @@ xcb-util  sha256:5abe3bbbd8e54f0fa3ec945291b7e8fa8cfd3cccc43718f8758430f94126e51
 xcb-util-image sha256:ccad8ee5dadb1271fd4727ad14d9bd77a64e505608766c4e98267d9aede40d3d 0.4.1 https://xorg.freedesktop.org/archive/individual/lib/xcb-util-image-0.4.1.tar.xz
 xcb-util-keysyms sha256:7c260a5294412aed429df1da2f8afd3bd07b7cba3fec772fba15a613a6d5c638 0.4.1 https://xorg.freedesktop.org/archive/individual/lib/xcb-util-keysyms-0.4.1.tar.xz
 xcb-util-wm sha256:62c34e21d06264687faea7edbf63632c9f04d55e72114aa4a57bb95e4f888a0b 0.4.2 https://xorg.freedesktop.org/archive/individual/lib/xcb-util-wm-0.4.2.tar.xz
-netsurf   sha256:4dea880ff3c2f698bfd62c982b259340f9abcd7f67e6c8eb2b32c61f71644b7b  3.11    https://download.netsurf-browser.org/netsurf/releases/source-full/netsurf-all-3.11.tar.gz
+netsurf   sha256:4dea880ff3c2f698bfd62c982b259340f9abcd7f67e6c8eb2b32c61f71644b7b  3.11    https://download.netsurf-browser.org/netsurf/releases/source-full/netsurf-all-3.11.tar.gz,https://cdn.netbsd.org/pub/pkgsrc/distfiles/netsurf-all-3.11.tar.gz
 # QuickJS (2026-11-20): Fabrice Bellard's ES2023 JavaScript engine (MIT), the release tarball;
 # NetSurf's bindings run on it instead of the bundled Duktape (ES5.1) through
 # patches/netsurf's Duktape-API layer, which compiles quickjs.c in (step netsurf).
