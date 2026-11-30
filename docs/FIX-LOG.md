@@ -4259,3 +4259,28 @@ then corrupted memory.
     209_asm_x87_u_output (fxch swap three times in a row, so a leftover x87 level would show;
     fsincos) the same output as gcc on x86_64 (long double) and through build/i386/musl-tcc
     with long double and with float; `make test` ALL TESTS PASSED. libcaca itself not built here.
+
+170. 2026-11-30, COMMITTED (patches/tinycc/bugfixes/0215, test 0217 =
+    tests2/210_link_nobits_progbits), `tccelf.c` (tcc_load_object_file()). BACKPORT of one line
+    of upstream mob 79ba990 (grischka, 2026-11-27, after our base e23dabed). Problem: linux-tcc
+    (Kbuild.sh, codeberg.org/aggi/linux-tcc) did not link with our series: "mpparse.c.o: section
+    type conflict: .data.init 08 <> 01" (Michael Ackermann saw it at e23dabed too). mpparse.c's
+    only __initdata is uninitialized ("static ... translation_table[] __initdata;"), so its
+    .data.init is NOBITS, the other objects' PROGBITS. Fix (upstream's): a NOBITS input
+    section goes into a PROGBITS output one of the same name as zeroed bytes. Verification:
+    210_link_nobits_progbits (initialized data in one object, a zero table in another, same
+    section, linked and run); `make test` ALL TESTS PASSED; linux-tcc links (below).
+
+171. 2026-11-30, COMMITTED (patches/tinycc/bugfixes/0216), `tccelf.c` (sort_sections()).
+    BACKPORT of upstream mob 79ba990 ".text first (for i386 linux kernel)". Problem: linux-tcc
+    is linked with -static -Wl,-Ttext,0xc0100000 -Wl,--oformat,binary and starts at the first
+    byte, which must be its startup code in .text. Fix (upstream's): in a static link the code
+    sections sort first and tcc's standard sections are not moved after the others. This changes
+    the layout of every static link (all of the Autarkeia userland). Verification: `make test`
+    ALL TESTS PASSED; static musl hello on x86_64 and i386 (.text .init .fini first, then
+    .data.ro); a static musl tcc built by tcc compiles and runs a program. Not rebuilt: the
+    guest system and its devices-test.
+    With 168 + 170 + 171, src/tinycc alone builds linux-tcc with its Kbuild.sh (paths only
+    changed: build/linux-tcc-tools/mkdriver.sh) and the ISO boots in QEMU to the test init
+    ("LINUX-TCC-INIT: userspace init is running (pid 1)", ext2 initrd: his DEBUG config has no
+    romfs); with 168 reverted it hangs with no serial output, as he reported.

@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: grischka <grischka>
+Date: Mon, 30 Nov 2026 19:04:42 +0200
+Subject: [PATCH] tccelf: a NOBITS input section may go into a PROGBITS output
+ section of the same name (backport from upstream mob 79ba990): an object
+ whose only data in a named section is uninitialized (linux-tcc mpparse.c:
+ "static ... translation_table[] __initdata;", .data.init NOBITS) linked after
+ ones with initialized data there failed with "section type conflict:
+ .data.init 08 <> 01"
+
+---
+ tccelf.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/tccelf.c b/tccelf.c
+index 6ed0dc3..d1472f7 100644
+--- a/tccelf.c
++++ b/tccelf.c
+@@ -3801,6 +3801,7 @@ invalid:
+                 && strcmp (s->name, ".eh_frame")
+                 /* some crt1.o seem to have two ".note.GNU-stack" (SHT_NOTE & SHT_PROGBITS) */
+                 && strcmp (s->name, ".note.GNU-stack")
++                && (sh->sh_type != SHT_NOBITS || s->sh_type != SHT_PROGBITS)
+                 ) {
+                 tcc_error_noabort("section type conflict: %s %02x <> %02x", s->name, sh->sh_type, s->sh_type);
+                 goto the_end;
