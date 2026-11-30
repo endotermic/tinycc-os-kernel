@@ -4229,3 +4229,33 @@ then corrupted memory.
     as); `make test` ALL TESTS PASSED; asmtest the same 6 lines.
     With it the kernel's setup links (header.S) and the x86_64 kernel with the EFI stub boots
     from UEFI firmware (fix 166's verification).
+
+168. 2026-11-30, COMMITTED (patches/tinycc/bugfixes/0211, test 0212 =
+    tests2/208_link_section_flags), `tccelf.c` (tcc_load_object_file()). Found by Michael
+    Ackermann's acceptance test of the 162-patch series on tinycc-devel (2026-11-29): linux-tcc
+    (the 2.4 kernel of tccboot, built and linked by i386-tcc with Kbuild.sh from
+    codeberg.org/aggi/linux-tcc) linked but hung at a blinking cursor after isolinux. His
+    sort_sections() debug output showed .setup.init and .initcall.init without SHF_ALLOC and
+    without a name in the output (class 0x950), so they were left out of the image and no
+    initcall ran. Problem: the tcc linker gave a merged output section the flags of the first
+    object that had it and never added those of later inputs; since the kernel .S
+    compatibility commit (0056) the assembler gives `.section <unknown name>` without a flags
+    string GNU as's default, no flags (upstream tcc made it SHF_ALLOC), so one such object early
+    in the link order made the whole section non-allocated, C data included. Fix: like GNU ld,
+    each input section ORs its SHF_ALLOC/SHF_WRITE/SHF_EXECINSTR into the output section.
+    Verification: an asm object with a flag-less `.section .initcall.init` linked before a C
+    object with __initcall/__setup data: .initcall.init was missing from the output, now it is
+    there (WA) with the data; 208_link_section_flags (the same with __start_/__stop_ symbols,
+    run); `make test` ALL TESTS PASSED. Not verified: the linux-tcc boot itself (Kbuild.sh not
+    run here); the Autarkeia kernels are linked by tld, not by this code.
+
+169. 2026-11-30, COMMITTED (patches/tinycc/compatibility/0213, test 0214 =
+    tests2/209_asm_x87_u_output), `i386-asm.c` (asm_compute_constraints(), asm_gen_code()).
+    Found by the same acceptance test: libcaca 0.99beta20's dither.c failed with "asm constraint
+    'u' is only supported for inputs" (its configure now finds fldln2, which old tcc failed).
+    Problem: "u" (st(1)) was accepted as an input only; GCC also takes "=u" beside "=t"
+    (fxch, fsincos, fyl2x pairs). Fix: the outputs are stored in two passes, the "=u" ones
+    after an fstp %st(0) has made st(1) the top; the pops at the end count that fstp. Verification:
+    209_asm_x87_u_output (fxch swap three times in a row, so a leftover x87 level would show;
+    fsincos) the same output as gcc on x86_64 (long double) and through build/i386/musl-tcc
+    with long double and with float; `make test` ALL TESTS PASSED. libcaca itself not built here.

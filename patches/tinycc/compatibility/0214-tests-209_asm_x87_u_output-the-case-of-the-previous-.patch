@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Mon, 30 Nov 2026 18:41:29 +0200
+Subject: [PATCH] tests: 209_asm_x87_u_output, the case of the previous commit
+
+---
+ tests/tests2/209_asm_x87_u_output.c      | 42 ++++++++++++++++++++++++
+ tests/tests2/209_asm_x87_u_output.expect |  4 +++
+ 2 files changed, 46 insertions(+)
+ create mode 100644 tests/tests2/209_asm_x87_u_output.c
+ create mode 100644 tests/tests2/209_asm_x87_u_output.expect
+
+diff --git a/tests/tests2/209_asm_x87_u_output.c b/tests/tests2/209_asm_x87_u_output.c
+new file mode 100644
+index 0000000..739b213
+--- /dev/null
++++ b/tests/tests2/209_asm_x87_u_output.c
+@@ -0,0 +1,42 @@
++/* GCC's "=u" output constraint, st(1) of the x87 stack, beside "=t"
++   (libcaca's dither.c: configure finds fldln2 and the asm uses "=u") */
++#include <stdio.h>
++
++#if defined __i386__ || defined __x86_64__
++typedef long double ld;
++
++/* fxch swaps st(0) and st(1): both come back as outputs */
++static void swap(ld x, ld y, ld *a, ld *b)
++{
++    ld r0, r1;
++    __asm__("fxch" : "=t"(r0), "=u"(r1) : "0"(x), "1"(y));
++    *a = r0, *b = r1;
++}
++
++/* fsincos: st(0) = cos, st(1) = sin */
++static void sincos0(ld *s, ld *c)
++{
++    ld cs, sn;
++    __asm__("fldz; fsincos" : "=t"(cs), "=u"(sn));
++    *s = sn, *c = cs;
++}
++
++int main(void)
++{
++    ld a, b;
++    int i;
++    for (i = 0; i < 3; i++) {   /* a leftover x87 level would overflow */
++        swap(1.5L, 2.5L, &a, &b);
++        printf("swap %g %g\n", (double)a, (double)b);
++    }
++    sincos0(&a, &b);
++    printf("sincos(0) %g %g\n", (double)a, (double)b);
++    return 0;
++}
++#else
++int main(void)
++{
++    printf("swap 2.5 1.5\nswap 2.5 1.5\nswap 2.5 1.5\nsincos(0) 0 1\n");
++    return 0;
++}
++#endif
+diff --git a/tests/tests2/209_asm_x87_u_output.expect b/tests/tests2/209_asm_x87_u_output.expect
+new file mode 100644
+index 0000000..4cc9ddb
+--- /dev/null
++++ b/tests/tests2/209_asm_x87_u_output.expect
+@@ -0,0 +1,4 @@
++swap 2.5 1.5
++swap 2.5 1.5
++swap 2.5 1.5
++sincos(0) 0 1

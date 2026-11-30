@@ -209,3 +209,7 @@ compatibility/0207-fshort-wchar-which-the-Linux-kernel-passes-for-every.patch
 compatibility/0208-tests-206_short_wchar-the-case-of-the-previous-commi.patch
 compatibility/0209-asm-.set-a-b-with-b-not-defined-yet-makes-a-another-.patch
 compatibility/0210-tests-207_asm_set_alias-the-case-of-the-previous-com.patch
+bugfixes/0211-tccelf-like-GNU-ld-an-output-section-has-the-flags-o.patch
+bugfixes/0212-tests-208_link_section_flags-the-case-of-the-previou.patch
+compatibility/0213-i386-asm-the-u-output-constraint-st-1-of-the-x87-sta.patch
+compatibility/0214-tests-209_asm_x87_u_output-the-case-of-the-previous-.patch
