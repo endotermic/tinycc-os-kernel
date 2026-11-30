@@ -8,7 +8,7 @@ after the compiler:
 |---|---|
 | `ld` (also when the binary is called `tld`) | static linker for ELF64 x86-64 and ELF32 i386 relocatable inputs, GNU linker scripts (the subset in the kernel's `vmlinux.lds`, `setup.ld`, `realmode.lds`, `compressed/vmlinux.lds`, `vdso64.lds`), `-r`, `--emit-relocs`, `-shared` with VERSION scripts (the vDSO), `-pie` as a static link that refuses run-time relocations; without `-T` a small default script with GNU ld's symbols (`__executable_start`, `etext`, `_edata`/`edata`, `__bss_start`, `_end`/`end`), `-Ttext`/`-Tdata`/`-Tbss`/`-Ttext-segment` and `-N` (GRUB's images: with `-N -Ttext ADDR` the same symbols and image as GNU ld), `-m EMU` and `-mEMU`, `--build-id=none` |
 | `nm` | default, `-n`, `-S`, `-u`, `-g`, `-p`, `-r`, `--defined-only`, `-P` (GNU's POSIX format, which GRUB's gensyminfo.sh reads), archives; GNU symbol classes and output format |
-| `objcopy` / `strip` | `-O binary` (with `-R`, `-j`, `-S`), ELF→ELF copy with `-R/--remove-section=glob` (incl. `!glob`), `-S`, `--strip-debug`, `--strip-unneeded` (the debug sections, tcc's `.stab` included, and the local symbols no relocation uses; GRUB's modules), `-K/--keep-symbol`, `--add-section NAME=FILE`, `strip -o OUT`, `--set-section-flags SEC=…`, `-w --strip-unneeded-symbol=glob`, in-place operation; a relocation section goes with the section it relocates |
+| `objcopy` / `strip` | `-O binary` (with `-R`, `-j`, `-S`), ELF→ELF copy with `-R/--remove-section=glob` (incl. `!glob`), `-S`, `--strip-debug`, `--strip-unneeded` (the debug sections, tcc's `.stab` included, and the local symbols no relocation uses; GRUB's modules), `-K/--keep-symbol`, `--add-section NAME=FILE`, `strip -o OUT`; as `strip`, GNU strip's options and default: no stripping option is `--strip-all` (`--strip-unneeded` for a relocatable object), `-s` is `--strip-all`, `-S`/`-g`/`-d` `--strip-debug`, several files stripped in place; `--strip-all` keeps the allocated (dynamic) relocation sections, as GNU strip does, `--set-section-flags SEC=…`, `-w --strip-unneeded-symbol=glob`, in-place operation; a relocation section goes with the section it relocates |
 | `readelf` | `-r` / `-rW` (relocations), GNU-like output; everything else is unimplemented |
 | `ar` | `c r q s S T D P t x`; thin archives byte-identical to GNU ar's deterministic output (member names relative to the archive directory, like bfd) |
 
@@ -56,6 +56,9 @@ All 28 checks pass against the reference tree of 2026-10-22.
    `SIZEOF_HEADERS`, `AT()`, `PROVIDE`, `ASSERT`, …).  Empty output sections are removed
    unless they assign to `.` or contain KEEP'd/linker-created input; symbols assigned
    relative to a removed section are moved to a neighbouring section like bfd's fix_syms.
+   A removed section keeps the address where it would have started, and the labels and
+   section symbols of its (empty) inputs resolve there, as with GNU ld (they resolved to 0:
+   GRUB's i386-pc decompressor references `decompressor_end`, a label in an empty `.bss`).
 6. Relocations: R_X86_64_{64,32,32S,PC32,PLT32,PC64,16,PC16,8,PC8} and R_386_{32,PC32,
    PLT32,16,PC16,8,PC8,GOTOFF,GOTPC} (the GOT-relative pair of the 32-bit decompressor and
    vDSO, computed against a linker-defined `_GLOBAL_OFFSET_TABLE_`; no GOT is built).  GOTPCREL/GOTPCRELX/REX_GOTPCRELX are relaxed exactly like GNU ld

@@ -11,7 +11,10 @@ int main(int argc, char **argv)
     { const char *d = strrchr(tool, '-'); if (d) tool = d + 1; }
     progname = tool;
     if (!strcmp(tool, "nm")) return nm_main(argc, argv);
-    if (!strcmp(tool, "objcopy") || !strcmp(tool, "strip")) return objcopy_main(argc, argv);
+    if (!strcmp(tool, "objcopy") || !strcmp(tool, "strip")) {
+        tld_strip = !strcmp(tool, "strip");
+        return objcopy_main(argc, argv);
+    }
     if (!strcmp(tool, "readelf")) return readelf_main(argc, argv);
     if (!strcmp(tool, "ar")) return ar_main(argc, argv);
     progname = "ld";

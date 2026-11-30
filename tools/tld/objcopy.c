@@ -11,6 +11,7 @@
 static PArr remove_pats, keep_only, flag_sets, strip_sym_pats, redefines, strip_keep, add_secs;
 static const char *out_file;
 static int out_binary, strip_all, strip_debug, strip_unneeded, wildcard;
+int tld_strip;
 static const char *prefix_symbols;
 
 /* --prefix-symbols=PFX and --redefine-sym OLD=NEW: the new name of a symbol
@@ -54,7 +55,9 @@ static int section_removed(GElf *e, int i)
     if (pat_matches_list(&remove_pats, s->name)) return 1;
     if ((strip_all || strip_debug || strip_unneeded) && is_debug_sec(s->name)) return 1;
     if (strip_all && (s->type == SHT_SYMTAB || (i == e->strtab_idx && e->symtab_idx >= 0))) return 1;
-    if (strip_all && gelf_is_rel_section(s) && e->e_type != ET_REL) return 1;
+    /* not the dynamic relocations (.rela.got, .rela.dyn: allocated, read
+       by the loader), as with GNU strip */
+    if (strip_all && gelf_is_rel_section(s) && e->e_type != ET_REL && !(s->flags & SHF_ALLOC)) return 1;
     return 0;
 }
 
@@ -284,8 +287,10 @@ int objcopy_main(int argc, char **argv)
         else if (!strcmp(a, "-I") || !strcmp(a, "--input-target") || !strcmp(a, "-F") || !strcmp(a, "--target") || !strcmp(a, "-B")) { ARG(); }
         else if (!strcmp(a, "-R") || !strcmp(a, "--remove-section")) parr_add(&remove_pats, ARG());
         else if (!strcmp(a, "-j") || !strcmp(a, "--only-section")) parr_add(&keep_only, ARG());
-        else if (!strcmp(a, "-S") || !strcmp(a, "--strip-all")) strip_all = 1;
-        else if (!strcmp(a, "-g") || !strcmp(a, "--strip-debug")) strip_debug = 1;
+        /* strip: -s is --strip-all, -S/-g/-d --strip-debug; objcopy: -S is --strip-all */
+        else if (!strcmp(a, "--strip-all") || (tld_strip ? !strcmp(a, "-s") : !strcmp(a, "-S"))) strip_all = 1;
+        else if (!strcmp(a, "-g") || !strcmp(a, "--strip-debug")
+                 || (tld_strip && (!strcmp(a, "-S") || !strcmp(a, "-d")))) strip_debug = 1;
         else if (!strcmp(a, "--strip-unneeded")) strip_unneeded = 1;
         else if (!strcmp(a, "-K") || !strcmp(a, "--keep-symbol")) parr_add(&strip_keep, ARG());
         else if (!strcmp(a, "-o")) out_file = ARG(); /* strip -o OUT IN */
@@ -301,6 +306,29 @@ int objcopy_main(int argc, char **argv)
 #undef ARG
     }
     if (files.n < 1) fatal("usage: objcopy [options] in [out]");
+    if (tld_strip) {
+        /* GNU strip: without a stripping option all symbols and debug
+           sections go (--strip-all; for a relocatable object, whose
+           relocations need symbols, --strip-unneeded); each file is
+           stripped in place unless -o names the output (one file) */
+        int dflt = !strip_all && !strip_debug && !strip_unneeded && !keep_only.n;
+        if (files.n > 1 && out_file) fatal("strip: -o with more than one input");
+        for (i = 0; i < files.n; i++) {
+            in = files.p[i];
+            e = gelf_open(in);
+            if (dflt) {
+                strip_all = e->e_type != ET_REL;
+                strip_unneeded = e->e_type == ET_REL;
+            }
+            if (out_file) copy_elf(e, out_file);
+            else {
+                char *tmp = xasprintf("%s.tld-tmp", in);
+                copy_elf(e, tmp);
+                if (rename(tmp, in)) fatal("cannot rename %s: %s", tmp, strerror(errno));
+            }
+        }
+        return 0;
+    }
     in = files.p[0]; out = files.n > 1 ? files.p[1] : out_file;
     e = gelf_open(in);
     if (out_binary) {

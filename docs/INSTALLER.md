@@ -311,13 +311,30 @@ a global under `-mcmodel=large` is reached through `movabs`, as GCC does; since 
 `(%rip)` is the displacement as GNU as writes it (it was 4 less: the kernel's `_THIS_IP_` is `lea 0(%rip)`), and since
 fix 164 a label difference GNU as knows only after relaxation takes the long immediate or displacement, as with
 GNU as (cdboot.S and lnxboot.S are byte-identical now); since fix 165 alignment padding in code is GNU as's nops,
-and GRUB's relocator sources assemble byte-identical to GNU as too. The i386-pc target as a whole was
-not built again. GRUB's host tools were still built by gcc. The last gap, GRUB's genmoddep.awk calling gawk's
+and GRUB's relocator sources assemble byte-identical to GNU as too. GRUB's host tools were still
+built by gcc.
+
+The i386-pc target as a whole builds with tcc and tld (2026-11-30; configure as for efi, with
+`--target=i386 --with-platform=pc` and the i386 tcc): all 294 modules pass GRUB's module verifier,
+and boot.img, diskboot.img, cdboot.img, lnxboot.img, pxeboot.img, kernel.img and
+lzma_decompress.img are made. Two tld bugs it found are fixed: `strip` without a stripping option
+stripped nothing (GNU strip: everything), so kernel.img kept its `.stab` and symbols (253 KB
+instead of 72 KB), and the label `decompressor_end` in startup_raw.S's empty `.bss` resolved to
+address 0 (GNU ld: where the section would start), so the decompressor jumped nowhere
+(tools/tld/README.md). A disk with an MBR, a FAT partition and the image written by hand (boot.img
+in the MBR, core.img from sector 1; grub-bios-setup, a host tool, tried to resolve the host's root
+partition from the module directory) boots under SeaBIOS through grub.cfg to the i386 kernel and
+its Autarkeia banner, with the one part not built by tcc noted in the table below. The last gap, GRUB's genmoddep.awk calling gawk's
 `asorti()` (mawk, the host's awk, and busybox awk stop at it), is a GRUB patch now:
 patches/grub/upstreamable/0001 sorts the dependencies with a string insertion sort, and moddep.lst
 comes out the same; GRUB is not in sources.lock yet, the trial applies the series to GRUB 2.14.
-No gap of this track is open: every GRUB assembler file compared assembles (or links) byte-identical
-to GNU as's. What is left is building the i386-pc target as a whole and GRUB's host tools with tcc.
+Every GRUB assembler file compared assembles (or links) byte-identical to GNU as's. Open gaps:
+
+| Gap | Where | Effect on GRUB |
+|---|---|---|
+| tcc's code for GRUB's Reed-Solomon decoder (lib/reed_solomon.c, made into rs_decoder.h by `tcc -S`) is 2997 bytes, gcc -Os's 1305 (gcc inlines the static functions called once) | tcc code generator | lzma_decompress.img is 4208 bytes, the room before kernel.img (0x8200-0x9000) 3584: grub-mkimage stops with "Decompressor is too big", no i386-pc core.img. With gcc's rs_decoder.h (assembled by tcc, linked by tld) it is 2848 bytes and the image boots |
+| the efiemu runtime is compiled with `-m64 -mcmodel=large` by the i386 TARGET_CC | i386 tcc (no 64-bit code) | configure leaves efiemu out (booting an EFI system from BIOS through GRUB's EFI emulation) |
+| GRUB's host tools (grub-mkimage, grub-bios-setup, ...) | built by gcc | not tried with tcc yet |
 
 ## Open questions
 

@@ -1010,6 +1010,13 @@ static void layout_pass(void)
             if (!os) break;
             if (first) { first = 0; layout_orphans_after(NULL, &prev_alloc); }
             if (os->removed && !d->discard) {
+                /* an empty section: it takes no space, but labels and section
+                   symbols of its (empty) inputs are where it would start, as
+                   with GNU ld (GRUB's i386-pc startup_raw.S: "decompressor_end"
+                   in an empty .bss) */
+                uint64_t al = 1;
+                PARR_FOREACH(InSec *, s, os->insecs) if (s->g->addralign > al) al = s->g->addralign;
+                os->addr = align_up(dot, al);
                 /* evaluate assignments inside for symbol definitions (fixed up later) */
                 OSec *saved = cur_os; cur_os = os; in_section = 1;
                 for (Stmt *c = d->children; c; c = c->next) if (c->kind == S_ASSIGN) define_script_symbol(c);
@@ -1234,6 +1241,8 @@ static int resolve_reloc_symbol(InSec *s, GRel *r, uint64_t *S, Symbol **symp, I
         if (ds->discarded || !ds->out || ds->out->removed) {
             if (!(s->g->flags & SHF_ALLOC)) { *S = 0; return 1; }
             if (ds->discarded) { reloc_error(s, r->offset, "`%s' referenced in section `%s' of %s: defined in discarded section `%s' of %s", gs->name, s->g->name, o->name, ds->g->name, o->name); return 0; }
+            /* in an empty (removed) output section: where it would start */
+            if (ds->out && ds->out->removed && (ds->g->flags & SHF_ALLOC)) { *S = ds->out->addr + (ELF32_ST_TYPE(gs->info) == STT_SECTION ? 0 : gs->value); return 1; }
             *S = 0; return 1;
         }
         *defsec = ds;

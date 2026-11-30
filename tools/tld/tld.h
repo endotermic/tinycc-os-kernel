@@ -125,6 +125,7 @@ int archive_load_member(Archive *ar, ArMember *m);
 int ld_main(int argc, char **argv);
 int nm_main(int argc, char **argv);
 int objcopy_main(int argc, char **argv);
+extern int tld_strip;   /* invoked as strip: its option meanings and default */
 int readelf_main(int argc, char **argv);
 int ar_main(int argc, char **argv);
 
