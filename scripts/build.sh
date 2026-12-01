@@ -1702,7 +1702,7 @@ step_selfhost() {
     mkdir -p "$STAGE/usr/include" && cp -a "$KHDR/include/." "$STAGE/usr/include/"
     # 5. the image: the busybox image's manifest + the guest tcc tree + this tree
     TOOLS=$B/tools; mkdir -p "$TOOLS"
-    [ -x "$TOOLS/gen_init_cpio" ] || gcc -O2 -o "$TOOLS/gen_init_cpio" "$LINUX/usr/gen_init_cpio.c"
+    build_gen_init_cpio
     export BUSYBOX_INIT=$ROOT/userland/busybox-init.c BUSYBOX=$B/busybox/busybox UDHCPC_SCRIPT=$ROOT/userland/udhcpc-script.c DEVICES_TEST=$ROOT/userland/devices-test.c FIRMWARE_MEDIUM=$ROOT/userland/firmware-medium.c VBOX_DISPLAY=$ROOT/userland/vbox-display.c ETC=$ROOT/userland/etc HELLO=$ROOT/userland/hello.c
     { cat "$ROOT/userland/initramfs.list"
       "$ROOT/userland/dir2list.sh" "$STAGE_TCC"
@@ -1715,12 +1715,22 @@ step_selfhost() {
     echo "   boot it with ./run.sh --selfhost (1.5 GB RAM, every CPU); inside: build-kernel, then send-file"
 }
 
+# build_gen_init_cpio: $TOOLS/gen_init_cpio from the kernel tree (usr/ in older kernels,
+# scripts/ in current master)
+build_gen_init_cpio() {
+    [ -x "$TOOLS/gen_init_cpio" ] && return
+    for f in "$LINUX/scripts/gen_init_cpio.c" "$LINUX/usr/gen_init_cpio.c"; do
+        [ -f "$f" ] && { gcc -O2 -o "$TOOLS/gen_init_cpio" "$f"; return; }
+    done
+    die "no gen_init_cpio.c in $LINUX (scripts/ or usr/)"
+}
+
 step_initramfs() {
     need_src linux
     [ -x "$TCC" ] || die "no host tcc: run the host-tcc step first"
     msg "initramfs images -> $O"
     TOOLS=$B/tools; mkdir -p "$TOOLS"
-    [ -x "$TOOLS/gen_init_cpio" ] || gcc -O2 -o "$TOOLS/gen_init_cpio" "$LINUX/usr/gen_init_cpio.c"
+    build_gen_init_cpio
     "$TCC_TARGET" -B"$TCCSRC" -I"$TCCSRC/include" -nostdlib -static -o "$B/init" "$ROOT/userland/init.c"
     export INIT=$B/init BUSYBOX_INIT=$ROOT/userland/busybox-init.c BUSYBOX=$B/busybox/busybox UDHCPC_SCRIPT=$ROOT/userland/udhcpc-script.c DEVICES_TEST=$ROOT/userland/devices-test.c FIRMWARE_MEDIUM=$ROOT/userland/firmware-medium.c VBOX_DISPLAY=$ROOT/userland/vbox-display.c ETC=$ROOT/userland/etc HELLO=$ROOT/userland/hello.c
     "$TOOLS/gen_init_cpio" "$ROOT/userland/initramfs-nolibc.list" > "$O/initramfs-nolibc.cpio"
