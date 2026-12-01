@@ -28,7 +28,11 @@
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/swap.h>
+#include <sys/sysmacros.h>
 #include <sys/utsname.h>
+#include <pwd.h>
 #include <sys/wait.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -40,8 +44,17 @@
 #include <time.h>
 
 /* the account the consoles log in as (login -f: no password asked); the gettys and xdm
- * ask the passwords of /etc/shadow */
+ * ask the passwords of /etc/shadow.  An installed system (below) has no such account: its
+ * consoles ask for a login, and tcc.startx runs as the user of the installation (UID 1000) */
 #define CONSOLE_USER "ada"
+
+/* Installed on a disk (docs/INSTALLER.md, stage 3): the root is the ext4 file system the
+ * kernel mounted read-only (root=PARTUUID=... ro), not the RAM file system of the live image.
+ * Then /init checks it (e2fsck -p), remounts it read-write, mounts /etc/fstab's file systems
+ * and tmpfs on /tmp and /run, and at shutdown remounts it read-only again. */
+static int installed;
+static char root_dev[64], root_partuuid[64];
+static const char *console_user(void);
 
 static int exists(const char *p) { struct stat st; return stat(p, &st) == 0; }
 static int is_exec(const char *p) { struct stat st; return stat(p, &st) == 0 && S_ISREG(st.st_mode) && access(p, X_OK) == 0; }
@@ -411,11 +424,25 @@ static void banner(FILE *out)
         fprintf(out, "*** screen: VGA text console, tty1-tty6; logins on tty2-tty4 (Alt-F2..F4)\n");
     }
     device_lines(out);
-    fprintf(out, "*** accounts: ada (lovelace), grace (hopper), dennis (ritchie); root has no password.  This shell is ada's; su gives root: builds, mounts and the self-hosting commands need it\n");
-    if (is_exec("/usr/bin/xdm"))
-        fprintf(out, "*** graphical login: xdm (the ISO's default; tcc.xdm on the command line, run.sh --xdm): the greeter lists the accounts, the session is %s\n",
-                is_exec("/usr/bin/jwm") ? "JWM and its desktop (Log out in JWM's menu returns to the greeter)" : "links -g");
-    fprintf(out, "*** 'exit' (or Ctrl-D) in the console's shell shuts the machine down\n\n");
+    if (installed) {
+        char *inst = read_file("/etc/autarkeia-installed", NULL), *d = inst ? strstr(inst, "date=") : NULL;
+        if (d)
+            d[strcspn(d, "\n")] = 0;
+        fprintf(out, "*** installed on %s (PARTUUID %s, ext4)%s%s; /etc/fstab mounted, /tmp and /run in RAM\n",
+                root_dev, *root_partuuid ? root_partuuid : "?", d ? ", " : "", d ? d + 5 : "");
+        free(inst);
+        fprintf(out, "*** accounts: root and %s, with the passwords set at installation; su gives root\n", console_user());
+        if (is_exec("/usr/bin/xdm"))
+            fprintf(out, "*** graphical login: xdm (GRUB's default entry): the session is %s\n",
+                    is_exec("/usr/bin/jwm") ? "JWM and its desktop (Log out in JWM's menu returns to the greeter)" : "links -g");
+        fprintf(out, "*** poweroff or reboot (as root, or JWM's menu) ends the machine; the root is remounted read-only first\n\n");
+    } else {
+        fprintf(out, "*** accounts: ada (lovelace), grace (hopper), dennis (ritchie); root has no password.  This shell is ada's; su gives root: builds, mounts and the self-hosting commands need it\n");
+        if (is_exec("/usr/bin/xdm"))
+            fprintf(out, "*** graphical login: xdm (the ISO's default; tcc.xdm on the command line, run.sh --xdm): the greeter lists the accounts, the session is %s\n",
+                    is_exec("/usr/bin/jwm") ? "JWM and its desktop (Log out in JWM's menu returns to the greeter)" : "links -g");
+        fprintf(out, "*** 'exit' (or Ctrl-D) in the console's shell shuts the machine down\n\n");
+    }
     fflush(out);
 }
 
@@ -450,15 +477,16 @@ static pid_t spawn_on_tty(const char *tty, char *const argv[], int with_banner)
  * a getty on each, which runs login (/etc/passwd: root, no password) and then the shell;
  * when the session ends, a new getty.  tty1 keeps the shell with the banner, the X server
  * (startx) takes the next free terminal after these. */
-#define NGETTY 3
-static struct { const char *tty; pid_t pid; time_t started; } gettys[NGETTY] = { { "tty2" }, { "tty3" }, { "tty4" } };
+#define NGETTY 4
+/* the fourth: tty1 on an installed system (its console shell is a login prompt there) */
+static struct { const char *tty; pid_t pid; time_t started; } gettys[NGETTY] = { { "tty2" }, { "tty3" }, { "tty4" }, { NULL } };
 
 static void spawn_getty(int i)
 {
     char dev[32];
-    snprintf(dev, sizeof dev, "/dev/%s", gettys[i].tty);
+    snprintf(dev, sizeof dev, "/dev/%s", gettys[i].tty ? gettys[i].tty : "");
     gettys[i].pid = -1;
-    if (!exists(dev))
+    if (!gettys[i].tty || !exists(dev))
         return;
     gettys[i].started = time(NULL);
     /* getty opens the terminal itself and makes it the controlling terminal of its new
@@ -501,9 +529,180 @@ static void wait_for(pid_t pid)
     }
 }
 
+/* the value of KEY= in a sysfs uevent file, into out ("" when it is not there) */
+static void uevent_value(const char *file, const char *key, char *out, size_t len)
+{
+    char *s = read_file(file, NULL), *p;
+    size_t k = strlen(key);
+    out[0] = 0;
+    for (p = s; p && *p; ) {
+        char *e = strchr(p, '\n');
+        if (e)
+            *e = 0;
+        if (strncmp(p, key, k) == 0 && p[k] == '=')
+            snprintf(out, len, "%s", p + k + 1);
+        p = e ? e + 1 : NULL;
+    }
+    free(s);
+}
+
+/* the device node of the partition with this PARTUUID (/sys/class/block/<p>/uevent), 0 if found */
+static int partuuid_dev(const char *uuid, char *out, size_t len)
+{
+    DIR *d = opendir("/sys/class/block");
+    struct dirent *e;
+    char f[300], v[64];
+    if (!d)
+        return -1;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.')
+            continue;
+        snprintf(f, sizeof f, "/sys/class/block/%s/uevent", e->d_name);
+        uevent_value(f, "PARTUUID", v, sizeof v);
+        if (*v && strcasecmp(v, uuid) == 0) {
+            snprintf(out, len, "/dev/%s", e->d_name);
+            closedir(d);
+            return 0;
+        }
+    }
+    closedir(d);
+    return -1;
+}
+
+/* a shell on the console for a root that needs repairs by hand, then a reboot */
+static void repair_shell(const char *why)
+{
+    printf("\n*** %s\n*** the root file system %s is still read-only: run  e2fsck %s  by hand, then exit to reboot\n\n",
+           why, root_dev, root_dev);
+    runl("/bin/busybox", "cttyhack", "/bin/busybox", "sh", NULL);
+    sync();
+    reboot(RB_AUTOBOOT);
+}
+
+/* the installed system's start: the root checked (still read-only) and remounted read-write,
+ * tmpfs on /tmp and /run, the host name, /etc/fstab's file systems and swap */
+static void disk_root_up(void)
+{
+    struct stat st;
+    char f[96], line[512];
+    FILE *fs;
+    int rc;
+    /* the root's device: its number, then sysfs for the name and the PARTUUID */
+    if (stat("/", &st) == 0) {
+        char name[48];
+        snprintf(f, sizeof f, "/sys/dev/block/%u:%u/uevent", major(st.st_dev), minor(st.st_dev));
+        uevent_value(f, "DEVNAME", name, sizeof name);
+        uevent_value(f, "PARTUUID", root_partuuid, sizeof root_partuuid);
+        if (*name)
+            snprintf(root_dev, sizeof root_dev, "/dev/%s", name);
+    }
+    if (!*root_dev)
+        repair_shell("cannot find the root file system's device");
+    /* e2fsck -p: 0 clean, 1 errors corrected, 2 corrected and the system should be rebooted
+     * (the kernel's view of the mounted root is stale), 4 and more: left uncorrected */
+    rc = runl("/usr/sbin/e2fsck", "-p", root_dev, NULL);
+    if (rc & 2) {
+        printf("*** e2fsck repaired the root file system %s: rebooting\n", root_dev);
+        fflush(NULL);
+        sync();
+        reboot(RB_AUTOBOOT);
+    }
+    if (rc >= 4)
+        repair_shell(rc == 127 ? "no /usr/sbin/e2fsck to check the root file system" : "e2fsck found errors on the root file system it could not correct");
+    if (mount("", "/", "", MS_REMOUNT, NULL) < 0)
+        repair_shell("cannot remount the root file system read-write");
+    mkdir("/tmp", 01777);
+    mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777");
+    mkdir("/run", 0755);
+    mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755");
+    if ((fs = fopen("/etc/hostname", "r"))) {
+        if (fgets(line, sizeof line, fs)) {
+            line[strcspn(line, "\r\n")] = 0;
+            if (*line)
+                sethostname(line, strlen(line));
+        }
+        fclose(fs);
+    }
+    /* /etc/fstab: PARTUUID= (or a device path) DIR TYPE OPTIONS; the root is mounted already */
+    if ((fs = fopen("/etc/fstab", "r"))) {
+        while (fgets(line, sizeof line, fs)) {
+            char spec[128], dir[128], type[32], opts[128], dev[64];
+            if (line[0] == '#' || sscanf(line, "%127s %127s %31s %127s", spec, dir, type, opts) != 4)
+                continue;
+            if (strcmp(dir, "/") == 0)
+                continue;
+            if (strncmp(spec, "PARTUUID=", 9) == 0) {
+                if (partuuid_dev(spec + 9, dev, sizeof dev) < 0) {
+                    printf("*** fstab: no partition %s for %s\n", spec, dir);
+                    continue;
+                }
+            } else
+                snprintf(dev, sizeof dev, "%s", spec);
+            if (strcmp(type, "swap") == 0) {
+                if (swapon(dev, 0) < 0)
+                    printf("*** fstab: swapon %s: %s\n", dev, strerror(errno));
+                continue;
+            }
+            mkdir(dir, 0755);
+            if (runl("/bin/busybox", "mount", "-t", type, "-o", opts, dev, dir, NULL) != 0)
+                printf("*** fstab: cannot mount %s on %s\n", dev, dir);
+        }
+        fclose(fs);
+    }
+}
+
+/* the installed system's end, after every other process has gone: swap off, the other file
+ * systems unmounted (the last mounted first), the root remounted read-only, so that the next
+ * boot finds it clean */
+static void disk_root_down(void)
+{
+    char *m, *p, *lines[64];
+    int n = 0;
+    FILE *sw;
+    char line[256], dev[200];
+    if (!installed)
+        return;
+    sync();
+    if ((sw = fopen("/proc/swaps", "r"))) {
+        while (fgets(line, sizeof line, sw))
+            if (line[0] == '/' && sscanf(line, "%199s", dev) == 1)
+                swapoff(dev);
+        fclose(sw);
+    }
+    if ((m = read_file("/proc/mounts", NULL))) {
+        for (p = strtok(m, "\n"); p && n < 64; p = strtok(NULL, "\n"))
+            lines[n++] = p;
+        while (n-- > 0) {
+            char src[200], dir[200];
+            if (sscanf(lines[n], "%199s %199s", src, dir) != 2)
+                continue;
+            if (!strcmp(dir, "/") || !strcmp(dir, "/dev") || !strcmp(dir, "/proc") || !strcmp(dir, "/sys"))
+                continue;
+            umount2(dir, 0);
+        }
+        free(m);
+    }
+    sync();
+    if (mount("", "/", "", MS_REMOUNT | MS_RDONLY, NULL) < 0) {
+        snprintf(line, sizeof line, "*** cannot remount the root read-only: %s\n", strerror(errno));
+        write(1, line, strlen(line));
+    } else
+        write(1, "*** root file system remounted read-only\n", 41);
+}
+
 static void power_off(void)
 {
     fflush(NULL);
+    /* an installed system: every other process ended first, so that the root can go
+     * read-only */
+    if (installed) {
+        kill(-1, SIGTERM);
+        sleep(1);
+        kill(-1, SIGKILL);
+        for (int i = 0; i < 40 && waitpid(-1, NULL, WNOHANG) >= 0; i++)
+            usleep(50000);
+        disk_root_down();
+    }
     /* let the console UART send what was printed: reboot(2) would cut the last line */
     tcdrain(1);
     usleep(200000);
@@ -548,6 +747,7 @@ static void on_shutdown_signal(int sig)
         how = RB_AUTOBOOT;
     } else
         say(how == RB_AUTOBOOT ? "*** rebooting\n" : "*** halting: the machine can be switched off\n");
+    disk_root_down();
     tcdrain(1);
     usleep(200000);
     sync();
@@ -576,6 +776,16 @@ static int send_if_exists(const char *file)
     return exists(file) ? runl("send-file", file, NULL) : 0;
 }
 
+/* the user the graphical mode without a login runs as: the live image's console user, or
+ * the installation's (UID 1000) */
+static const char *console_user(void)
+{
+    struct passwd *pw;
+    if (installed && (pw = getpwuid(1000)))
+        return pw->pw_name;
+    return CONSOLE_USER;
+}
+
 int main(void)
 {
     char *s, *p, *primary = NULL;
@@ -586,7 +796,18 @@ int main(void)
     mount("devpts", "/dev/pts", "devpts", 0, "mode=620,ptmxmode=666");
     mount("proc", "/proc", "proc", 0, NULL);
     mount("sysfs", "/sys", "sysfs", 0, NULL);
-    runl("/bin/busybox", "--install", "-s", NULL);
+    /* installed on a disk: the root is ext4 (the live image's is a ramfs); checked and made
+     * writable before anything writes to it */
+    {
+        struct statfs sf;
+        installed = statfs("/", &sf) == 0 && sf.f_type == 0xEF53;    /* EXT4_SUPER_MAGIC */
+    }
+    if (installed)
+        disk_root_up();
+    /* the applets' links: made at every boot of the live image; on a disk they stay (made at
+     * the first boot) */
+    if (!installed || !exists("/bin/ls"))
+        runl("/bin/busybox", "--install", "-s", NULL);
     /* the kernel gives PID 1 no PATH; busybox's default, so that the shells see the same */
     if (!getenv("PATH"))
         setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
@@ -603,7 +824,7 @@ int main(void)
     /* the ISO's firmware files (tcc.firmware= on GRUB's command line): mount the boot medium,
      * hand its /firmware to the firmware loader and probe again the devices that missed it,
      * before the network comes up (r8169 loads its files when the interface goes up) */
-    if (is_exec("/usr/sbin/firmware-medium"))
+    if (!installed && is_exec("/usr/sbin/firmware-medium"))
         runl("/usr/sbin/firmware-medium", NULL);
     /* VirtualBox: the screen follows the window (vbox-display.c), in the background for as
      * long as the machine runs; its vboxguest session is what tells VirtualBox that the
@@ -634,8 +855,15 @@ int main(void)
      * variables); login sets HOME, USER and the identity and makes the terminal the user's.
      * su (busybox is setuid root, root has no password) gives a root shell for what needs
      * it: builds, mounts, the self-hosting commands. */
-    if (exists("/dev/tty1") && (!primary || strcmp(primary, "tty0") != 0))
-        spawn_on_tty("/dev/tty1", (char *[]){ "login", "-p", "-f", CONSOLE_USER, NULL }, 1);
+    /* An installed system has no account without a password: tty1 gets a getty like
+     * tty2-tty4 (its banner first), and the console a login prompt (below) */
+    if (exists("/dev/tty1") && (!primary || strcmp(primary, "tty0") != 0)) {
+        if (installed) {
+            gettys[3].tty = "tty1";
+            spawn_on_tty("/dev/tty1", (char *[]){ "/bin/busybox", "true", NULL }, 1);
+        } else
+            spawn_on_tty("/dev/tty1", (char *[]){ "login", "-p", "-f", CONSOLE_USER, NULL }, 1);
+    }
     if (exists("/dev/tty1"))
         start_gettys();
     if (primary && strncmp(primary, "ttyS", 4) == 0)
@@ -699,7 +927,7 @@ int main(void)
         /* as the user, like a startx typed in a shell: su (root asks no password) runs the
          * command through the user's shell; Xfbdev is setuid root for its part */
         snprintf(cmd, sizeof cmd, "startx%s%s", url ? " " : "", url ? url : "");
-        spawn_on_tty(NULL, (char *[]){ "su", CONSOLE_USER, "-c", cmd, NULL }, 0);
+        spawn_on_tty(NULL, (char *[]){ "su", (char *)console_user(), "-c", cmd, NULL }, 0);
     }
     /* tcc.xdm (run.sh --xdm, the ISO's default entry): the graphical login: xdm starts the X
      * server on tty5 (/etc/X11/xdm/Xservers), shows its greeter with the helper text, and
@@ -713,6 +941,13 @@ int main(void)
             printf("*** tcc.xdm: no /usr/bin/xdm in this image (scripts/build.sh xdm)\n");
     }
     free(s);
+    /* installed: a login prompt on the console, again after every session (poweroff or
+     * reboot ends the machine); live: ada's shell, and its end reboots */
+    if (installed)
+        for (;;) {
+            wait_for(spawn_on_tty(NULL, (char *[]){ "cttyhack", "login", "-p", NULL }, 0));
+            sleep(1);
+        }
     wait_for(spawn_on_tty(NULL, (char *[]){ "cttyhack", "login", "-p", "-f", CONSOLE_USER, NULL }, 0));
     printf("*** shell exited, rebooting\n");
     power_off();

@@ -6,12 +6,17 @@
 # is checked from the host with debugfs (owners, modes and setuid bits of the system, the
 # accounts in /etc/passwd, /etc/shadow, /etc/group, fstab, the self-hosting tree's git
 # repository, the firmware) and booted in QEMU on SeaBIOS and on OVMF to the system's banner,
-# with the root mounted from the disk.  (The console login and a writable root are stage 3.)
+# with the root mounted from the disk.  Then stage 3's checks, on the serial console: log in as
+# the test user with the test password, the root read-write, the host name, the applet links
+# kept on the disk, the banner without the demo accounts, a file written, poweroff remounting the
+# root read-only (the host's e2fsck -fn finds the disk clean); on OVMF the file still there, then
+# QEMU killed in the middle of a 200 MB write; the next boot replays the journal, comes up, logs
+# in, the file intact, and the disk is clean at the end.
 #
 #   tests/installer/disk-image.sh [--arch x86_64|i386] [--size SIZE] [--swap SIZE]
 #
 # The image is build/<arch>/disk-test/disk.img (default 12G, sparse; QEMU runs it with
-# snapshot=on); TIMEOUT (default 90 s) caps each boot, the QEMU process is capped at 1500 MB.
+# snapshot=on for the first two boots, writable for the stage-3 sessions); TIMEOUT (default 90 s) caps each boot, the QEMU process is capped at 1500 MB.
 # Exit status: the number of failed checks.
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 . "$ROOT/scripts/lib.sh"
@@ -90,6 +95,85 @@ for fw in bios efi; do
     check "$fw: root mounted from the disk"  "$(grep -aqE 'VFS: Mounted root \(ext4 filesystem\) readonly' "$LOG.txt" && echo ok || echo "no (log $LOG.txt)")"
     check "$fw: banner"                     "$(grep -aq '^\*\*\* Autarkeia OS:' "$LOG.txt" && echo ok || echo "no (log $LOG.txt)")"
 done
+# ---- stage 3: the installed system boots on to a login, writes, shuts down cleanly ------
+# sessions on the serial console through a FIFO: wait for a text in the log, then type
+qemu_args() { # FW: the machine for the firmware, the disk writable (no snapshot)
+    set -- -m 512 -display none -monitor none -serial stdio -no-reboot -net none \
+        -drive file="$D/disk.img",format=raw
+    if [ "$1" = efi ]; then
+        cp /usr/share/OVMF/OVMF_VARS_4M.fd "$D/vars.fd"
+        echo -machine q35,accel=kvm:tcg -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+            -drive if=pflash,format=raw,file="$D/vars.fd" "$@"
+    else echo -machine pc,accel=kvm:tcg "$@"; fi
+}
+start() { # NAME FW
+    S=$D/$1.log; rm -f "$S" "$D/in.fifo"; mkfifo "$D/in.fifo"
+    $scope timeout "${TIMEOUT:-90}" qemu-system-x86_64 $(qemu_args "$2") < "$D/in.fifo" > "$S" 2>&1 &
+    qpid=$!; exec 3>"$D/in.fifo"
+}
+wait_text() { # TEXT SECONDS: 0 when the log has it in time
+    i=0; while [ $i -lt $(($2 * 2)) ]; do grep -aqF -- "$1" "$S" 2>/dev/null && return 0; kill -0 $qpid 2>/dev/null || break; sleep 0.5; i=$((i + 1)); done
+    grep -aqF -- "$1" "$S" 2>/dev/null
+}
+send() { printf '%s\n' "$1" >&3; }
+login_() { # log in as tester; 0 when a shell answered
+    wait_text "login:" 60 || return 1
+    sleep 1; send tester; wait_text "Password:" 10 || return 1; send "$up"
+    send 'echo LOGGED-IN-$(id -un)'; wait_text "LOGGED-IN-tester" 20
+}
+stop() { # wait up to SECONDS for QEMU to end by itself, else kill it
+    i=0; while kill -0 $qpid 2>/dev/null && [ $i -lt $(($1 * 2)) ]; do sleep 0.5; i=$((i + 1)); done
+    kill $qpid 2>/dev/null; wait $qpid 2>/dev/null; exec 3>&-; rm -f "$D/in.fifo"
+    tr -d '\r' < "$S" | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' > "$S.txt"
+}
+scope=; ! systemd-run --user --scope -q true 2>/dev/null || scope="systemd-run --user --scope -q -E TMPDIR=$TMPDIR -p MemoryMax=1500M --"
+
+msg "disk-test: stage 3, SeaBIOS: log in, write, power off"
+start session1 bios
+if login_; then
+    check "bios: login as tester with its password" ok
+    send 'grep " / " /proc/mounts | sed "s/^/ROOTMOUNT /"; echo HOST-$(hostname); echo stage3-$$ > ~/f; sync; ls -l /bin/ls | sed "s/^/LSLINK /"'
+    wait_text "LSLINK" 20
+    check "bios: root mounted read-write"   "$(grep -aE 'ROOTMOUNT /dev/[a-z0-9]+ / ext4 rw' "$S" >/dev/null && echo ok || echo "$(grep -a ROOTMOUNT "$S" | tail -1)")"
+    check "bios: host name from /etc/hostname" "$(grep -aq 'HOST-autarkeia' "$S" && echo ok || echo no)"
+    check "bios: applet links on the disk" "$(grep -aq 'LSLINK l' "$S" && echo ok || echo no)"
+    check "bios: the banner says installed"  "$(grep -aq '^\*\*\* installed on /dev/' "$S" && echo ok || echo no)"
+    check "bios: no demo accounts in the banner" "$(grep -aq 'ada (lovelace)' "$S" && echo "listed" || echo ok)"
+    send poweroff
+    wait_text "remounted read-only" 30
+    stop 20
+    check "bios: poweroff remounts the root read-only" "$(grep -aq 'root file system remounted read-only' "$S.txt" && echo ok || echo "no (log $S.txt)")"
+else
+    stop 1; check "bios: login as tester with its password" "no (log $S.txt)"
+fi
+check "disk clean after the poweroff (host e2fsck)" "$(e2fsck -fn "$I" >/dev/null 2>&1 && echo ok || echo "e2fsck -fn reports problems")"
+
+msg "disk-test: stage 3, OVMF: the file is still there; then a crash in the middle of a write"
+start session2 efi
+if login_; then
+    check "efi: login" ok
+    send 'echo FILE-$(cat ~/f)'; wait_text "FILE-" 20
+    check "efi: the file written in the first session" "$(grep -aq 'FILE-stage3-' "$S" && echo ok || echo no)"
+    send 'dd if=/dev/urandom of=$HOME/big bs=1M count=200 & sleep 2; echo WRITING'
+    wait_text WRITING 30; sleep 1
+    stop 0     # killed in the middle of the write: no clean shutdown
+    check "efi: killed in the middle of a write" ok
+else
+    stop 1; check "efi: login" "no (log $S.txt)"
+fi
+msg "disk-test: stage 3, SeaBIOS after the crash: journal replay, the system comes up"
+start session3 bios
+if login_; then
+    check "after the crash: the system comes up and logs in" ok
+    send 'echo FILE-$(cat ~/f)'; wait_text "FILE-" 20
+    check "after the crash: the earlier file intact" "$(grep -aq 'FILE-stage3-' "$S" && echo ok || echo no)"
+    send poweroff; wait_text "remounted read-only" 30
+    stop 20
+else
+    stop 1; check "after the crash: the system comes up and logs in" "no (log $S.txt)"
+fi
+check "disk clean at the end (host e2fsck)" "$(e2fsck -fn "$I" >/dev/null 2>&1 && echo ok || echo "e2fsck -fn reports problems")"
+
 rm -f "$D/accounts"
 [ $fails = 0 ] && msg "disk-test $ARCH: all checks passed" || msg "disk-test $ARCH: $fails checks failed"
 exit $fails

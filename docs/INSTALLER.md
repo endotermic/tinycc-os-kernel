@@ -306,10 +306,10 @@ questions were checked through a pty (refusals, and hashes that match the typed 
 Not run yet: `--device` (needs sudo and a spare drive or `INSTALL_ALLOW_LOOP=1` with a loop
 device).
 
-What the boots show for stage 3: the root is mounted read-only and `/init` then fails to make
-busybox's applet links (`busybox --install -s` on a read-only root), the console shell is a
-`login -f ada` (CONSOLE_USER in busybox-init.c), which no longer exists, so the machine reboots
-after the banner, and the banner and the xdm greeter still list the demo accounts.
+What the boots showed for stage 3 (fixed there): the root was read-only when `/init` made
+busybox's applet links, the console shell was a `login -f ada` (no such account any more), so
+the machine rebooted after the banner, and the banner and the xdm greeter listed the demo
+accounts.
 
 ## Changes to `/init` (`userland/busybox-init.c`) for a disk root
 
@@ -324,6 +324,25 @@ after the banner, and the banner and the xdm greeter still list the demo account
 - The banner says "installed on <disk> (PARTUUID ...)" instead of "running from RAM".
 - Anything that writes into `/etc` at boot must not grow files on every boot (check
   `udhcpc-script.c`, resolv.conf, the xdm and startx scripts).
+
+Status 2026-12-02: **done** (`userland/busybox-init.c`).  `/init` tells the two apart by
+`statfs("/")` (ext4's magic).  Installed: the root's device from `stat("/")` and sysfs
+(`/sys/dev/block/MAJ:MIN/uevent`: DEVNAME, PARTUUID), `e2fsck -p` on it while it is read-only
+(exit 1: on; 2: reboot; 4 or more, or no e2fsck: a shell on the console with the message),
+the remount read-write, tmpfs on `/tmp` and `/run`, the host name, then `/etc/fstab` read by
+`/init` itself (a `PARTUUID=` is found in `/sys/class/block/*/uevent`; swap with swapon(2), the
+rest with busybox mount); `busybox --install -s` only when the links are missing (first boot),
+no firmware-medium.  The consoles ask for a login: a getty on tty1 as well (after the banner),
+and on the console a `login` prompt again after every session; tcc.startx runs as the user of
+UID 1000.  At poweroff, reboot or halt, after the other processes: swapoff, the other file
+systems unmounted, the root remounted read-only ("root file system remounted read-only").
+The banner says "installed on /dev/sda4 (PARTUUID ..., ext4), <date>" and names root and the
+user instead of the demo accounts; Xsetup_0 starts no help window when
+`/etc/autarkeia-installed` exists.  Nothing at boot appends to files (udhcpc's resolv.conf is
+rewritten, xdm's pid file too).  `tests/installer/disk-image.sh` checks it on x86_64 and i386
+(36 checks: login, rw root, file kept across boots and firmwares, clean shutdown, QEMU killed
+in a 200 MB write: the kernel replays the journal, e2fsck -p finds the root clean, the system
+comes up); devices-test (18/18) and the stage-1 test still pass with the live image's /init.
 
 ## Stages
 

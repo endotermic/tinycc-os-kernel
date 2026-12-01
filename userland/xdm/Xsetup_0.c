@@ -34,6 +34,10 @@ int main(void)
             kill(old, SIGTERM);
         fclose(f);
     }
+    /* an installed system (docs/INSTALLER.md) has none of the live image's demo accounts the
+     * helper text lists: its greeter asks for a login, with no help window */
+    if (access("/etc/autarkeia-installed", F_OK) == 0)
+        return 0;
     pid = fork();
     if (pid == 0) {
         setsid();
