@@ -1,0 +1,4 @@
+# /etc/fstab of an installed Autarkeia OS (written by @WRITER@)
+PARTUUID=@ROOT_PARTUUID@  /          ext4  defaults,errors=remount-ro  0 1
+PARTUUID=@ESP_PARTUUID@  /boot/efi  vfat  umask=0077                  0 2
+@SWAP_LINE@

@@ -272,6 +272,45 @@ for a virtual machine:
   unless `--yes`; `INSTALL_ALLOW_LOOP=1` for loop devices;
 - `--verify` reads back the boot files like `files` mode, and runs `e2fsck -fn` on the root.
 
+Status 2026-12-02: **done for disk images, not yet run on a drive.**  `install.sh --mode disk`
+asks for the ISO, the drive (or takes `--image FILE --size SIZE`), the user's login name and the
+two passwords (each twice, without echo, at least 8 characters, none of the published ones;
+hashed with `openssl passwd -6`), or takes `--accounts FILE` with the hashes; then
+`boot/write-disk.sh` writes:
+
+- the GPT layout above with the host's sfdisk (the root is partition 3, or 4 after a swap
+  partition; its type GUID is the image's architecture, read from its busybox's ELF class);
+- `mbr.bin` and `core.img` from the ISO's `/install/grub` (checked against its SHA256SUMS);
+- the ESP as a FAT32 image file filled with mtools (the EFI images, the modules, `bzImage`,
+  `grub.cfg` from `boot/install/grub.cfg.in`, `/autarkeia/installed`), written with dd;
+- the root as an ext4 image file made **under fakeroot**: the system image unpacked with
+  `cpio -idm`, the self-hosting image on top, the ISO's `/firmware` as `/lib/firmware`, the demo
+  accounts' homes replaced by the user's (from their desktop skeleton, owned by uid 1000),
+  `/etc/passwd`, `group`, `shadow`, `fstab`, `hostname`, `autarkeia-installed` from the templates in
+  `boot/install/` (shared with the guest installer), `/usr/src/autarkeia` cloned from the ISO's
+  `repo.bundle` with `origin` set to GitHub; then `mkfs.ext4 -d` in the same fakeroot session, so
+  the file system has the images' owners, modes, setuid bits and device nodes and no root is
+  needed.  On an image it is the partition's size (sparse); on a drive it is compact, written
+  whole and grown with `resize2fs` (a sparse write would leave the drive's old bytes where the
+  new file system expects zeroes);
+- then everything is read back and compared (MBR code, core.img, the kernel, grub.cfg and
+  BOOTX64.EFI on the ESP, the root image), and the root checked with `e2fsck -fn`.
+
+A 12 GiB image with the self-hosting tree and the firmware takes 25 s.
+`tests/installer/disk-image.sh [--arch ARCH]` writes one through install.sh with random test
+passwords and checks it from the host with debugfs (owners and modes of `/`, `/etc/shadow`, the
+user's home, the setuid X server and busybox; the new root hash, no demo accounts, no empty root
+password, fstab, the git repository, git, tig, e2fsprogs, the firmware), then boots it on SeaBIOS
+and OVMF: all 21 checks pass on x86_64 and i386 (i386 on the 64-bit OVMF).  The interactive
+questions were checked through a pty (refusals, and hashes that match the typed passwords).
+Not run yet: `--device` (needs sudo and a spare drive or `INSTALL_ALLOW_LOOP=1` with a loop
+device).
+
+What the boots show for stage 3: the root is mounted read-only and `/init` then fails to make
+busybox's applet links (`busybox --install -s` on a read-only root), the console shell is a
+`login -f ada` (CONSOLE_USER in busybox-init.c), which no longer exists, so the machine reboots
+after the banner, and the banner and the xdm greeter still list the demo accounts.
+
 ## Changes to `/init` (`userland/busybox-init.c`) for a disk root
 
 - Detect the root: `statfs("/")` gives `RAMFS_MAGIC` (live) or `EXT4_SUPER_MAGIC` (installed).

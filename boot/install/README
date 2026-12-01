@@ -1,0 +1,16 @@
+boot/install: the system files of an installed Autarkeia OS, one description for both disk
+writers (docs/INSTALLER.md, decision 4): boot/write-disk.sh on a Linux host (install.sh --mode
+disk) and the guest installer (userland/installer.c, stage 4) fill in the same templates.
+Every @NAME@ is replaced; a line that is only @NAME@ is dropped when NAME is empty.
+
+  grub.cfg.in   the ESP's boot/grub/grub.cfg: the menu (graphical login, graphical mode,
+                text console, serial first), root=PARTUUID, no initrd
+  fstab.in      /etc/fstab: the root and the ESP by PARTUUID, the swap partition if any
+  passwd.in, group.in, shadow.in   /etc/passwd, /etc/group, /etc/shadow: root with the new
+                password, the user's account; the live image's demo accounts are not there
+  installed.in  /etc/autarkeia-installed: what was installed when, from what, on which disk
+
+Values: ROOT_PARTUUID ESP_PARTUUID SWAP_LINE (the whole fstab line of the swap partition, or
+empty) DEFAULT (the default menu entry, 0-3) HOSTNAME USER USER_UID ROOT_HASH USER_HASH (crypt
+SHA-512 "$6$" hashes) DAYS (the date in days since 1970, for shadow) DATE VERSION DISK_GUID
+COMMIT WRITER.

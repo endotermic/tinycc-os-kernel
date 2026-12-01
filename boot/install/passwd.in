@@ -1,0 +1,2 @@
+root:x:0:0:root:/root:/bin/sh
+@USER@:x:@USER_UID@:@USER_UID@:@USER@:/home/@USER@:/bin/sh

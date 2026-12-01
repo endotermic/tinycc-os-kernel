@@ -1,0 +1,23 @@
+serial --unit=0 --speed=115200
+terminal_input serial console
+terminal_output serial console
+set default=@DEFAULT@
+set timeout=3
+insmod all_video
+set gfxpayload=auto
+menuentry "Autarkeia OS: graphical login" {
+    echo "Loading Linux ..."
+    linux /boot/bzImage root=PARTUUID=@ROOT_PARTUUID@ rootfstype=ext4 ro rootwait init=/init console=ttyS0 console=tty0 tcc.xdm
+}
+menuentry "Autarkeia OS: graphical mode without a login" {
+    echo "Loading Linux ..."
+    linux /boot/bzImage root=PARTUUID=@ROOT_PARTUUID@ rootfstype=ext4 ro rootwait init=/init console=ttyS0 console=tty0 tcc.startx
+}
+menuentry "Autarkeia OS: text console" {
+    echo "Loading Linux ..."
+    linux /boot/bzImage root=PARTUUID=@ROOT_PARTUUID@ rootfstype=ext4 ro rootwait init=/init console=ttyS0 console=tty0
+}
+menuentry "Autarkeia OS: text console, serial first" {
+    echo "Loading Linux ..."
+    linux /boot/bzImage root=PARTUUID=@ROOT_PARTUUID@ rootfstype=ext4 ro rootwait init=/init console=tty0 console=ttyS0
+}

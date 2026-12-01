@@ -1,6 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause
-# install.sh - put a built ISO (out/<arch>/*.iso) on a USB flash drive, in one of two ways:
+# install.sh - put a built ISO (out/<arch>/*.iso) on a USB flash drive, in one of two ways, or
+# install the system from it onto a drive or into a disk image (the third way):
 #   raw    the whole drive overwritten byte for byte by dd (the ISO is a hybrid image: its own
 #          partition table, BIOS and UEFI boot), with a progress bar drawn from dd's
 #          status=progress, then read back and compared.  The drive holds the ISO and nothing
@@ -12,11 +13,20 @@
 #          the removable-media path; no NVRAM entry).  The copied files are read back and
 #          compared.  The rest of the drive is ordinary FAT32 storage on any system; keep
 #          boot/ and EFI/, and a new kernel or initramfs is a file copy
+#   disk   an installed Autarkeia OS (docs/INSTALLER.md): GPT, the BIOS boot partition, the
+#          ESP, optional swap, the ext4 root with the system, the self-hosting tree and the
+#          firmware, GRUB for BIOS and UEFI; a new root password and the user's account
+#          replace the live image's demo accounts.  Onto a drive (--device, as the other
+#          ways) or, with --image FILE --size SIZE, into a disk image for a virtual machine
+#          (no root needed).  boot/write-disk.sh does the writing and the read-back check
 # Without options on a terminal it asks for the ISO, the way and the drive; the same choices
 # are options for unattended use.
 #
 # Usage: ./install.sh [--iso PATH|--arch ARCH] [--mode raw|files] [--device /dev/sdX] [--label NAME]
 #                     [--bs SIZE] [--yes] [--no-verify]
+#        ./install.sh [--iso PATH|--arch ARCH] --mode disk (--device /dev/sdX | --image FILE --size SIZE)
+#                     [--accounts FILE] [--hostname NAME] [--swap SIZE] [--default N]
+#                     [--no-selfhost] [--no-firmware] [--yes]
 #        ./install.sh --list
 #   --iso     the image to write (default: a menu of every out/*/*.iso)
 #   --arch    shorthand for --iso out/ARCH/autarkeia-ARCH.iso (x86_64, i386)
@@ -31,6 +41,13 @@
 #             that differs).  Default: 4M blocks, one flush at the end
 #   --yes     do not ask for the final confirmation (needed when stdin is not a terminal)
 #   --no-verify  skip reading the drive (raw) or the copied files (files) back and comparing
+#   --image FILE --size SIZE  disk: a new disk image file instead of a drive (e.g. --size 16G)
+#   --accounts FILE  disk: user=NAME, root_hash=HASH, user_hash=HASH lines (crypt SHA-512, as
+#             openssl passwd -6 makes them) instead of asking for the user's name and the two
+#             passwords on the terminal; plain passwords are never taken as options
+#   --hostname, --swap, --default N, --no-selfhost, --no-firmware  disk: see boot/write-disk.sh
+#             (defaults: autarkeia, no swap, 0 = the graphical login, with the self-hosting tree
+#             and the firmware)
 #   --list    print the ISOs and the drives that can be chosen, and exit
 #   -h, --help  this text
 # Writing needs root: the script runs the write through sudo (asked once, before the bar starts).
@@ -41,6 +58,7 @@ set -e
 ROOT=$(cd "$(dirname "$0")" && pwd)
 . "$ROOT/scripts/lib.sh"
 iso= arch= mode= label=TCCOS dev= bs= yes= verify=1 list=
+image= isize= accounts= wd_opts=
 while [ $# -gt 0 ]; do
     case $1 in
         --iso) iso=$2; shift 2;; --iso=*) iso=${1#*=}; shift;;
@@ -50,17 +68,26 @@ while [ $# -gt 0 ]; do
         --label) label=$2; shift 2;; --label=*) label=${1#*=}; shift;;
         --bs) bs=$2; shift 2;; --bs=*) bs=${1#*=}; shift;;
         --yes|-y) yes=1; shift;; --no-verify) verify=; shift;; --list) list=1; shift;;
+        --image) image=$2; shift 2;; --image=*) image=${1#*=}; shift;;
+        --size) isize=$2; shift 2;; --size=*) isize=${1#*=}; shift;;
+        --accounts) accounts=$2; shift 2;; --accounts=*) accounts=${1#*=}; shift;;
+        --hostname|--swap|--default) wd_opts="$wd_opts $1 $2"; shift 2;;
+        --no-selfhost|--no-firmware) wd_opts="$wd_opts $1"; shift;;
         -h|--help) usage;;
         *) echo "unknown option: $1" >&2; usage 2;;
     esac
 done
-case $mode in ''|raw|files) ;; *) die "--mode: '$mode' is not raw or files";; esac
+case $mode in ''|raw|files|disk) ;; *) die "--mode: '$mode' is not raw, files or disk";; esac
+[ -z "$image" ] || mode=${mode:-disk}
+[ -z "$image$isize$accounts$wd_opts" ] || [ "$mode" = disk ] || die "--image, --size, --accounts, --hostname, --swap, --default, --no-selfhost and --no-firmware go with --mode disk"
+[ -z "$image" ] || [ -z "$dev" ] || die "--image and --device exclude each other"
+[ -z "$image" ] || [ -n "$isize" ] || die "--image needs --size (e.g. 16G)"
 [ -z "$bs" ] || [ "$mode" != files ] || die "--bs goes with --mode raw"
 label=$(printf '%s' "$label" | tr a-z A-Z)
 case $label in ''|*[!A-Z0-9_-]*) die "--label: '$label' is not 1-11 of A-Z 0-9 _ -";; esac
 [ ${#label} -le 11 ] || die "--label: '$label' is longer than 11 characters"
 need_reset; need_tool dd:coreutils stdbuf:coreutils lsblk:util-linux findmnt:util-linux numfmt:coreutils cmp:diffutils
-[ "$(id -u)" = 0 ] || need_tool sudo
+[ "$(id -u)" = 0 ] || [ -n "$image" ] || need_tool sudo
 # files: partitioning, FAT32, the ISO's files, GRUB for BIOS and UEFI (checked when files is
 # given or may be chosen from the menu, so a missing piece is named before any question)
 need_files_tools() {
@@ -92,6 +119,7 @@ mode_line() {
     case $1 in
         raw) echo "raw: the ISO byte for byte over the whole drive (dd); the drive holds only the ISO";;
         files) echo "files: FAT32 over the whole drive + the boot files + GRUB (BIOS and UEFI); the rest is usable storage";;
+        disk) echo "disk: install the system onto the drive (ext4 root, self-hosting tree, your own accounts; BIOS and UEFI)";;
     esac
 }
 
@@ -182,9 +210,47 @@ isz=$(fsize "$iso")
 # ---- choose the way ------------------------------------------------------------------
 if [ -z "$mode" ]; then
     if [ -n "$tty" ] && [ -z "$bs" ]; then
-        PICK_SHOW=mode_line PICK_MORE= pick mode "How to put it on the drive:" raw files
+        PICK_SHOW=mode_line PICK_MORE= pick mode "How to put it on the drive:" raw files disk
         need_reset; need_files_tools; [ "$mode" != files ] || need_done
     else mode=raw; fi
+fi
+
+# ---- disk: the accounts (asked here, before the drive, so nothing is written without them) ----
+# ask_password VAR PROMPT: a password read twice without echo, at least 8 characters, not one
+# of the live image's published ones; VAR gets its crypt SHA-512 hash
+ask_password() {
+    while :; do
+        printf '%s: ' "$2"; stty -echo </dev/tty; read -r p1 </dev/tty || { stty echo </dev/tty; exit 1; }
+        printf '\n%s again: ' "$2"; read -r p2 </dev/tty || { stty echo </dev/tty; exit 1; }; stty echo </dev/tty; echo
+        [ "$p1" = "$p2" ] || { echo "  the two do not match" >&2; continue; }
+        [ ${#p1} -ge 8 ] || { echo "  at least 8 characters" >&2; continue; }
+        case $p1 in lovelace|hopper|ritchie) echo "  that is a published password of the live image" >&2; continue;; esac
+        h=$(printf '%s' "$p1" | openssl passwd -6 -stdin) || die "openssl passwd -6 failed"
+        p1= p2=; eval "$1=\$h"; return 0
+    done
+}
+if [ "$mode" = disk ] && [ -z "$accounts" ]; then
+    need_reset; need_tool openssl; need_done
+    [ -n "$tty" ] || die "no terminal to ask for the accounts on: pass --accounts FILE (hashes)"
+    echo "The installed system gets a new root password and your own account (the live image's"
+    echo "demo accounts and their published passwords are not installed)."
+    while :; do
+        printf 'Your login name (a-z, 0-9, _ and -): '; read -r u </dev/tty || exit 1
+        printf '%s' "$u" | grep -qE '^[a-z_][a-z0-9_-]{0,31}$' || { echo "  not a login name" >&2; continue; }
+        case $u in root|tty|audio|video|input|daemon|bin|sys|nobody|ada|grace|dennis) echo "  '$u' is taken" >&2; continue;; esac
+        break
+    done
+    ask_password rh "New root password"
+    ask_password uh "Password for $u"
+    accounts=$(mktemp); trap 'rm -f "$accounts"' EXIT
+    chmod 600 "$accounts"; printf 'user=%s\nroot_hash=%s\nuser_hash=%s\n' "$u" "$rh" "$uh" > "$accounts"
+fi
+if [ "$mode" = disk ] && [ -n "$image" ]; then
+    [ ! -e "$image" ] || [ -n "$yes" ] || {
+        [ -n "$tty" ] || die "$image exists: pass --yes to overwrite it"
+        printf '%s exists. Overwrite it? [y/N] ' "$image"; read -r a </dev/tty || exit 1
+        case $a in [yY]*) ;; *) die "nothing written";; esac; }
+    exec sh "$ROOT/boot/write-disk.sh" --iso "$iso" --image "$image" --size "$isize" --accounts "$accounts" $wd_opts
 fi
 
 # ---- choose the drive ----------------------------------------------------------------
@@ -207,7 +273,9 @@ is_system "$dev" && die "$dev holds a mounted system file system (/, /boot, /hom
 [ "$TRAN" = usb ] || [ "$RM" = 1 ] || [ "$HOTPLUG" = 1 ] ||
     echo "warning: $dev is not a USB or removable drive (transport '${TRAN:-?}')" >&2
 dsz=$SIZE
-if [ "$mode" = raw ]; then
+if [ "$mode" = disk ]; then
+    :   # boot/write-disk.sh checks the size against the layout
+elif [ "$mode" = raw ]; then
     [ "$dsz" -ge "$isz" ] || die "$dev ($(human "$dsz")) is smaller than the ISO ($(human "$isz"))"
 else
     # FAT32 wants some 65525 clusters: 64 MiB is about the least; and room for the files and GRUB
@@ -216,7 +284,11 @@ fi
 
 # ---- confirm -------------------------------------------------------------------------
 echo
-if [ "$mode" = raw ]; then
+if [ "$mode" = disk ]; then
+    echo "About to install Autarkeia OS from"
+    echo "  $(iso_line "$iso")"
+    echo "onto the whole drive (GPT, ESP, ext4 root; BIOS and UEFI)"
+elif [ "$mode" = raw ]; then
     echo "About to write, byte for byte,"
     echo "  $(iso_line "$iso")"
     echo "to the whole drive"
@@ -281,6 +353,14 @@ diff_report() {
              END { if (n) out(); if (k > 8) printf("   ... %d stretches in all\n", k)
                    printf("   %d bytes differ\n", n) }'
 }
+
+# ---- disk: boot/write-disk.sh ------------------------------------------------------
+if [ "$mode" = disk ]; then
+    sh "$ROOT/boot/write-disk.sh" --iso "$iso" --device "$dev" --accounts "$accounts" $wd_opts
+    $SUDO blockdev --rereadpt "$dev" 2>/dev/null || true
+    msg "done: $dev can be removed (or: udisksctl power-off -b $dev)"
+    exit 0
+fi
 
 # ---- files: partition, format, copy, GRUB -------------------------------------------
 if [ "$mode" = files ]; then

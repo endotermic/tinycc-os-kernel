@@ -87,6 +87,7 @@ scripts/selfhost-test.sh all      # the whole loop unattended: build the kernel 
 ./install.sh                      # writes a built ISO to a USB flash drive: menus of the ISOs and the USB drives, dd with a progress bar, read-back check
 ./install.sh --list               # the ISOs and the USB drives it would offer (model, size, partitions and labels)
 ./install.sh --mode files         # FAT32 over the whole drive + the ISO's boot files + GRUB for BIOS and UEFI: the rest stays usable
+./install.sh --mode disk --image vm.img --size 16G   # an installed system in a disk image (no root needed; your own accounts)
 ```
 
 `./install.sh` puts an ISO on the whole drive in one of two ways (needs sudo). `--mode raw`
@@ -101,6 +102,15 @@ type the device name before writing and unmount the drive's partitions; `--arch 
 `--iso PATH`, `--device /dev/sdX` and `--yes` do the same unattended. With `--mode raw`, `--bs 256K` writes in
 small blocks, each flushed before the next: slower, for drives that lose a block under fast
 writes (the check names where the drive differs and offers to write again).
+
+`--mode disk` installs the system instead (work in progress, `docs/INSTALLER.md` stage 2): GPT,
+the BIOS boot partition, an ESP, optional `--swap`, and an ext4 root with the system, the
+self-hosting tree (`/usr/src/autarkeia` as a git clone, git, tig, e2fsprogs) and the firmware;
+GRUB for BIOS and UEFI. It asks for your login name and a new root password (the live image's demo
+accounts are not installed), or takes `--accounts FILE` with crypt hashes. With `--image FILE
+--size SIZE` it writes a disk image for a virtual machine without root (fakeroot makes the file
+system); on a drive (`--device`) it needs sudo and has not been tried on real hardware yet. The
+installed system boots its own kernel and root on BIOS and UEFI; booting on to a login is stage 3.
 
 Downloads and builds draw progress bars on a terminal (git's transfer percentages; one
 step per compiled file for the builds). The totals for the kernel and busybox bars are
