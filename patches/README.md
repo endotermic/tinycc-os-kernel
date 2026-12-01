@@ -26,8 +26,8 @@ Categories:
   onto what Links renders: widths, alignment, colours, bold/italic/underline, display:none; and
   CSS fonts: font-family through fontconfig, font-size, FreeType default faces)
 * `grub/upstreamable` (genmoddep.awk without gawk's `asorti()`, so that any POSIX awk builds
-  GRUB) and `grub/workarounds` (i386-pc: kernel.img linked at 0x9400 instead of 0x9000, room
-  for tcc's larger decompressor); GRUB is not in `../sources.lock` yet: the tcc-built GRUB is a
+  GRUB) and `grub/workarounds` (i386-pc: the decompressor without the Reed-Solomon
+  decoder, so tcc's code fits below kernel.img at the stock 0x9000); GRUB is not in `../sources.lock` yet: the tcc-built GRUB is a
   trial, see `../docs/INSTALLER.md`
 * `netsurf/upstreamable` (the OpenSSL 1.1 API with LibreSSL 2.7 and later; talloc's va_copy
   under compilers that report `__GNUC__` 2; `-Wl,--trace` only for a linker that has it;

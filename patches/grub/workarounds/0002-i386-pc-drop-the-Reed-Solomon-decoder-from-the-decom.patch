@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Tue, 1 Dec 2026 19:42:56 +0200
+Subject: [PATCH] i386-pc: drop the Reed-Solomon decoder from the decompressor
+
+The decompressor (lzma_decompress.img: the mode switches, the A20 gate,
+the Reed-Solomon decoder and the LZMA decoder) is loaded at 0x8200 and
+stays in use while GRUB runs, for every BIOS call, so it must end below
+0x9000, where kernel.img is linked: 3584 bytes.  gcc -Os fits it (2832
+bytes), a compiler without gcc's inlining and register allocation does
+not: tcc's decompressor is 4208 bytes, 2997 of them the Reed-Solomon
+decoder, and grub-mkimage stops with "Decompressor is too big".
+
+The decoder only repairs a core.img that grub-bios-setup wrote with
+redundancy codes into the gap after the MBR, where other software may
+overwrite sectors.  An image written without codes (grub-bios-setup
+--no-rs-codes, or written to a BIOS boot partition by hand) never uses
+it.  Without the decoder the decompressor fits below 0x9000 and GRUB
+keeps upstream's boot layout, so its boot.img, core.img and modules mix
+with those of other GRUB builds.  Codes that grub-bios-setup still adds
+sit in the image's last sector padding and are ignored; a damaged image
+fails to decompress instead of being repaired.
+---
+ grub-core/Makefile.core.am           |  2 +-
+ grub-core/Makefile.core.def          |  1 -
+ grub-core/Makefile.in                |  2 +-
+ grub-core/boot/i386/pc/startup_raw.S | 27 +++++----------------------
+ 4 files changed, 7 insertions(+), 25 deletions(-)
+
+diff --git a/grub-core/Makefile.core.am b/grub-core/Makefile.core.am
+index 9109d5a..4535ef6 100644
+--- a/grub-core/Makefile.core.am
++++ b/grub-core/Makefile.core.am
+@@ -28219,7 +28219,7 @@ endif
+ if COND_i386_pc
+ platform_PROGRAMS += lzma_decompress.image
+ lzma_decompress_image_SOURCES  = boot/i386/pc/startup_raw.S 
+-nodist_lzma_decompress_image_SOURCES  = rs_decoder.h ## platform nodist sources
++nodist_lzma_decompress_image_SOURCES  = ## platform nodist sources
+ lzma_decompress_image_LDADD  = 
+ lzma_decompress_image_CFLAGS  = $(AM_CFLAGS) $(CFLAGS_IMAGE) 
+ lzma_decompress_image_LDFLAGS  = $(AM_LDFLAGS) $(LDFLAGS_IMAGE) $(TARGET_IMG_LDFLAGS) $(TARGET_IMG_BASE_LDOPT),0x8200 
+diff --git a/grub-core/Makefile.core.def b/grub-core/Makefile.core.def
+index 0cf1551..438cdaf 100644
+--- a/grub-core/Makefile.core.def
++++ b/grub-core/Makefile.core.def
+@@ -575,7 +575,6 @@ image = {
+ image = {
+   name = lzma_decompress;
+   i386_pc = boot/i386/pc/startup_raw.S;
+-  i386_pc_nodist = rs_decoder.h;
+ 
+   objcopyflags = '-O binary';
+   ldflags = '$(TARGET_IMG_LDFLAGS) $(TARGET_IMG_BASE_LDOPT),0x8200';
+diff --git a/grub-core/Makefile.in b/grub-core/Makefile.in
+index ec68eb9..029395a 100644
+--- a/grub-core/Makefile.in
++++ b/grub-core/Makefile.in
+@@ -32412,7 +32412,7 @@ gcry_whirlpool_module_DEPENDENCIES = $(TARGET_OBJ2ELF)
+ @COND_mips_loongson_TRUE@none_decompress_image_OBJCOPYFLAGS = $(OBJCOPYFLAGS_IMAGE) -O binary 
+ @COND_mips_qemu_mips_TRUE@none_decompress_image_OBJCOPYFLAGS = $(OBJCOPYFLAGS_IMAGE) -O binary 
+ @COND_i386_pc_TRUE@lzma_decompress_image_SOURCES = boot/i386/pc/startup_raw.S 
+-@COND_i386_pc_TRUE@nodist_lzma_decompress_image_SOURCES = rs_decoder.h ## platform nodist sources
++@COND_i386_pc_TRUE@nodist_lzma_decompress_image_SOURCES = ## platform nodist sources
+ @COND_i386_pc_TRUE@lzma_decompress_image_LDADD = 
+ @COND_i386_pc_TRUE@lzma_decompress_image_CFLAGS = $(AM_CFLAGS) $(CFLAGS_IMAGE) 
+ @COND_i386_pc_TRUE@lzma_decompress_image_LDFLAGS = $(AM_LDFLAGS) $(LDFLAGS_IMAGE) $(TARGET_IMG_LDFLAGS) $(TARGET_IMG_BASE_LDOPT),0x8200 
+diff --git a/grub-core/boot/i386/pc/startup_raw.S b/grub-core/boot/i386/pc/startup_raw.S
+index 2897482..4f63da7 100644
+--- a/grub-core/boot/i386/pc/startup_raw.S
++++ b/grub-core/boot/i386/pc/startup_raw.S
+@@ -103,32 +103,15 @@ LOCAL (codestart):
+ 	cld
+ 	call	grub_gate_a20
+ 
+-	movl	LOCAL(compressed_size), %edx
+-#ifdef __APPLE__
+-	addl    $decompressor_end, %edx
+-	subl    $(LOCAL(reed_solomon_part)), %edx
+-#else
+-	addl    $(LOCAL(decompressor_end) - LOCAL(reed_solomon_part)), %edx
+-#endif
+-	movl    reed_solomon_redundancy, %ecx
+-	leal    LOCAL(reed_solomon_part), %eax
+-	cld
+-	call    EXT_C (grub_reed_solomon_recover)
++	/* No Reed-Solomon recovery: the decoder does not fit below the
++	   kernel when built by a compiler without gcc's optimizations, and
++	   an image written without redundancy (grub-bios-setup --no-rs-codes,
++	   or by hand) never needs it.  Codes written by grub-bios-setup are
++	   ignored.  */
+ 	jmp	post_reed_solomon
+ 
+ #include "../../../kern/i386/realmode.S"
+ 
+-/*
+- *
+- * This is a workaround for clang adding a section containing only .addrsig
+- * Since clang itself is unable to assemble this pseudo-opcode, just replace
+- * it with .text
+- *
+- */
+-#define addrsig text
+-#include <rs_decoder.h>
+-#undef addrsig
+-
+ 	.text
+ 
+ /*

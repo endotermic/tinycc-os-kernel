@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Tue, 1 Dec 2026 19:48:38 +0200
+Subject: [PATCH] tccdefs: __builtin_{add,sub,mul}_overflow take bit-field
+ operands, as GCC's do: the operand copies take the promoted type,
+ __typeof__((a) + 0), which holds every value of the operand (since mob
+ 79ba990 "typeof applied to a bit-field" stops tcc: GRUB's font.c, grub_mul
+ (glyph_id->ncomb, 2, &max))
+
+---
+ include/tccdefs.h | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/include/tccdefs.h b/include/tccdefs.h
+index fb2b3d3..9c1afdc 100644
+--- a/include/tccdefs.h
++++ b/include/tccdefs.h
+@@ -338,7 +338,7 @@
+         *(r) = (__typeof__(*(r)))((neg) ? 0ULL - (mag) : (mag)); \
+         (big) || ((neg) ? !__ts || (mag) > __tmax + 1 : (mag) > __tmax); })
+     #define __builtin_add_overflow(a, b, r) __extension__ ({ \
+-        __typeof__(a) __a = (a); __typeof__(b) __b = (b); \
++        __typeof__((a) + 0) __a = (a); __typeof__((b) + 0) __b = (b); \
+         int __na = __tcc_ovf_neg(__a), __nb = __tcc_ovf_neg(__b), __n, __big = 0; \
+         unsigned long long __ma = __tcc_ovf_mag(__a), __mb = __tcc_ovf_mag(__b), __m; \
+         if (__na == __nb) { __m = __ma + __mb; __big = __m < __ma; __n = __na; } \
+@@ -347,7 +347,7 @@
+         if (__m == 0) __n = 0; \
+         __tcc_ovf_store(__n, __m, __big, r); })
+     #define __builtin_sub_overflow(a, b, r) __extension__ ({ \
+-        __typeof__(a) __a = (a); __typeof__(b) __b = (b); \
++        __typeof__((a) + 0) __a = (a); __typeof__((b) + 0) __b = (b); \
+         int __na = __tcc_ovf_neg(__a), __nb = !__tcc_ovf_neg(__b), __n, __big = 0; \
+         unsigned long long __ma = __tcc_ovf_mag(__a), __mb = __tcc_ovf_mag(__b), __m; \
+         if (__mb == 0) __nb = __na; \
+@@ -361,7 +361,7 @@
+        division: a 32-bit target has no helper for it in freestanding code,
+        and gcc checks a 64-bit multiplication without one too) */
+     #define __builtin_mul_overflow(a, b, r) __extension__ ({ \
+-        __typeof__(a) __a = (a); __typeof__(b) __b = (b); \
++        __typeof__((a) + 0) __a = (a); __typeof__((b) + 0) __b = (b); \
+         unsigned long long __ma = __tcc_ovf_mag(__a), __mb = __tcc_ovf_mag(__b), __m, __mx; \
+         int __big = 0, __n; \
+         if (sizeof(__a) + sizeof(__b) > 8 && ((__ma | __mb) >> 32)) { \

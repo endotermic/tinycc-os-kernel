@@ -108,6 +108,7 @@ that work, so one patch may hold several entries and one entry may span two patc
 | | | | | 165 | tinycc 0205 |
 | | | | | 166 | tinycc 0207 |
 | | | | | 167 | tinycc 0209 |
+| | | | | 176 | tinycc 0219 |
 
 Tests: tinycc 0083-0091, 0100 and 0105 (see "Tests" below; 0106, 0108 and 0109 carry their
 cases too); 0101 is the asm opcodes of the drivers build (AES-NI, PCLMULQDQ, movntdqa; no fix number,
@@ -206,6 +207,7 @@ both musl guests print ALL TESTS PASSED with them (2026-10-23).
 | `tests/tests2/205_asm_nop_padding.c` | i386, x86_64 (31 alignment paddings in code against GNU as's bytes for the target: sizes, after data, 16-bit code, fill values) | 165 |
 | `tests/tests2/206_short_wchar.c` | i386, x86_64 (run with -fshort-wchar: the bytes of L"" arrays and literals, a narrow literal joined to a wide one, L'x', the __WCHAR_*__ macros; gcc -fshort-wchar's output) | 166 |
 | `tests/tests2/207_asm_set_alias.c` | i386, x86_64 (compiled with -c, reads its own object: relocations against the targets of .set aliases used before and after the .set, one target defined later, one undefined; then runs) | 167 |
+| `tests/tests2/212_overflow_bitfield.c` | all (bit-field and unsigned char operands of the three overflow builtins; gcc 15.3's output) | 176 |
 | `tests/tests2/195_x86_64_mcmodel_large.c` | x86_64 (compiled with `-mcmodel=large -c`, reads its own object: only R_X86_64_64 against the globals, then runs; GOTPCREL and PC32 without the fix) | 155 |
 | `tests/tests2/194_i386_mrtd.c` | i386 (run with `-mrtd -mregparm=3`; assembly callees and callers in GCC's convention, the stack pointer checked around each call; wrong values and a moved stack pointer without the fix) | 154 |
 | `tests/tests2/193_asm_output.c` | i386, x86_64 (compiled with `-S`, run from its .s, then the asm text of the comment printed; only that text without the fix) | 153 |
@@ -4343,3 +4345,16 @@ instead of its position (a dropped patch shifted every category after it).
     With 172-175 and tld's objcopy --dump-section (Kbuild's modules.builtin.modinfo since 7.4)
     Linux master 19cc08c1 (7.4.0-rc5) builds with tcc, with musl, busybox, nnn and linux-firmware at
     their branch heads too: devices-test 18 checks, 0 failed, on x86_64 and on i386.
+
+176. 2026-12-01, COMMITTED (patches/tinycc/bugfixes/0219, test 0220 =
+    tests2/212_overflow_bitfield), `include/tccdefs.h` (__builtin_add_overflow,
+    __builtin_sub_overflow, __builtin_mul_overflow of fixes 9 and 82). Problem: the macros copy
+    each operand into a variable of `__typeof__(a)`; since mob 79ba990 tcc stops at typeof of a
+    bit-field ("typeof applied to a bit-field", as gcc does for typeof itself), while GCC's
+    builtins take bit-field operands: GRUB 2.14's font.c, `grub_mul (glyph_id->ncomb, 2, &max)`
+    with `ncomb` a 26-bit field, stopped the i386-pc GRUB build. Fix: the copies take the
+    promoted type, `__typeof__((a) + 0)`, which holds every value of the operand (the builtins
+    compute in infinite precision, so only the value matters). Verification: test 212
+    (26-bit and signed 5-bit fields, unsigned char, a product that overflows) gives gcc 15.3's
+    output on x86_64 and i386 and fails on the old tcc; `make test` ALL TESTS PASSED; GRUB
+    i386-pc builds again and boots.

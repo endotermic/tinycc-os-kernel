@@ -343,11 +343,17 @@ address 0 (GNU ld: where the section would start), so the decompressor jumped no
 in the MBR, core.img from sector 1; grub-bios-setup, a host tool, tried to resolve the host's root
 partition from the module directory) boots under SeaBIOS through grub.cfg to the i386 kernel and
 its Autarkeia banner. Its one obstacle, tcc's decompressor being too big for the room below kernel.img,
-is handled by a GRUB patch, patches/grub/workarounds/0002: kernel.img is linked at 0x9400 instead of 0x9000
-(the decompressor stays in use for every BIOS call, so it must end below the kernel); with it the image
-built entirely by tcc and tld boots the same way, and so does the patched GRUB built by gcc + GNU
-binutils (linked with `-Ttext`: this host's configure picks `--image-base`, with which GNU ld puts
-.text after the ELF headers, 0x9074 at the stock 0x9000, and grub-mkimage rejects the kernel, patch
+is handled by a GRUB patch, patches/grub/workarounds/0002: the decompressor no longer has the
+Reed-Solomon decoder, which only repairs a core.img that grub-bios-setup wrote with redundancy codes
+into the MBR gap (our installer writes core.img into the BIOS boot partition itself, with no codes).
+The decompressor is then 1504 bytes, below the 3584 that fit under kernel.img at the stock 0x9000, so
+GRUB keeps upstream's boot layout and its boot.img and core.img mix with other GRUB builds' (an
+earlier form of the patch linked kernel.img at 0x9400 instead, which tied core.img to our own boot
+files).  With it the image built entirely by tcc and tld boots under SeaBIOS through grub.cfg to the
+kernel (rebuilt 2026-12-01 with tcc on mob 79ba990 after fix 176).  The 0x9400 form also booted when
+built by gcc + GNU binutils (linked with `-Ttext`: this host's configure picks `--image-base`, with
+which GNU ld puts .text after the ELF headers, 0x9074 at the stock 0x9000, and grub-mkimage rejects
+the kernel, patch
 or not). Not booted yet: the cdboot.img, lnxboot.img and pxeboot.img ways in. The last gap, GRUB's genmoddep.awk calling gawk's
 `asorti()` (mawk, the host's awk, and busybox awk stop at it), is a GRUB patch now:
 patches/grub/upstreamable/0001 sorts the dependencies with a string insertion sort, and moddep.lst
@@ -356,7 +362,7 @@ Every GRUB assembler file compared assembles (or links) byte-identical to GNU as
 
 | Gap | Where | Effect on GRUB |
 |---|---|---|
-| tcc's code for GRUB's Reed-Solomon decoder is 2997 bytes, gcc -Os's 1305 (1237 of tcc's code bytes are frame loads and stores of locals: no register allocator) | tcc code generator | lzma_decompress.img is 4208 bytes, more than the 3584 GRUB leaves at 0x9000; handled by patches/grub/workarounds/0002 (kernel.img at 0x9400), so GRUB's boot layout differs from upstream's by 1 KiB |
+| tcc's code for GRUB's Reed-Solomon decoder is 2997 bytes, gcc -Os's 1305 (1237 of tcc's code bytes are frame loads and stores of locals: no register allocator) | tcc code generator | lzma_decompress.img is 4208 bytes, more than the 3584 GRUB leaves at 0x9000; handled by patches/grub/workarounds/0002: the decompressor drops the Reed-Solomon decoder (1504 bytes left), GRUB keeps upstream's layout; a core.img damaged in the MBR gap is not repaired |
 | the efiemu runtime is compiled with `-m64 -mcmodel=large` by the i386 TARGET_CC | i386 tcc (no 64-bit code) | configure leaves efiemu out (booting an EFI system from BIOS through GRUB's EFI emulation) |
 | GRUB's host tools (grub-mkimage, grub-bios-setup, ...) | built by gcc | not tried with tcc yet |
 

@@ -217,3 +217,5 @@ compatibility/0215-tccasm-in-expressions-GNU-as-s-logical-not-0-or-1-Li.patch
 bugfixes/0216-tccasm-a-forward-jump-s-distance-is-the-previous-pas.patch
 bugfixes/0217-tests-211_asm_jump_relax_passes-the-case-of-the-prev.patch
 compatibility/0218-x86_64-asm-AVX-512-for-the-kernel-s-lib-crypto-x86-a.patch
+bugfixes/0219-tccdefs-__builtin_-add-sub-mul-_overflow-take-bit-fi.patch
+bugfixes/0220-tests-212_overflow_bitfield-the-case-of-the-previous.patch
