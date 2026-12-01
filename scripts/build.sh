@@ -81,6 +81,8 @@
 #               end on libnsfb's X surface (the xcb-util libraries), FreeType text, libcurl for
 #               fetching; static, musl; tools/gperf as the build's gperf -> /usr/bin/netsurf,
 #               /usr/share/netsurf in the images
+#   e2fsprogs   the ext4 tools of the installer: mke2fs (mkfs.ext4), e2fsck (fsck.ext4), tune2fs,
+#               static, musl, and /etc/mke2fs.conf -> /usr/sbin in the images
 #   libnl       libnl-3 and libnl-genl-3 (netlink), static, musl -> build/<arch>/libnl/install
 #   wifi        wpa_supplicant, wpa_cli, wpa_passphrase, hostapd, hostapd_cli and iw, static, musl,
 #               on that libnl and LibreSSL (WPA2/WPA3, EAP), and the guest's wifi command
@@ -98,7 +100,7 @@
 #               build-toolchain / send-file (userland/selfhost/); needs a complete kernel build
 #   iso         hybrid BIOS/UEFI GRUB ISO -> out/<arch>/ (boot/mkiso.sh; with the self-hosting
 #               image's menu entries when it exists)
-#   all         host-tcc tld libelf kernel musl kernel-headers busybox ncurses nnn libressl zlib libpng xlibs tinyx xdm jwm mlterm xfiles xedit wallpapers links curl netsurf libnl wifi firmware guest-tcc initramfs
+#   all         host-tcc tld libelf kernel musl kernel-headers busybox ncurses nnn libressl zlib libpng xlibs tinyx xdm jwm mlterm xfiles xedit wallpapers links curl netsurf e2fsprogs libnl wifi firmware guest-tcc initramfs
 #   clean       remove build/<arch>/ and out/<arch>/ (the build trees, logs and results of ARCH);
 #               src/ stays, and with it the host tcc, which is built in-tree in src/tinycc
 #   clean-all   everything a build made or fetched: build/ and out/ as a whole (every
@@ -1390,6 +1392,36 @@ EOF
 }
 
 # ---- Wi-Fi (docs/HARDWARE.md group 2) -------------------------------------------------
+# e2fsprogs: the ext4 tools of the installer (docs/INSTALLER.md, stage 1): mke2fs (mkfs.ext4),
+# e2fsck (fsck.ext4) and tune2fs, static, musl -> /usr/sbin in the images, ahead of busybox's
+# ext2-only mke2fs in /sbin on PATH; /etc/mke2fs.conf, which gives ext4 its features
+E2B=$B/e2fsprogs
+step_e2fsprogs() {
+    need_src e2fsprogs
+    need_khdr
+    [ -x "$MUSL_TCC" ] || die "no $MUSL_TCC: run the musl step first"
+    STAGE=$E2B/stage; mkdir -p "$E2B/build"
+    msg "e2fsprogs: $(lock_ref e2fsprogs), static, musl, CC=musl-tcc -> $STAGE/usr/sbin/{mke2fs,e2fsck,tune2fs}"
+    cd "$E2B/build"
+    # its own libuuid and libblkid (no util-linux); no NLS, shared libraries, FUSE, uuidd, the
+    # fsck wrapper (busybox has one), backtraces, tdb (e2undo files) or libarchive (mke2fs -d
+    # from a tarball); one thread (the e2fsck threads are experimental).  configure takes tcc
+    # for a compiler that is not GNU C (patches/e2fsprogs/upstreamable/0001 makes that build)
+    configured config.status "$MUSL_TCC" "$SRC/e2fsprogs/configure" \
+        || CC=$MUSL_TCC CFLAGS=-O2 LDFLAGS=-static "$SRC/e2fsprogs/configure" --host="$ARCH-linux-musl" --prefix=/usr \
+            --disable-nls --disable-elf-shlibs --disable-bsd-shlibs --disable-fuse2fs --disable-uuidd \
+            --disable-fsck --disable-e2initrd-helper --disable-backtrace --disable-tdb --without-libarchive \
+            --without-pthread >"$LOGS/e2fsprogs-configure.log" 2>&1 \
+        || fail "$LOGS/e2fsprogs-configure.log" "e2fsprogs configure failed"
+    jmake >"$LOGS/e2fsprogs.log" 2>&1 || fail "$LOGS/e2fsprogs.log" "e2fsprogs build failed"
+    rm -rf "$STAGE"; mkdir -p "$STAGE/usr/sbin" "$STAGE/etc"
+    cp misc/mke2fs e2fsck/e2fsck misc/tune2fs "$STAGE/usr/sbin/"
+    for l in mkfs.ext4 mkfs.ext3 mkfs.ext2; do ln -s mke2fs "$STAGE/usr/sbin/$l"; done
+    for l in fsck.ext4 fsck.ext3 fsck.ext2; do ln -s e2fsck "$STAGE/usr/sbin/$l"; done
+    cp misc/mke2fs.conf "$STAGE/etc/mke2fs.conf"
+    echo "   $("$STAGE/usr/sbin/mke2fs" -V 2>&1 | head -1), $(file -b "$STAGE/usr/sbin/mke2fs" | cut -d, -f1-2); mke2fs $(ls -l "$STAGE/usr/sbin/mke2fs" | awk '{print $5}'), e2fsck $(ls -l "$STAGE/usr/sbin/e2fsck" | awk '{print $5}'), tune2fs $(ls -l "$STAGE/usr/sbin/tune2fs" | awk '{print $5}') bytes"
+}
+
 NLB=$B/libnl; NLP=$NLB/install
 step_libnl() {
     need_src libnl
@@ -1635,7 +1667,7 @@ kernel_source_list() (
 # links verifies certificates against), appended to the busybox image's manifest; a missing
 # tree (its step was not run) is named on stderr and the image is made without that part
 stage_lists() {
-    for p in "nnn:file manager" "libressl:CA certificates" "tinyx:X server" "xdm:login manager" "jwm:window manager" "mlterm:terminal emulator" "xfiles:file manager" "xedit:text editor" "wallpapers:wallpapers" "links:web browser" "curl:curl" "netsurf:NetSurf web browser" "wifi:Wi-Fi tools"; do
+    for p in "nnn:file manager" "libressl:CA certificates" "tinyx:X server" "xdm:login manager" "jwm:window manager" "mlterm:terminal emulator" "xfiles:file manager" "xedit:text editor" "wallpapers:wallpapers" "links:web browser" "curl:curl" "netsurf:NetSurf web browser" "e2fsprogs:ext4 tools" "wifi:Wi-Fi tools"; do
         d=$B/${p%%:*}/stage
         if [ -d "$d" ]; then "$ROOT/userland/dir2list.sh" "$d"
         else echo "   no $d (${p%%:*} step): the image has no ${p#*:}" >&2; fi
@@ -1814,7 +1846,7 @@ for s; do
         -n|--dry-run) DRY_RUN=1;;
         -h|--help) usage;;
         xlib-*) case " $XLIB_NAMES " in *" ${s#xlib-} "*) set -- "$@" "$s";; *) die "unknown X library step '$s' (xlib- and one of: $XLIB_NAMES)";; esac;;
-        all|host-tcc|tcc-test|tcc-archive|tld|libelf|kernel|kernel-android|kernel-headers|musl|busybox|ncurses|nnn|libressl|zlib|libpng|xlibs|tinyx|xdm|jwm|mlterm|xfiles|xedit|wallpapers|links|curl|netsurf|libnl|wifi|firmware|guest-tcc|guest-make|initramfs|selfhost|iso|clean|clean-all|clean-src) set -- "$@" "$s";;
+        all|host-tcc|tcc-test|tcc-archive|tld|libelf|kernel|kernel-android|kernel-headers|musl|busybox|ncurses|nnn|libressl|zlib|libpng|xlibs|tinyx|xdm|jwm|mlterm|xfiles|xedit|wallpapers|links|curl|netsurf|e2fsprogs|libnl|wifi|firmware|guest-tcc|guest-make|initramfs|selfhost|iso|clean|clean-all|clean-src) set -- "$@" "$s";;
         -*) die "unknown option '$s' (see the header of $0)";;
         *) die "unknown step '$s' (see the header of $0)";;
     esac
@@ -1834,7 +1866,7 @@ done
 need_done
 for s; do
     case $s in
-        all) prepare; for t in host-tcc tld libelf kernel musl kernel-headers busybox ncurses nnn libressl zlib libpng xlibs tinyx xdm jwm mlterm xfiles xedit wallpapers links curl netsurf libnl wifi firmware guest-tcc initramfs; do overall_step "$t"; "step_$(echo $t | tr - _)"; done;;
+        all) prepare; for t in host-tcc tld libelf kernel musl kernel-headers busybox ncurses nnn libressl zlib libpng xlibs tinyx xdm jwm mlterm xfiles xedit wallpapers links curl netsurf e2fsprogs libnl wifi firmware guest-tcc initramfs; do overall_step "$t"; "step_$(echo $t | tr - _)"; done;;
         clean|clean-all|clean-src) "step_$(echo $s | tr - _)";;
         xlib-*) prepare; overall_step "$s"; step_xlib "${s#xlib-}";;
         *) prepare; overall_step "$s"; "step_$(echo $s | tr - _)";;

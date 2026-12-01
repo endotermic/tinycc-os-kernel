@@ -125,6 +125,16 @@ write identical boot code.
 
 ## New packages built with tcc (stage 1)
 
+Status 2026-12-01: **e2fsprogs is done** (step `e2fsprogs`, in `all` and the parallel graph):
+1.47.4 builds with tcc on x86_64 and i386 with no tcc fix; two e2fsprogs bugs with compilers that
+are not GCC are patches/e2fsprogs/upstreamable/0001-0002 (without 0002, i386 file offsets were
+32 bits and mke2fs failed on file systems of 2 GiB or more: 6 tests).  `make check` passes on
+both arches (19 unit tests, 389 regression tests, none failed).  The images carry mke2fs,
+e2fsck, tune2fs (+ the mkfs.ext* / fsck.ext* links) and /etc/mke2fs.conf in /usr/sbin, ahead of
+busybox's ext2-only mke2fs; in the guest (x86_64 and i386) mkfs.ext4 on an IDE disk, mount as
+ext4, a 4 MB file written, e2fsck -fn clean, tune2fs -L, the file read back intact, and the
+host's e2fsck accepts the result.  git is next.
+
 - **e2fsprogs** (pinned release tarball in `sources.lock`, `patches/e2fsprogs/`): `mke2fs`
   (`mkfs.ext4`), `e2fsck` (`fsck.ext4`), `tune2fs`, `blkid` is busybox's.  Static, musl, its
   shipped `configure` run as the other components' are (the host has no autotools; the

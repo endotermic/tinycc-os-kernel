@@ -1,0 +1,3 @@
+# patches/e2fsprogs: apply order (scripts/patch.sh); regenerate with scripts/export-patches.sh
+upstreamable/0001-libext2fs-define-__GNUC_PREREQ-for-compilers-that-ar.patch
+upstreamable/0002-libext2fs-ext2_loff_t-is-long-long-for-every-C99-com.patch

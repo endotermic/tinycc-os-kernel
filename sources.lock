@@ -164,3 +164,7 @@ wireless-regdb sha256:b22e0901227b820cd1c280abe681a15b773a5103a5e10dc442e94ebb34
 # released by the SOF project as sof-bin.  The firmware step copies its sof* directories.
 # Intel's firmware licence (redistributable, LICENCE.Intel) and BSD for the topologies.
 sof-bin sha256:5f7bc30b2b5c1e6b0da55a33fc44e2b7f56ae9b06952edcde614f51ef6b943e1 2026.09.2 https://github.com/thesofproject/sof-bin/releases/download/v2026.09.2/sof-bin-2026.09.2.tar.gz
+# The installer's file system tools (2026-12-01, docs/INSTALLER.md stage 1): e2fsprogs'
+# mke2fs (mkfs.ext4), e2fsck (fsck.ext4) and tune2fs, static, musl, for the ext4 root of an
+# installed system.  GPL-2.0 (the programs), LGPL-2.0 / BSD / MIT (its libraries).
+e2fsprogs sha256:da274408bebbfd13a5a2fc3cfc66e3ffff17c48534673aa67f88d49b99123b96 1.47.4 https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.gz,https://www.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.gz

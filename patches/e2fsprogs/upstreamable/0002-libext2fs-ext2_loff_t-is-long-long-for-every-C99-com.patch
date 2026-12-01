@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Tue, 1 Dec 2026 20:04:01 +0200
+Subject: [PATCH] libext2fs: ext2_loff_t is long long for every C99 compiler
+
+ext2_io.h made ext2_loff_t, the 64-bit file offset of the I/O layer,
+"long long" only under GCC (or with HAS_LONG_LONG, which nothing
+defines) and "long" otherwise.  With a compiler that does not define
+__GNUC__ (tcc) on a 32-bit target, every offset was 32 bits: unix_io's
+location of a block at 2 GiB or more wrapped to a negative number, and
+mke2fs on a file system of 2 GiB or more stopped with "Invalid argument
+while writing out and closing file system" (the tests m_bigjournal,
+d_dumpe2fs_group_only, r_bigalloc_big_expand, r_expand_full,
+r_move_itable_nostride and r_move_itable_realloc on i386).  Every C99
+compiler has long long.
+---
+ lib/ext2fs/ext2_io.h | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/lib/ext2fs/ext2_io.h b/lib/ext2fs/ext2_io.h
+index 39a4e8f..6987db5 100644
+--- a/lib/ext2fs/ext2_io.h
++++ b/lib/ext2fs/ext2_io.h
+@@ -17,7 +17,8 @@
+ /*
+  * ext2_loff_t is defined here since unix_io.c needs it.
+  */
+-#if defined(__GNUC__) || defined(HAS_LONG_LONG)
++#if defined(__GNUC__) || defined(HAS_LONG_LONG) || \
++    (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L)
+ typedef long long	ext2_loff_t;
+ #else
+ typedef long		ext2_loff_t;

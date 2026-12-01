@@ -152,6 +152,12 @@ SPDX-FileCopyrightText = ["2006 Free Software Foundation, Inc.", "2026 Nikolajs 
 SPDX-License-Identifier = "FSFULLR"
 
 [[annotations]]
+path = ["patches/e2fsprogs/**/*.patch"]
+precedence = "override"
+SPDX-FileCopyrightText = ["Theodore Ts'o and the e2fsprogs authors", "2026 Nikolajs Agafonovs"]
+SPDX-License-Identifier = "LGPL-2.0-only"
+
+[[annotations]]
 path = ["patches/links/**/*.patch"]
 precedence = "override"
 SPDX-FileCopyrightText = ["Mikulas Patocka and the Links authors", "2026 Nikolajs Agafonovs"]

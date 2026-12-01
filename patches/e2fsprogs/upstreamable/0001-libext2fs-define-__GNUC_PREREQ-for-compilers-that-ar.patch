@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Tue, 1 Dec 2026 19:58:55 +0200
+Subject: [PATCH] libext2fs: define __GNUC_PREREQ for compilers that are not
+ GCC too
+
+compiler.h defined the __GNUC_PREREQ fallback inside "#ifdef
+__GNUC__", so a compiler that does not define __GNUC__ (tcc, for
+example) had no __GNUC_PREREQ at all, and the "#if __GNUC_PREREQ (4,
+6)" in rbtree.h (and the ones in ext4_acl.h and fiemap.h) became
+"#if 0 (4, 6)", a preprocessor error.  Define it before the #ifdef, as
+hashmap.h already does: 0 when the compiler is not GCC.
+---
+ lib/ext2fs/compiler.h | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/lib/ext2fs/compiler.h b/lib/ext2fs/compiler.h
+index 3bb3521..13c8552 100644
+--- a/lib/ext2fs/compiler.h
++++ b/lib/ext2fs/compiler.h
+@@ -3,8 +3,6 @@
+ 
+ #include <stddef.h>
+ 
+-#ifdef __GNUC__
+-
+ #ifndef __GNUC_PREREQ
+ #if defined(__GNUC__) && defined(__GNUC_MINOR__)
+ #define __GNUC_PREREQ(maj, min) \
+@@ -14,6 +12,8 @@
+ #endif
+ #endif
+ 
++#ifdef __GNUC__
++
+ #define container_of(ptr, type, member) ({				\
+ 	__typeof__( ((type *)0)->member ) *__mptr = (ptr);	\
+ 	(type *)( (char *)__mptr - offsetof(type,member) );})

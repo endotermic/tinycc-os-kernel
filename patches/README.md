@@ -25,6 +25,9 @@ Categories:
   `links/features` (a subset of CSS: stylesheets, simple selectors, and the properties that map
   onto what Links renders: widths, alignment, colours, bold/italic/underline, display:none; and
   CSS fonts: font-family through fontconfig, font-size, FreeType default faces)
+* `e2fsprogs/upstreamable` (libext2fs with a compiler that does not define `__GNUC__`: the
+  `__GNUC_PREREQ` fallback defined outside `#ifdef __GNUC__`, and `ext2_loff_t` long long for
+  every C99 compiler, without which i386 file offsets wrapped at 2 GiB)
 * `grub/upstreamable` (genmoddep.awk without gawk's `asorti()`, so that any POSIX awk builds
   GRUB) and `grub/workarounds` (i386-pc: the decompressor without the Reed-Solomon
   decoder, so tcc's code fits below kernel.img at the stock 0x9000); GRUB is not in `../sources.lock` yet: the tcc-built GRUB is a

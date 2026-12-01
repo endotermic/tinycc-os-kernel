@@ -1,0 +1,7 @@
+The patches in this directory modify e2fsprogs (https://e2fsprogs.sourceforge.net/), which is
+released under the GNU General Public License, version 2, except its libraries: lib/ext2fs and
+lib/e2p under the GNU Library General Public License, version 2, lib/uuid under a BSD-style
+license, lib/et and lib/ss under an MIT-style license (its NOTICE file; copyright Theodore Ts'o
+and the e2fsprogs authors).  Each patch is released under the license of the files it changes:
+the patch to lib/ext2fs under LGPL-2.0-only (text in ../../LICENSES/LGPL-2.0-only.txt).  They
+are not part of the BSD-2-Clause license of the rest of this repository (see ../../REUSE.toml).
