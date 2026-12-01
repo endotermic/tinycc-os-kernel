@@ -1752,8 +1752,6 @@ step_iso() {
     ARCH=$ARCH OUT=$OUT BUILD=$BUILD "$ROOT/boot/mkiso.sh"
 }
 
-# rel PATH: PATH relative to the repository when it lies inside it (for the messages)
-rel() { case $1 in "$ROOT"/*) echo "${1#"$ROOT"/}";; *) echo "$1";; esac; }
 # remove_trees LABEL PATH...: list the PATHs that exist with their sizes, then remove them
 # (DRY_RUN=1: list only)
 remove_trees() {
@@ -1773,33 +1771,7 @@ step_clean() {
     rmdir "$BUILD" "$OUT" 2>/dev/null || true      # the parents, when this was the last architecture
 }
 
-# the fetched component trees that may go: every src/<name> of sources.lock, after checking
-# that none holds work that exists nowhere else (uncommitted changes, a stash, commits that
-# patches/<name>/series does not list yet); dies before anything is removed
-SRC_TREES=
-src_trees_check() {
-    SRC_TREES=
-    for n in $(lock_names); do
-        d=$SRC/$n
-        [ -e "$d" ] || continue
-        if [ -d "$d/.git" ]; then
-            [ -z "$(git -C "$d" status --porcelain)" ] \
-                || die "src/$n has uncommitted changes (git -C src/$n status): commit and export them, or discard them, first"
-            [ -z "$(git -C "$d" stash list)" ] || die "src/$n has stashed changes (git -C src/$n stash list): apply or drop them first"
-            if git -C "$d" rev-parse -q --verify base >/dev/null; then
-                commits=$(git -C "$d" rev-list --count --branches ^base)
-                series=0; [ ! -f "$ROOT/patches/$n/series" ] || series=$(series_files "$ROOT/patches/$n/series" | wc -l)
-                [ "$commits" -le "$series" ] \
-                    || die "src/$n has $commits commits on top of 'base' but patches/$n/series lists $series: run scripts/export-patches.sh first"
-            fi
-        fi
-        SRC_TREES="$SRC_TREES $d"
-    done
-}
-
-# the binaries "make -C tools/tld" leaves in the repository (scripts/build.sh builds tld into
-# build/<arch>/tld; tools/tld/test.sh and a manual make build it in place)
-TLD_INTREE="tld ld nm objcopy readelf ar strip"
+# src_trees_check, SRC_TREES and TLD_INTREE are in scripts/lib.sh (clean.sh uses them too)
 
 # everything a build made or fetched: build/ (every architecture, and the logs, bisect and
 # scratch trees beside them), out/, the fetched sources with the host tcc built in them

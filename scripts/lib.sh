@@ -304,3 +304,46 @@ overall_end() {
     rm -f "$OVERALL_STATE" "$OVERALL_STATE.plan" "$OVERALL_STATE.times"
     OVERALL_STATE=
 }
+
+# ---- cleaning (scripts/build.sh --clean*, clean.sh) --------------------------------------
+# rel PATH: PATH relative to the repository when it lies inside it (for the messages)
+rel() { case $1 in "$ROOT"/*) echo "${1#"$ROOT"/}";; *) echo "$1";; esac; }
+
+# src_trees_check: the fetched component trees that may go, in SRC_TREES: every src/<name> of
+# sources.lock, after checking that none holds work that exists nowhere else; dies, naming
+# what to do, before anything is removed.  Work that exists nowhere else: uncommitted changes,
+# a stash, commits on 'patched' that patches/<name>/series does not list yet, and any other
+# local branch with commits that neither 'base' nor 'patched' has (a backup branch left by a
+# rebase, say: delete it, or export what it holds)
+SRC_TREES=
+src_trees_check() {
+    SRC_TREES=
+    for n in $(lock_names); do
+        d=$SRC/$n
+        [ -e "$d" ] || continue
+        if [ -d "$d/.git" ]; then
+            [ -z "$(git -C "$d" status --porcelain)" ] \
+                || die "src/$n has uncommitted changes (git -C src/$n status): commit and export them, or discard them, first"
+            [ -z "$(git -C "$d" stash list)" ] || die "src/$n has stashed changes (git -C src/$n stash list): apply or drop them first"
+            if git -C "$d" rev-parse -q --verify base >/dev/null; then
+                commits=0
+                ! git -C "$d" rev-parse -q --verify patched >/dev/null || commits=$(git -C "$d" rev-list --count base..patched)
+                series=0; [ ! -f "$ROOT/patches/$n/series" ] || series=$(series_files "$ROOT/patches/$n/series" | wc -l)
+                [ "$commits" -le "$series" ] \
+                    || die "src/$n: branch 'patched' has $commits commits on top of 'base' but patches/$n/series lists $series: run scripts/export-patches.sh $n first"
+                others=
+                for br in $(git -C "$d" for-each-ref --format='%(refname:short)' refs/heads/); do
+                    case $br in base|patched) continue;; esac
+                    k=$(git -C "$d" rev-list --count "$br" ^base $(git -C "$d" rev-parse -q --verify patched >/dev/null && echo ^patched))
+                    [ "$k" = 0 ] || others="$others $br ($k commit$([ "$k" = 1 ] || echo s))"
+                done
+                [ -z "$others" ] || die "src/$n has other branches with commits found nowhere else:$others; delete them (git -C src/$n branch -D NAME) or export their work first"
+            fi
+        fi
+        SRC_TREES="$SRC_TREES $d"
+    done
+}
+
+# the binaries "make -C tools/tld" leaves in the repository (scripts/build.sh builds tld into
+# build/<arch>/tld; tools/tld/test.sh and a manual make build it in place)
+TLD_INTREE="tld ld nm objcopy readelf ar strip"

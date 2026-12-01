@@ -72,6 +72,8 @@ About 2 GB of disk (the kernel checkout is the bulk) and 10 minutes.
 ./run.sh --arch i386                                            # boots it in qemu-system-i386 (chosen by itself when only i386 is built)
 ./build.sh --clean --dry-run                                    # lists what a full clean would free (build/, out/, src/)
 ./build.sh --clean --arch i386                                  # removes only build/i386 and out/i386 (src/ stays)
+./clean.sh                                                      # a menu of what there is to clean (build/<arch>, out/<arch>, the rest of build/, the host tcc, the tarball cache, the sources, tld's binaries), each with its size
+./clean.sh --list                                               # the same as a list; ./clean.sh --dry-run build-i386 out-i386 shows what a choice frees
 ./run.sh                          # boots out/x86_64 in QEMU to a busybox shell; 'exit' ends QEMU
 ./run.sh --arch i386              # the 32-bit system; without --arch, a menu of what is built (on a terminal)
 ./run.sh --list                   # what out/ holds per architecture and boot form, with the missing files
@@ -119,13 +121,21 @@ architecture), the results (`out/`), the downloads (the git clones and release t
 `src/`, with the host tcc built in-tree in `src/tinycc`) and the binaries a `make` in
 `tools/tld` leaves there; the next `./build.sh` fetches everything again (about 4 GB). It
 refuses, and removes nothing, while a tree in `src/` has uncommitted changes, a stash, or more
-commits on top of `base` than its series lists: fixes are committed in `src/<name>` and exported
+commits on 'patched' than its series lists, or another branch with commits of its own (a
+backup branch left by a rebase: delete it): fixes are committed in `src/<name>` and exported
 with `scripts/export-patches.sh`, and nothing unexported may be lost. `./build.sh --clean --arch
 ARCH` (= `scripts/build.sh clean`) removes only that architecture's `build/<arch>/` and
 `out/<arch>/` and keeps the sources, so the next build needs no download;
 `scripts/build.sh clean-src` removes only the sources (with the same check). Each prints what
 goes with its size, and `--dry-run` (`-n`, or `DRY_RUN=1`; build.sh takes the same spellings)
-prints that and removes nothing. build.sh checks its whole command line before it runs a step,
+prints that and removes nothing. `./clean.sh` takes the pieces one by one: on a terminal a
+numbered menu of what exists now (several numbers, ranges like 1-3, `a` for all), each with its
+size, what it holds and what it takes to get it back, then the total and a question before
+anything goes; unattended, the names `--list` shows (`build-ARCH`, `out-ARCH`, `build-extra`,
+`host-tcc`, `downloads`, `sources`, `tld-binaries`, `all`) with `--dry-run` or `--yes`. It
+keeps the sources while the check above fails, does nothing while a build runs, and `host-tcc`
+removes only the tcc that was built in `src/tinycc`, so the sources and the patches stay.
+build.sh checks its whole command line before it runs a step,
 so a mistyped step or option after `clean` aborts with nothing removed.
 
 The kernel has two consoles: the serial port (what `./run.sh` shows in the terminal) and
@@ -378,7 +388,7 @@ seventh menu entries (`./run.sh --iso --selfhost` selects them).
 | `boot/mkiso.sh` | GRUB hybrid BIOS/UEFI ISO |
 | `docs/PORT-NOTES.md` | how the port works, wrapper rules, open items, how to debug |
 | `docs/FIX-LOG.md` | the per-fix log (problem, fix, verification) with the fix-to-patch map |
-| `src/`, `build/`, `out/` | sources, build trees and results (not committed; `./build.sh --clean` removes all three, `--clean --arch ARCH` only `build/<arch>` and `out/<arch>`, see [Quick start](#quick-start)) |
+| `src/`, `build/`, `out/` | sources, build trees and results (not committed; `./clean.sh` removes them piece by piece with a menu, `./build.sh --clean` all three, `--clean --arch ARCH` only `build/<arch>` and `out/<arch>`, see [Quick start](#quick-start)) |
 | `LICENSE`, `LICENSES/`, `REUSE.toml` | BSD-2-Clause for the original parts, the upstream licenses for the patches; the path-to-license map (see [License](#license)) |
 
 ## Patches
