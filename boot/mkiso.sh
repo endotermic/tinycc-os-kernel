@@ -133,6 +133,15 @@ CFG
 # every entry: a line on the screen while GRUB reads the files (nothing else shows there
 # until the kernel's console starts), and the firmware's ID for /init
 sed -i -E 's#^(    linux /boot/bzImage .*)$#    echo "Loading Linux and the system image ..."\n\1'"${fwid:+ tcc.firmware=$fwid}"'#' "$R/boot/grub/grub.cfg"
+# /install: what the installer writes onto a disk (docs/INSTALLER.md): the GRUB pieces of an
+# installed system (boot/install-grub.sh: mbr.bin, core.img, BOOTX64.EFI, BOOTIA32.EFI, the
+# modules, SHA256SUMS) and the project repository as a git bundle (HEAD, every branch and tag), the
+# self-hosting tree's /usr/src/autarkeia
+mkdir -p "$R/install"
+sh "$ROOT/boot/install-grub.sh" "$R/install/grub"
+git -C "$ROOT" bundle create -q "$R/install/repo.bundle" HEAD --branches --tags >/dev/null 2>&1 \
+    || die "git bundle of $ROOT failed"
+echo "   install: GRUB pieces, repo.bundle $(ls -l "$R/install/repo.bundle" | awk '{print $5}') bytes ($(git -C "$ROOT" describe --always --dirty))"
 # every GRUB platform installed under /usr/lib/grub is included: i386-pc (BIOS), x86_64-efi,
 # and i386-efi when grub-efi-ia32-bin is installed (32-bit UEFI: Bay Trail tablets and 2-in-1s)
 grub-mkrescue -o "$ISO" "$R" >"$BUILD/$ARCH/logs/iso.log" 2>&1 || { tail -5 "$BUILD/$ARCH/logs/iso.log"; die "grub-mkrescue failed"; }

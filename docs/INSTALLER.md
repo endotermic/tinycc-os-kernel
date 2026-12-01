@@ -99,29 +99,38 @@ Whole-disk install only in stages 1-5; installing next to another OS is stage 6.
 4. `/init` on the disk is the same `busybox-init.c`; it checks the root with `e2fsck -p` and
    remounts it read-write (stage 3).
 
-## The GRUB pieces, made on the host (`boot/mkiso.sh`)
+## The GRUB pieces, made on the host (`boot/install-grub.sh`, from `boot/mkiso.sh`)
 
-A new directory `/install/grub/` on the ISO (and on the `install.sh --mode files` stick):
+A directory `/install/grub/` on the ISO, made from the host's GRUB by `boot/install-grub.sh`
+(done 2026-12-02; `install.sh --mode disk` and the stage-1 test use the same script):
 
-- `boot.img` — `/usr/lib/grub/i386-pc/boot.img` as it is.
-- `core.img` — `grub-mkimage -O i386-pc -c early.cfg -p /boot/grub biosdisk part_gpt fat search_fs_file configfile normal ...`.
-  Its first sector (`diskboot.img`) holds a block list that `grub-bios-setup` normally fills.
-  To get it exactly right, mkiso.sh runs `grub-bios-setup` once against a template disk image with
-  the layout above (sparse, built with `sfdisk` on the host) and ships the resulting sectors
-  0-439 of the MBR and the 1 MiB of partition 1.  The installer writes those bytes and keeps its
-  own partition table (MBR bytes 440-511).  Because partition 1 is always at LBA 2048, the
-  shipped blob is valid for every disk; the installer still checks the two patched fields
-  (boot.img offset 0x5c = 2048, diskboot's first block-list entry = 2049) before writing.
-- `BOOTX64.EFI` — `grub-mkimage -O x86_64-efi -c early.cfg -p /boot/grub part_gpt fat search_fs_file configfile normal linux all_video gfxterm ...`
-- `BOOTIA32.EFI` — the same for `i386-efi`, when `/usr/lib/grub/i386-efi` exists.
-- `modules/<platform>/` — the `.mod` files `normal` loads later (`linux`, `all_video`, `smbios`,
-  `regexp`, `serial`, ...), copied to the ESP's `boot/grub/<platform>/`.
-- `SHA256SUMS` over all of them; mkiso.sh fails when a GRUB platform it needs is missing
-  (`need_dir`, like install.sh's `need_files_tools`).
+- `mbr.bin` — the first 440 bytes of `/usr/lib/grub/i386-pc/boot.img`, with the three fields
+  grub-bios-setup patches set by the script itself: the core image's LBA (offset 0x5c) = 2048,
+  the boot drive (0x64) = 0xff (the one the BIOS passes), and the drive check's jump (0x66)
+  replaced by two NOPs (the workaround for BIOSes that pass 0x00/0x01 for a hard disk).  The
+  writer puts it into MBR bytes 0-439 and keeps the disk's own bytes 440-511 (disk signature
+  and the protective partition table).
+- `core.img` — `grub-mkimage -O i386-pc -c early.cfg -p /boot/grub biosdisk part_gpt part_msdos
+  fat search search_fs_file configfile normal echo` (223 sectors with GRUB 2.14), its first
+  sector's block list (diskboot's, the last 12 bytes: start, length, segment) moved from LBA 2
+  to 2049, since partition 1 is always at LBA 2048.  **No grub-bios-setup or grub-install**:
+  both resolve the host's own disks (grub-bios-setup reached for the host's root partition in
+  the GRUB-by-tcc trial).  The script checks the two LBAs and that the image fits the 1 MiB
+  partition; the installer checks them again before writing.
+- `BOOTX64.EFI`, `BOOTIA32.EFI` — the same modules for `x86_64-efi` and `i386-efi` (the latter
+  when the host has grub-efi-ia32-bin), for the ESP's `EFI/BOOT/`.
+- `early.cfg` — embedded in all three: `search --no-floppy --file --set=root
+  /autarkeia/installed`, `set prefix=($root)/boot/grub`; normal then reads
+  `$prefix/grub.cfg` from the ESP.
+- `modules/<platform>/` — every `.mod` and `.lst` of the three platforms (11 MB in all), for the
+  ESP's `boot/grub/<platform>/`: normal loads `linux`, `serial`, `all_video`, ... from there.
+- `SHA256SUMS` over all of them.
 
-`scripts/lib.sh` gains `need_installer_tools` (grub-mkimage, grub-bios-setup, sfdisk) used by
-mkiso.sh.  `install.sh --mode disk` uses the same blobs, so the host and the guest installer
-write identical boot code.
+`/install/repo.bundle` is the project repository (`git bundle` of HEAD, every branch and tag,
+3.5 MB), the installed system's `/usr/src/autarkeia`.
+
+Still the host's GRUB, as for the ISO: the tcc-built GRUB (patches/grub, below) can replace it
+once GRUB is a pinned component with a build step; the pieces have the same form.
 
 ## New packages built with tcc (stage 1)
 
@@ -148,7 +157,15 @@ musl's iconv(3), built by musl-tcc) they pass too.  tig: `make test` 568 asserti
 that git.  Both are in the self-hosting image only (19 MB x86_64, 14 MB i386 staged), not in the
 live image; in the guest (x86_64 and i386, 1.5 GB) a `git clone` over HTTPS from GitHub
 (certificates checked against /etc/ssl/cert.pem), `git fsck`, a commit, and tig's main view
-(TIG_SCRIPT `:save-display`) work.  Stage 1's boot pieces are next.
+(TIG_SCRIPT `:save-display`) work.  **The boot pieces are done** (2026-12-02): `boot/install-grub.sh` above, `/install/grub` and
+`/install/repo.bundle` on the ISO, and `tests/installer/stage1-boot.sh [--arch A] [--firmware
+bios|efi]`, which writes them by hand with the planned layout onto a sparse 1.3 GB image (GPT
+by the host's sfdisk; the ESP with mtools; partition 3 an ext4 root, the busybox image unpacked
+by the host's `mkfs.ext4 -d`) and boots it: grub.cfg from the ESP, `root=PARTUUID=... ro
+rootwait` with no initrd, the root mounted by the kernel (sda3, ext4, read-only), the banner.
+It passes on x86_64 and i386, on SeaBIOS and on OVMF (i386 on the 64-bit OVMF, BOOTX64.EFI
+loading the 32-bit kernel: the host has no ovmf-ia32).  Stage 1 is complete; stage 2
+(`install.sh --mode disk`) is next.
 
 - **e2fsprogs** (pinned release tarball in `sources.lock`, `patches/e2fsprogs/`): `mke2fs`
   (`mkfs.ext4`), `e2fsck` (`fsck.ext4`), `tune2fs`, `blkid` is busybox's.  Static, musl, its
@@ -299,6 +316,9 @@ for a virtual machine:
 
 ## Tests
 
+- `tests/installer/stage1-boot.sh [--arch ARCH] [--firmware bios|efi]` (stage 1, exists): the
+  boot pieces and a hand-made ext4 root on the planned layout, booted to the banner; passes on
+  x86_64 and i386, SeaBIOS and OVMF.
 - `tests/installer/run.sh [--arch ARCH] [--efi]`: a fresh sparse 12 GiB image marked
   `TCC-INSTALL-DISK` with test passwords (random per run, hashed into the marker block); QEMU 1
   boots the ISO with `tcc.install=auto` and the image attached and must power off with
