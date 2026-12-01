@@ -141,9 +141,10 @@ tcc unpatched on both arches; git's `make all` (its fuzz programs) needed tcc fi
 gettext; its own regex (`NO_REGEX=NeedsStartEnd`, musl lacks REG_STARTEND); `ICONV_OMITS_BOM`
 (musl's iconv writes UTF-16/32 without a BOM); the dumb-HTTP, WebDAV, daemon, http-backend,
 git-shell, imap-send and scalar programs are left out (7-8 MB each: tcc's .text is about twice
-gcc's).  The x86_64 test suite passes: 1059 scripts, the only failures were the three encoding
-scripts (t0028, t2082, t3434), whose expected files come from the host's glibc `iconv`; with an
-`iconv` command built on musl they pass too.  tig: `make test` 568 assertions in 150 tests with
+gcc's).  The test suite passes on x86_64 and on i386: 1059 scripts, the only failures were the
+three encoding scripts (t0028, t2082, t3434), whose expected files come from the host's glibc
+`iconv`; with an `iconv` command built on musl on PATH (tests/git/iconv.c, a 30-line wrapper of
+musl's iconv(3), built by musl-tcc) they pass too.  tig: `make test` 568 assertions in 150 tests with
 that git.  Both are in the self-hosting image only (19 MB x86_64, 14 MB i386 staged), not in the
 live image; in the guest (x86_64 and i386, 1.5 GB) a `git clone` over HTTPS from GitHub
 (certificates checked against /etc/ssl/cert.pem), `git fsck`, a commit, and tig's main view
