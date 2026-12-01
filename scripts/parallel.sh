@@ -137,11 +137,13 @@ links: xlib-libX11 xlib-jpeg xlib-fontconfig libressl kernel-headers @links @dej
 curl: libressl zlib kernel-headers @curl
 netsurf: curl xlib-xcb-util-image xlib-xcb-util-keysyms xlib-xcb-util-wm xlib-freetype xlib-jpeg libpng @netsurf @quickjs @dejavu-fonts
 e2fsprogs: musl kernel-headers @e2fsprogs
+git: musl kernel-headers libressl curl zlib xlib-expat @git
+tig: ncurses @tig
 libnl: musl kernel-headers @libnl
 wifi: libnl libressl kernel-headers @wpa_supplicant @hostapd @iw
 firmware: kernel @linux-firmware @wireless-regdb @sof-bin
 initramfs: kernel busybox nnn libressl tinyx xdm jwm mlterm xfiles xedit wallpapers links curl netsurf e2fsprogs wifi firmware guest-tcc
-${selfhost:+selfhost: initramfs @make}
+${selfhost:+selfhost: initramfs git tig @make}
 ${iso:+iso: initramfs ${selfhost:+selfhost}}
 "
 final=initramfs; [ -z "$selfhost" ] || final=selfhost; [ -z "$iso" ] || final=iso

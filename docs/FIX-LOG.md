@@ -109,6 +109,7 @@ that work, so one patch may hold several entries and one entry may span two patc
 | | | | | 166 | tinycc 0207 |
 | | | | | 167 | tinycc 0209 |
 | | | | | 176 | tinycc 0219 |
+| | | | | 177 | tinycc 0221 |
 
 Tests: tinycc 0083-0091, 0100 and 0105 (see "Tests" below; 0106, 0108 and 0109 carry their
 cases too); 0101 is the asm opcodes of the drivers build (AES-NI, PCLMULQDQ, movntdqa; no fix number,
@@ -208,6 +209,7 @@ both musl guests print ALL TESTS PASSED with them (2026-10-23).
 | `tests/tests2/206_short_wchar.c` | i386, x86_64 (run with -fshort-wchar: the bytes of L"" arrays and literals, a narrow literal joined to a wide one, L'x', the __WCHAR_*__ macros; gcc -fshort-wchar's output) | 166 |
 | `tests/tests2/207_asm_set_alias.c` | i386, x86_64 (compiled with -c, reads its own object: relocations against the targets of .set aliases used before and after the .set, one target defined later, one undefined; then runs) | 167 |
 | `tests/tests2/212_overflow_bitfield.c` | all (bit-field and unsigned char operands of the three overflow builtins; gcc 15.3's output) | 176 |
+| `tests/tests2/213_link_allow_multidef.c` | all (three objects and an archive: a function and a variable defined twice, linked with -Wl,--allow-multiple-definition and with -Wl,-z,muldefs in two link orders; without them the link fails) | 177 |
 | `tests/tests2/195_x86_64_mcmodel_large.c` | x86_64 (compiled with `-mcmodel=large -c`, reads its own object: only R_X86_64_64 against the globals, then runs; GOTPCREL and PC32 without the fix) | 155 |
 | `tests/tests2/194_i386_mrtd.c` | i386 (run with `-mrtd -mregparm=3`; assembly callees and callers in GCC's convention, the stack pointer checked around each call; wrong values and a moved stack pointer without the fix) | 154 |
 | `tests/tests2/193_asm_output.c` | i386, x86_64 (compiled with `-S`, run from its .s, then the asm text of the comment printed; only that text without the fix) | 153 |
@@ -4358,3 +4360,15 @@ instead of its position (a dropped patch shifted every category after it).
     (26-bit and signed 5-bit fields, unsigned char, a product that overflows) gives gcc 15.3's
     output on x86_64 and i386 and fails on the old tcc; `make test` ALL TESTS PASSED; GRUB
     i386-pc builds again and boots.
+
+177. 2026-12-01, COMMITTED (patches/tinycc/compatibility/0221, test 0222 =
+    tests2/213_link_allow_multidef), `libtcc.c` (tcc_set_linker()), `tccelf.c` (set_elf_sym()),
+    `tcc.h` (TCCState.allow_multidef). Problem: git 2.56's `make all` builds the oss-fuzz programs,
+    which link with `-Wl,--allow-multiple-definition` (main and cmd_main are defined in an object and
+    again in libgit.a): "unsupported linker option '--allow-multiple-definition'". Fix: the option,
+    and GNU ld's alias `-z muldefs`; a global definition of a symbol already defined is ignored
+    (the first one in link order is used, as with GNU ld) instead of "link symbol 'x' defined
+    twice"; the error stays without the option. Verification: test 213 (a function and a variable
+    in three objects and an archive member pulled in for another symbol; the first definition in
+    each of two link orders; the old tcc: "unsupported linker option", and "defined twice" without
+    it); `make test` ALL TESTS PASSED; git 2.56.1 `make all` links.

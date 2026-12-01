@@ -83,6 +83,9 @@
 #               /usr/share/netsurf in the images
 #   e2fsprogs   the ext4 tools of the installer: mke2fs (mkfs.ext4), e2fsck (fsck.ext4), tune2fs,
 #               static, musl, and /etc/mke2fs.conf -> /usr/sbin in the images
+#   git         git with smart HTTPS (that libcurl and LibreSSL), static, musl, no Perl/Python/Tcl/Rust
+#               -> the self-hosting image (/usr/bin/git, /usr/libexec/git-core)
+#   tig         tig, the ncurses front end of git, static, musl -> /usr/bin/tig in the self-hosting image
 #   libnl       libnl-3 and libnl-genl-3 (netlink), static, musl -> build/<arch>/libnl/install
 #   wifi        wpa_supplicant, wpa_cli, wpa_passphrase, hostapd, hostapd_cli and iw, static, musl,
 #               on that libnl and LibreSSL (WPA2/WPA3, EAP), and the guest's wifi command
@@ -100,7 +103,7 @@
 #               build-toolchain / send-file (userland/selfhost/); needs a complete kernel build
 #   iso         hybrid BIOS/UEFI GRUB ISO -> out/<arch>/ (boot/mkiso.sh; with the self-hosting
 #               image's menu entries when it exists)
-#   all         host-tcc tld libelf kernel musl kernel-headers busybox ncurses nnn libressl zlib libpng xlibs tinyx xdm jwm mlterm xfiles xedit wallpapers links curl netsurf e2fsprogs libnl wifi firmware guest-tcc initramfs
+#   all         host-tcc tld libelf kernel musl kernel-headers busybox ncurses nnn libressl zlib libpng xlibs tinyx xdm jwm mlterm xfiles xedit wallpapers links curl netsurf e2fsprogs git tig libnl wifi firmware guest-tcc initramfs
 #   clean       remove build/<arch>/ and out/<arch>/ (the build trees, logs and results of ARCH);
 #               src/ stays, and with it the host tcc, which is built in-tree in src/tinycc
 #   clean-all   everything a build made or fetched: build/ and out/ as a whole (every
@@ -1422,6 +1425,88 @@ step_e2fsprogs() {
     echo "   $("$STAGE/usr/sbin/mke2fs" -V 2>&1 | head -1), $(file -b "$STAGE/usr/sbin/mke2fs" | cut -d, -f1-2); mke2fs $(ls -l "$STAGE/usr/sbin/mke2fs" | awk '{print $5}'), e2fsck $(ls -l "$STAGE/usr/sbin/e2fsck" | awk '{print $5}'), tune2fs $(ls -l "$STAGE/usr/sbin/tune2fs" | awk '{print $5}') bytes"
 }
 
+# git and tig: version control for the self-hosting image and the installed system
+# (docs/INSTALLER.md, stage 1, decision 3): git with smart HTTPS (git-remote-https on the curl
+# step's libcurl and LibreSSL), static, musl; tig, its ncurses front end
+GITB=$B/git; TIGB=$B/tig
+step_git() {
+    need_src git
+    need_khdr
+    [ -x "$MUSL_TCC" ] || die "no $MUSL_TCC: run the musl step first"
+    LSSL=$B/libressl/install/usr
+    [ -f "$LSSL/lib/libssl.a" ] || die "no $LSSL/lib/libssl.a: run the libressl step first"
+    [ -f "$XP/lib/libcurl.a" ] || die "no $XP/lib/libcurl.a: run the curl step first"
+    [ -f "$XP/lib/libexpat.a" ] && [ -f "$XP/lib/libz.a" ] || die "no libexpat.a or libz.a in $XP: run the zlib and xlibs (or jwm) steps first"
+    STAGE=$GITB/stage; mkdir -p "$GITB/tree"
+    msg "git: $(lock_ref git), static, musl, CC=musl-tcc, HTTPS through that libcurl and LibreSSL -> $STAGE"
+    # git builds in its source tree: a copy of it (rsync keeps the timestamps,
+    # so an unchanged tree is not rebuilt), with config.mak instead of configure.  No Rust (on
+    # by default since 2.52; tcc compiles C only), Perl, Python, Tcl/Tk or gettext; git's own
+    # regex (musl's lacks REG_STARTEND); libcurl's static dependencies named, since there is no
+    # curl-config.  "all" also builds the test helpers and the fuzz programs, which link with
+    # -Wl,--allow-multiple-definition (tcc fix 177)
+    rsync -a --exclude=/.git "$SRC/git/" "$GITB/tree/"
+    cat > "$GITB/tree/config.mak" <<MAK
+CC = $MUSL_TCC
+CFLAGS = -O2
+LDFLAGS = -static
+prefix = /usr
+gitexecdir = libexec/git-core
+NO_RUST = 1
+NO_PERL = 1
+NO_PYTHON = 1
+NO_TCLTK = 1
+NO_GETTEXT = 1
+NO_REGEX = NeedsStartEnd
+ICONV_OMITS_BOM = 1
+NO_INSTALL_HARDLINKS = 1
+INSTALL_SYMLINKS = 1
+CURLDIR = $XP
+CURL_LDFLAGS = -L$XP/lib -lcurl -L$LSSL/lib -lssl -lcrypto -lz
+OPENSSLDIR = $LSSL
+ZLIB_PATH = $XP
+EXPATDIR = $XP
+MAK
+    jmake -C "$GITB/tree" all >"$LOGS/git.log" 2>&1 || fail "$LOGS/git.log" "git build failed"
+    rm -rf "$STAGE"
+    make -C "$GITB/tree" install DESTDIR="$STAGE" >>"$LOGS/git.log" 2>&1 || fail "$LOGS/git.log" "git install failed"
+    # not for the guest: the dumb-HTTP fetcher and WebDAV push, the server sides (daemon,
+    # http-backend, git-shell), IMAP and scalar; each is a 7-8 MB static program
+    rm -f "$STAGE/usr/bin/scalar" "$STAGE/usr/bin/git-shell" "$STAGE/usr/libexec/git-core/scalar"
+    for p in git-http-fetch git-http-push git-imap-send git-daemon git-http-backend git-shell; do
+        rm -f "$STAGE/usr/libexec/git-core/$p"
+    done
+    rm -rf "$STAGE/usr/share/gitweb" "$STAGE/usr/share/man"
+    echo "   $("$STAGE/usr/bin/git" --version), $(file -b "$STAGE/usr/bin/git" | cut -d, -f1-2), $(ls -l "$STAGE/usr/bin/git" | awk '{print $5}') bytes; staging tree $(du -sh "$STAGE" | cut -f1)"
+}
+
+step_tig() {
+    need_src tig
+    [ -x "$MUSL_TCC" ] || die "no $MUSL_TCC: run the musl step first"
+    NC=$B/ncurses/install/usr
+    [ -f "$NC/lib/libncursesw.a" ] || die "no $NC/lib/libncursesw.a: run the ncurses step first"
+    STAGE=$TIGB/stage; mkdir -p "$TIGB/tree" "$TIGB/pc"
+    msg "tig: $(lock_ref tig), static, musl, CC=musl-tcc, against that ncurses -> $STAGE/usr/bin/tig"
+    # built in a copy of the tree (with the release's configure, which its .gitignore keeps
+    # out of the base commit's tracked files); its configure's AX_WITH_CURSES asks pkg-config for ncursesw: the stand-in, on a .pc file
+    # of the tcc-built ncurses (which installs none); no readline, no PCRE.  Compiles with tcc
+    # unpatched
+    printf 'Name: ncursesw\nDescription: ncurses (scripts/build.sh, step tig)\nVersion: %s\nLibs: -L%s/lib -lncursesw\nCflags: -I%s/include -I%s/include/ncursesw\n' \
+        "$(lock_ref ncurses)" "$NC" "$NC" "$NC" > "$TIGB/pc/ncursesw.pc"
+    rsync -a --exclude=/.git "$SRC/tig/" "$TIGB/tree/"
+    cd "$TIGB/tree"
+    configured config.status "$MUSL_TCC" \
+        || PKG_CONFIG=$ROOT/scripts/pkg-config.sh PKG_CONFIG_LIBDIR=$TIGB/pc CC=$MUSL_TCC CFLAGS=-O2 LDFLAGS=-static \
+            ./configure --host="$ARCH-linux-musl" --prefix=/usr --sysconfdir=/etc --with-ncursesw --without-readline \
+            >"$LOGS/tig-configure.log" 2>&1 \
+        || fail "$LOGS/tig-configure.log" "tig configure failed"
+    jmake >"$LOGS/tig.log" 2>&1 || fail "$LOGS/tig.log" "tig build failed"
+    rm -rf "$STAGE"; mkdir -p "$STAGE/usr/bin" "$STAGE/etc"
+    cp src/tig "$STAGE/usr/bin/tig"
+    cp tigrc "$STAGE/etc/tigrc"
+    echo "   $("$STAGE/usr/bin/tig" --version | head -1), $(file -b "$STAGE/usr/bin/tig" | cut -d, -f1-2), $(ls -l "$STAGE/usr/bin/tig" | awk '{print $5}') bytes"
+}
+
 NLB=$B/libnl; NLP=$NLB/install
 step_libnl() {
     need_src libnl
@@ -1740,6 +1825,12 @@ step_selfhost() {
       "$ROOT/userland/dir2list.sh" "$STAGE_TCC"
       stage_lists
       "$ROOT/userland/dir2list.sh" "$STAGE"
+      # git and tig: the self-hosting image only (17 MB of static programs the live image
+      # does without; the installed system gets them too, docs/INSTALLER.md)
+      for p in git tig; do
+          if [ -d "$B/$p/stage" ]; then "$ROOT/userland/dir2list.sh" "$B/$p/stage"
+          else echo "   no $B/$p/stage ($p step): the self-hosting image has no $p" >&2; fi
+      done
     } > "$SH/initramfs-selfhost.gen.list"
     "$TOOLS/gen_init_cpio" "$SH/initramfs-selfhost.gen.list" > "$O/initramfs-selfhost.cpio"
     echo "   toolchain: $(ls "$STAGE/usr/bin" | tr '\n' ' ')"
@@ -1846,7 +1937,7 @@ for s; do
         -n|--dry-run) DRY_RUN=1;;
         -h|--help) usage;;
         xlib-*) case " $XLIB_NAMES " in *" ${s#xlib-} "*) set -- "$@" "$s";; *) die "unknown X library step '$s' (xlib- and one of: $XLIB_NAMES)";; esac;;
-        all|host-tcc|tcc-test|tcc-archive|tld|libelf|kernel|kernel-android|kernel-headers|musl|busybox|ncurses|nnn|libressl|zlib|libpng|xlibs|tinyx|xdm|jwm|mlterm|xfiles|xedit|wallpapers|links|curl|netsurf|e2fsprogs|libnl|wifi|firmware|guest-tcc|guest-make|initramfs|selfhost|iso|clean|clean-all|clean-src) set -- "$@" "$s";;
+        all|host-tcc|tcc-test|tcc-archive|tld|libelf|kernel|kernel-android|kernel-headers|musl|busybox|ncurses|nnn|libressl|zlib|libpng|xlibs|tinyx|xdm|jwm|mlterm|xfiles|xedit|wallpapers|links|curl|netsurf|e2fsprogs|git|tig|libnl|wifi|firmware|guest-tcc|guest-make|initramfs|selfhost|iso|clean|clean-all|clean-src) set -- "$@" "$s";;
         -*) die "unknown option '$s' (see the header of $0)";;
         *) die "unknown step '$s' (see the header of $0)";;
     esac
@@ -1866,7 +1957,7 @@ done
 need_done
 for s; do
     case $s in
-        all) prepare; for t in host-tcc tld libelf kernel musl kernel-headers busybox ncurses nnn libressl zlib libpng xlibs tinyx xdm jwm mlterm xfiles xedit wallpapers links curl netsurf e2fsprogs libnl wifi firmware guest-tcc initramfs; do overall_step "$t"; "step_$(echo $t | tr - _)"; done;;
+        all) prepare; for t in host-tcc tld libelf kernel musl kernel-headers busybox ncurses nnn libressl zlib libpng xlibs tinyx xdm jwm mlterm xfiles xedit wallpapers links curl netsurf e2fsprogs git tig libnl wifi firmware guest-tcc initramfs; do overall_step "$t"; "step_$(echo $t | tr - _)"; done;;
         clean|clean-all|clean-src) "step_$(echo $s | tr - _)";;
         xlib-*) prepare; overall_step "$s"; step_xlib "${s#xlib-}";;
         *) prepare; overall_step "$s"; "step_$(echo $s | tr - _)";;

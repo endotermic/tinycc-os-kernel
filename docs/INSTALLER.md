@@ -133,7 +133,21 @@ both arches (19 unit tests, 389 regression tests, none failed).  The images carr
 e2fsck, tune2fs (+ the mkfs.ext* / fsck.ext* links) and /etc/mke2fs.conf in /usr/sbin, ahead of
 busybox's ext2-only mke2fs; in the guest (x86_64 and i386) mkfs.ext4 on an IDE disk, mount as
 ext4, a 4 MB file written, e2fsck -fn clean, tune2fs -L, the file read back intact, and the
-host's e2fsck accepts the result.  git is next.
+host's e2fsck accepts the result.
+
+**git and tig are done** (steps `git` and `tig`, 2026-12-01): git 2.56.1 and tig 2.6.1 build with
+tcc unpatched on both arches; git's `make all` (its fuzz programs) needed tcc fix 177,
+`-Wl,--allow-multiple-definition`.  git: no Rust (on by default since 2.52), Perl, Python, Tcl/Tk,
+gettext; its own regex (`NO_REGEX=NeedsStartEnd`, musl lacks REG_STARTEND); `ICONV_OMITS_BOM`
+(musl's iconv writes UTF-16/32 without a BOM); the dumb-HTTP, WebDAV, daemon, http-backend,
+git-shell, imap-send and scalar programs are left out (7-8 MB each: tcc's .text is about twice
+gcc's).  The x86_64 test suite passes: 1059 scripts, the only failures were the three encoding
+scripts (t0028, t2082, t3434), whose expected files come from the host's glibc `iconv`; with an
+`iconv` command built on musl they pass too.  tig: `make test` 568 assertions in 150 tests with
+that git.  Both are in the self-hosting image only (19 MB x86_64, 14 MB i386 staged), not in the
+live image; in the guest (x86_64 and i386, 1.5 GB) a `git clone` over HTTPS from GitHub
+(certificates checked against /etc/ssl/cert.pem), `git fsck`, a commit, and tig's main view
+(TIG_SCRIPT `:save-display`) work.  Stage 1's boot pieces are next.
 
 - **e2fsprogs** (pinned release tarball in `sources.lock`, `patches/e2fsprogs/`): `mke2fs`
   (`mkfs.ext4`), `e2fsck` (`fsck.ext4`), `tune2fs`, `blkid` is busybox's.  Static, musl, its

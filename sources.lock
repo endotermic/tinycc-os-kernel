@@ -168,3 +168,8 @@ sof-bin sha256:5f7bc30b2b5c1e6b0da55a33fc44e2b7f56ae9b06952edcde614f51ef6b943e1 
 # mke2fs (mkfs.ext4), e2fsck (fsck.ext4) and tune2fs, static, musl, for the ext4 root of an
 # installed system.  GPL-2.0 (the programs), LGPL-2.0 / BSD / MIT (its libraries).
 e2fsprogs sha256:da274408bebbfd13a5a2fc3cfc66e3ffff17c48534673aa67f88d49b99123b96 1.47.4 https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.gz,https://www.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.gz
+# Version control in the guest (2026-12-01, docs/INSTALLER.md stage 1, decision 3): git, so that
+# an installed system can fetch, pull and push the project and the pinned sources (smart HTTPS
+# through the tcc-built curl and LibreSSL), and tig, its ncurses front end.  GPL-2.0.
+git      sha256:fd0c0495427dc9ac445fdced8e36bb5eb6f233a14da5db3c6dfd8dcfa7f85761 2.56.1 https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.56.1.tar.gz,https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.gz
+tig      sha256:5adeabdcd93aa0423d618da8b878b53482bef6e0e9e1fe224acc0f18031fe91e 2.6.1  https://github.com/jonas/tig/releases/download/tig-2.6.1/tig-2.6.1.tar.gz
