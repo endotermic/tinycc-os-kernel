@@ -1,0 +1,437 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Tue, 1 Dec 2026 12:31:55 +0200
+Subject: [PATCH] x86_64 asm: AVX-512 for the kernel's lib/crypto/x86
+ (aes-ctr-avx-x86_64.S, aes-xts-avx-x86_64.S, built for every x86_64 kernel
+ since Linux master moved them out of CONFIG_CRYPTO_AES_NI_INTEL): %zmm0-31,
+ %xmm16-31, %ymm16-31 and the mask registers %k0-7; the {%kN} and {z}
+ decorations; a VEX entry is EVEX-encoded for a zmm operand, a register above
+ 15 or a mask (EVEX.L'L, R', V', aaa, z; OPC_EW1 for the entries whose EVEX
+ form has W = 1); disp8*N by tuple type (Full, T4 for vbroadcasti32x4, OVM for
+ vpmovzxbq); VAES and VPCLMULQDQ on ymm and zmm; vpxord/q, vmovdqu8/64,
+ vmovdqa64, vbroadcasti32x4, vpbroadcastq from a 64-bit register, kmovq; a
+ register-to-register move takes the store form when that fits the 2-byte VEX
+ prefix, as GNU as does; the template operand type is 7 bits wide (OPT_EA is
+ 0x80). Both kernel files assemble to the same bytes as GNU as; forms in
+ tests/asmtest.S
+
+---
+ i386-asm.c      | 153 ++++++++++++++++++++++++++++++++++++++++--------
+ tests/asmtest.S |  34 +++++++++++
+ x86_64-asm.h    |  50 ++++++++++------
+ 3 files changed, 194 insertions(+), 43 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 7ccb789..6afcff5 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -61,6 +61,8 @@
+ #define OPC_NDD    0x100000 /* VEX.vvvv is the destination, ModRM.reg the group (shift by imm8) */
+ #define OPC_VEXL   0x200000 /* VEX.L = 1 without a ymm operand (vzeroall) */
+ #define OPC_VEXW   0x400000 /* VEX.W = 1 in every mode (OPC_48 means W too, 64-bit mode only) */
++#define OPC_EW1    0x800000 /* a VEX entry whose EVEX form (zmm, a register above 15, a
++                               mask) has W = 1: the quadword ones, vpaddq, vpsllq ... */
+ 
+ #define OPC_GROUP_SHIFT 13
+ 
+@@ -109,8 +111,10 @@ enum {
+     OPT_DX,     /* %dx register */
+     OPT_ADDR,   /* OP_EA with only offset */
+     OPT_INDIR,  /* *(expr) */
+-    OPT_YMM,    /* %ymm0-15 (AVX; the 256-bit form of an xmm register) */
+-    /* composite types (the 5-bit template field holds values up to 31) */
++    OPT_YMM,    /* %ymm0-31 (AVX; the 256-bit form of an xmm register) */
++    OPT_ZMM,    /* %zmm0-31 (AVX-512: EVEX.L'L = 2) */
++    OPT_KREG,   /* %k0-7, the AVX-512 mask registers */
++    /* composite types (the template field holds values up to 0x7f, below OPT_EA) */
+     OPT_COMPOSITE_FIRST,
+     OPT_IM = OPT_COMPOSITE_FIRST, /* IM8 | IM16 | IM32 */
+     OPT_REG,    /* REG8 | REG16 | REG32 | REG64 */
+@@ -130,6 +134,10 @@ enum {
+ #define OP_MMX    (1 << OPT_MMX)
+ #define OP_SSE    (1 << OPT_SSE)
+ #define OP_YMM    (1 << OPT_YMM)
++#define OP_ZMM    (1 << OPT_ZMM)
++#define OP_KREG   (1 << OPT_KREG)
++/* the vector registers: xmm, ymm, zmm */
++#define OP_VECREG (OP_SSE | OP_YMM | OP_ZMM)
+ #define OP_CR     (1 << OPT_CR)
+ #define OP_TR     (1 << OPT_TR)
+ #define OP_DB     (1 << OPT_DB)
+@@ -329,6 +337,31 @@ static int asm_parse_numeric_reg(int t, unsigned int *type)
+     return reg;
+ }
+ 
++/* the AVX-512 registers: %zmm0-31, %xmm16-31 and %ymm16-31 (EVEX only) and
++   the mask registers %k0-7; -1 for any other name */
++static int asm_parse_avx512_reg(int t, unsigned int *type)
++{
++    const char *s;
++    int reg, n;
++    if (t < TOK_IDENT || t >= tok_ident)
++        return -1;
++    s = table_ident[t - TOK_IDENT]->str;
++    if (s[0] == 'k' && s[1] >= '0' && s[1] <= '7' && !s[2]) {
++        *type = OP_KREG;
++        return s[1] - '0';
++    }
++    if ((s[0] != 'x' && s[0] != 'y' && s[0] != 'z') || s[1] != 'm' || s[2] != 'm'
++        || s[3] < '0' || s[3] > '9' || (s[3] == '0' && s[4]))
++        return -1;
++    reg = 0;
++    for (n = 3; s[n] >= '0' && s[n] <= '9'; n++)
++        reg = reg * 10 + s[n] - '0';
++    if (s[n] || n > 5 || reg > 31 || (s[0] != 'z' && reg < 16))
++        return -1;
++    *type = s[0] == 'x' ? OP_SSE : s[0] == 'y' ? OP_YMM : OP_ZMM;
++    return reg;
++}
++
+ /* the 64-bit registers (and %r8d..%r15d, %spl.., %xmm8..) only exist in
+    64-bit code */
+ static void check_reg64(int tok)
+@@ -505,6 +538,10 @@ static void parse_operand(TCCState *s1, Operand *op)
+                 check_reg64(tok);
+         } else if ((op->reg = asm_parse_numeric_reg(tok, &op->type)) >= 0) {
+             check_reg64(tok);
++        } else if ((reg = asm_parse_avx512_reg(tok, &op->type)) >= 0) {
++            op->reg = reg;
++            if (reg >= 8 && op->type != OP_KREG)
++                check_reg64(tok);
+         } else {
+         reg_error:
+             tcc_error("unknown register %%%s", get_tok_str(tok, &tokc));
+@@ -811,6 +848,9 @@ static void gen_disp32(ExprValue *pe)
+    encoding): the short form applies when the displacement is a multiple
+    of N whose quotient fits a byte */
+ static int evex_disp8_n;
++/* the AVX-512 operand decorations of the instruction being assembled:
++   the write mask {%k1}-{%k7} (EVEX.aaa) and {z} (EVEX.z) */
++static int evex_aaa, evex_z;
+ 
+ static int disp8_fits(uint64_t v, int *d8)
+ {
+@@ -829,7 +869,7 @@ static inline int asm_modrm(int reg, Operand *op)
+ {
+     int mod, reg1, reg2, sib_reg1, d8 = 0;
+ 
+-    if (op->type & (OP_REG | OP_MMX | OP_SSE | OP_YMM)) {
++    if (op->type & (OP_REG | OP_MMX | OP_VECREG | OP_KREG)) {
+         g(0xc0 + (reg << 3) + op->reg);
+     } else if (op->reg == -1 && op->reg2 == -1) {
+         /* displacement only: 64-bit code needs the SIB form (modrm 05 is
+@@ -930,16 +970,18 @@ static inline int asm_modrm(int reg, Operand *op)
+    come stripped of them) and vvvv, the extra source register (-1 when the
+    field is unused).  The fields are stored inverted, as the manual has it. */
+ static void asm_vex_prefix(int evex, int map, int pp, int w, int l,
+-                           int r, int x, int b, int vvvv)
++                           int r, int x, int b, int vvvv,
++                           int r2, int v2, int aaa, int z)
+ {
+     int vv = vvvv < 0 ? 0xf : (~vvvv) & 0xf;
+     if (evex) {
+-        /* 62 | R X B R' 0 0 m m | W vvvv 1 pp | z L'L b V' aaa: no masking,
+-           no broadcast or rounding, registers below 16 (R' = V' = 1) */
++        /* 62 | R X B R' 0 m m m | W vvvv 1 pp | z L'L b V' aaa: no broadcast
++           or rounding (b = 0); L'L 0/1/2 for xmm/ymm/zmm; R' and V' are bit 4
++           of the ModRM.reg and vvvv registers, aaa the write mask */
+         g(0x62);
+-        g(((r ^ 1) << 7) | ((x ^ 1) << 6) | ((b ^ 1) << 5) | 0x10 | map);
++        g(((r ^ 1) << 7) | ((x ^ 1) << 6) | ((b ^ 1) << 5) | ((r2 ^ 1) << 4) | map);
+         g((w << 7) | (vv << 3) | 0x04 | pp);
+-        g((l << 5) | 0x08);
++        g((z << 7) | (l << 5) | ((vvvv < 0 ? 1 : v2 ^ 1) << 3) | aaa);
+     } else if (map == 1 && !x && !b && !w) {
+         /* C5 | R vvvv L pp */
+         g(0xc5);
+@@ -1302,6 +1344,7 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+ 
+     maybe_print_stats();
+     evex_disp8_n = 0;
++    evex_aaa = evex_z = 0;
+ #ifndef TCC_TARGET_X86_64
+     asm_insn_start = ind;
+ #endif
+@@ -1373,6 +1416,24 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+            }
+            pop->type |= indir;
+         }
++        /* AVX-512 decorations after an operand: {%kN} the write mask (aaa),
++           {z} zeroing instead of merging */
++        while (tok == '{') {
++            next();
++            if (tok == '%') {
++                const char *n;
++                next();
++                n = get_tok_str(tok, NULL);
++                if (n[0] != 'k' || n[1] < '1' || n[1] > '7' || n[2])
++                    tcc_error("expected a mask register %%k1-%%k7");
++                evex_aaa = n[1] - '0';
++            } else if (!strcmp(get_tok_str(tok, NULL), "z")) {
++                evex_z = 1;
++            } else
++                tcc_error("unknown operand decoration");
++            next();
++            skip('}');
++        }
+         pop++;
+         nb_ops++;
+         if (tok != ',')
+@@ -1494,7 +1555,7 @@ again:
+         for(i = 0; i < nb_ops; i++) {
+             int op1, op2, ty;
+             op1 = pa->op_type[i];
+-            op2 = op1 & 0x1f;
++            op2 = op1 & 0x7f;   /* the type below OPT_EA (0x80) */
+             trunc_type[i] = 0;
+             switch(op2) {
+             case OPT_IM:
+@@ -1513,7 +1574,7 @@ again:
+ 		v = OP_MMX | OP_SSE;
+ 		break;
+             case OPT_VEC:
+-                v = OP_SSE | OP_YMM;
++                v = OP_VECREG;  /* a zmm operand makes a VEX entry EVEX */
+                 break;
+ 	    case OPT_DISP:
+ 	    case OPT_DISP8:
+@@ -1853,10 +1914,10 @@ again:
+                 break;
+             }
+         for(i = 0; modrm_index < 0 && i < nb_ops; i++)
+-            if (op_type[i] & (OP_REG | OP_SSE | OP_YMM))
++            if (op_type[i] & (OP_REG | OP_VECREG | OP_KREG))
+                 modrm_index = i;
+         for(i = nb_ops - 1; i >= 0; i--) {
+-            if (i == modrm_index || !(op_type[i] & (OP_REG | OP_SSE | OP_YMM)))
++            if (i == modrm_index || !(op_type[i] & (OP_REG | OP_VECREG | OP_KREG)))
+                 continue;
+             if (modreg_index < 0 && !(pa->instr_type & OPC_NDD))
+                 modreg_index = i;
+@@ -1869,23 +1930,63 @@ again:
+     if (CODE64 && !vex)
+         asm_rex (rex64, ops, nb_ops, op_type, modreg_index, modrm_index);
+     if (vex) {
+-        int r = 0, x = 0, b = 0, w, l, map, vv = -1;
+-        if (modreg_index >= 0 && ops[modreg_index].reg >= 8)
+-            r = 1, ops[modreg_index].reg -= 8;
++        /* the register numbers' bit 3 goes to R, B (X for the index of a
++           memory operand), bit 4 (registers 16-31, EVEX only) to R' and X
++           (ModRM.r/m a register) and V' (vvvv) */
++        int r = 0, r2 = 0, x = 0, b = 0, w, l, map, vv = -1, v2 = 0, hi = 0;
++        /* a register-to-register move whose source needs VEX.B (8-15) to a
++           destination below 8: GNU as takes the store form (0x7f for 0x6f,
++           0x29 for 0x28, 0x11 for 0x10), so that the 2-byte VEX prefix,
++           which has R but no B, fits ("vmovdqa %xmm10, %xmm6" = c5 79 7f d6) */
++        if (vex == OPC_VEX && !(pa->instr_type & (OPC_0F38 | OPC_0F3A | OPC_VEXW))
++            && nb_ops == 2 && modrm_index == 0 && modreg_index == 1
++            && !(ops[0].type & OP_EA) && (ops[0].type & OP_VECREG) && (ops[1].type & OP_VECREG)
++            && ops[0].reg >= 8 && ops[0].reg < 16 && ops[1].reg < 8
++            && !(alltypes & OP_ZMM) && !evex_aaa && !evex_z
++            && (v == 0x6f || v == 0x28 || v == 0x10)) {
++            v += v == 0x6f ? 0x10 : 1;
++            modrm_index = 1, modreg_index = 0;
++        }
++        if (modreg_index >= 0) {
++            int rg = ops[modreg_index].reg;
++            r = (rg >> 3) & 1, r2 = (rg >> 4) & 1, ops[modreg_index].reg = rg & 7;
++        }
+         if (modrm_index >= 0) {
+-            if (ops[modrm_index].reg >= 8)
+-                b = 1, ops[modrm_index].reg -= 8;
+-            if ((ops[modrm_index].type & OP_EA) && ops[modrm_index].reg2 >= 8)
+-                x = 1, ops[modrm_index].reg2 -= 8;
++            int rg = ops[modrm_index].reg;
++            if (ops[modrm_index].type & OP_EA) {
++                if (rg >= 8)
++                    b = 1, ops[modrm_index].reg = rg - 8;
++                if (ops[modrm_index].reg2 >= 8)
++                    x = 1, ops[modrm_index].reg2 -= 8;
++            } else {
++                b = (rg >> 3) & 1, x = (rg >> 4) & 1, ops[modrm_index].reg = rg & 7;
++                hi |= x;
++            }
+         }
+         if (vvvv_index >= 0)
+-            vv = ops[vvvv_index].reg;
+-        w = (pa->instr_type & (OPC_48 | OPC_VEXW)) || (alltypes & OP_REG64);
+-        l = (pa->instr_type & OPC_VEXL) || (alltypes & OP_YMM);
++            vv = ops[vvvv_index].reg & 15, v2 = (ops[vvvv_index].reg >> 4) & 1;
++        hi |= r2 | v2;
++        /* a VEX entry is EVEX-encoded for what only EVEX has: a zmm operand,
++           a register above 15, a write mask or zeroing (GNU as does the same:
++           the VEX form whenever it exists) */
++        if ((alltypes & OP_ZMM) || hi || evex_aaa || evex_z)
++            vex = OPC_EVEX;
++        w = (pa->instr_type & (OPC_48 | OPC_VEXW)) || (alltypes & OP_REG64)
++            || ((vex & OPC_EVEX) && (pa->instr_type & OPC_EW1));
++        l = (alltypes & OP_ZMM) ? 2 : (pa->instr_type & OPC_VEXL) || (alltypes & OP_YMM);
+         map = pa->instr_type & OPC_0F38 ? 2 : pa->instr_type & OPC_0F3A ? 3 : 1;
+-        asm_vex_prefix(vex & OPC_EVEX, map, vex_pp, w != 0, l != 0, r, x, b, vv);
+-        if (vex & OPC_EVEX)
+-            evex_disp8_n = 16 << (l != 0); /* full-vector memory operands (tuple type Full) */
++        asm_vex_prefix(vex & OPC_EVEX, map, vex_pp, w != 0, l, r, x, b, vv,
++                       r2, v2, evex_aaa, evex_z);
++        if (vex & OPC_EVEX) {
++            /* the memory operand's size N of disp8*N: the full vector (tuple
++               type Full / Full Mem), but 16 bytes for vbroadcasti32x4 (T4)
++               and an eighth of the vector for vpmovzxbq (OVM) */
++            evex_disp8_n = 16 << l;
++            if (opcode == TOK_ASM_vbroadcasti32x4)
++                evex_disp8_n = 16;
++            else if (opcode == TOK_ASM_vpmovzxbq)
++                evex_disp8_n = 2 << l;
++        }
+     }
+ 
+     if (pa->instr_type & OPC_REG) {
+@@ -2012,7 +2113,7 @@ again:
+             }
+             /* an immediate of the operand size (push $imm, ...) is 16-bit
+                in a 16-bit operation */
+-            if (v == OP_IM32 && (pa->op_type[i] & 0x1f) == OPT_IM32 && opsize == 1)
++            if (v == OP_IM32 && (pa->op_type[i] & 0x7f) == OPT_IM32 && opsize == 1)
+                 v = OP_IM16;
+ 
+             if ((v & (OP_IM8 | OP_IM8S)) && ops[i].e.sym)
+diff --git a/tests/asmtest.S b/tests/asmtest.S
+index 1ae66e8..28757ff 100644
+--- a/tests/asmtest.S
++++ b/tests/asmtest.S
+@@ -1070,6 +1070,40 @@ TEST_MMX_SSE_I8(psrlq)
+     blendvps %xmm3, %xmm4
+     blendvpd %xmm0, 8(%rsi), %xmm5
+     .byte !0, !5, !!3, -!0
++    /* VAES, VPCLMULQDQ on ymm/zmm; AVX-512 zmm, xmm16-31, masks (kernel lib/crypto/x86) */
++    vaesenc %ymm14, %ymm0, %ymm0
++    vaesdeclast %ymm5, %ymm0, %ymm0
++    vaesenc %zmm14, %zmm0, %zmm0
++    vaesenc %xmm16, %xmm0, %xmm0
++    vaesdec %zmm16, %zmm0, %zmm0
++    vpclmulqdq $0x01, %ymm14, %ymm0, %ymm1
++    vpclmulqdq $0x11, %zmm14, %zmm0, %zmm1
++    vpxord %zmm12, %zmm0, %zmm0
++    vpxord 0x40(%rsi), %zmm13, %zmm14
++    vpxord %xmm29, %xmm6, %xmm1
++    vpaddq %zmm10, %zmm9, %zmm1
++    vpaddq 64(%rip), %zmm9, %zmm9
++    vpsllq $1, %zmm10, %zmm11
++    vpsrlq $0x3c, %zmm6, %zmm0
++    vpslldq $8, %zmm0, %zmm0
++    vpsrldq $8, %zmm9, %zmm9
++    vpshufb %zmm8, %zmm9, %zmm0
++    vpsllvq %zmm4, %zmm6, %zmm6
++    vpsrlvq %zmm4, %zmm6, %zmm0
++    vpternlogd $0x96, %zmm8, %zmm12, %zmm0
++    vbroadcasti32x4 (%rcx), %zmm9
++    vbroadcasti32x4 32(%rcx), %zmm9
++    vpbroadcastq %rcx, %zmm9
++    vpmovzxbq 16(%rax), %zmm4
++    vmovdqu8 (%rsi), %zmm0
++    vmovdqu8 %zmm1, 0x40(%rdi)
++    vmovdqu8 (%rsi), %zmm1{%k1}{z}
++    vmovdqu8 %zmm0, (%rdi){%k1}
++    vmovdqa64 %zmm3, %zmm0
++    kmovq %rax, %k1
++    kmovq %k2, %rcx
++    vmovdqa %xmm10, %xmm6
++    vmovdqu %xmm9, %xmm1
+     paddd %xmm8, %xmm0
+     paddd 16(%rax), %xmm9
+     .octa 0x000102030405060708090a0b0c0d0e0f
+diff --git a/x86_64-asm.h b/x86_64-asm.h
+index c11993a..93555c1 100644
+--- a/x86_64-asm.h
++++ b/x86_64-asm.h
+@@ -753,6 +753,7 @@ ALT(DEF_ASM_OP2(vmovq, 0x660f7e, 0, OPC_MODRM | OPC_VEX | OPC_48, OPT_SSE, OPT_E
+     DEF_ASM_OP2(vpbroadcastw, 0x6679, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA | OPT_SSE, OPT_VEC)
+     DEF_ASM_OP2(vpbroadcastd, 0x6658, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA | OPT_SSE, OPT_VEC)
+     DEF_ASM_OP2(vpbroadcastq, 0x6659, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA | OPT_SSE, OPT_VEC)
++ALT(DEF_ASM_OP2(vpbroadcastq, 0x667c, 0, OPC_MODRM | OPC_EVEX | OPC_0F38 | OPC_VEXW, OPT_REG64, OPT_VEC))
+     DEF_ASM_OP2(vbroadcastss, 0x6618, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA | OPT_SSE, OPT_VEC)
+     DEF_ASM_OP2(vbroadcastsd, 0x6619, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA | OPT_SSE, OPT_YMM)
+     DEF_ASM_OP2(vbroadcasti128, 0x665a, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA, OPT_YMM)
+@@ -775,7 +776,7 @@ ALT(DEF_ASM_OP2(vmovq, 0x660f7e, 0, OPC_MODRM | OPC_VEX | OPC_48, OPT_SSE, OPT_E
+     DEF_VEX3(vpaddb, 0x660ffc, 0)
+     DEF_VEX3(vpaddw, 0x660ffd, 0)
+     DEF_VEX3(vpaddd, 0x660ffe, 0)
+-    DEF_VEX3(vpaddq, 0x660fd4, 0)
++    DEF_VEX3(vpaddq, 0x660fd4, OPC_EW1)
+     DEF_VEX3(vpaddsb, 0x660fec, 0)
+     DEF_VEX3(vpaddsw, 0x660fed, 0)
+     DEF_VEX3(vpaddusb, 0x660fdc, 0)
+@@ -847,10 +848,11 @@ ALT(DEF_ASM_OP2(vmovq, 0x660f7e, 0, OPC_MODRM | OPC_VEX | OPC_48, OPT_SSE, OPT_E
+     DEF_VEX3(vpsrlvq, 0x6645, OPC_0F38 | OPC_VEXW)
+     DEF_VEX3(vpsllvq, 0x6647, OPC_0F38 | OPC_VEXW)
+     /* the 128-bit forms only: the 256-bit ones are the VAES extension */
+-    DEF_ASM_OP3(vaesenc, 0x66dc, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP3(vaesenclast, 0x66dd, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP3(vaesdec, 0x66de, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP3(vaesdeclast, 0x66df, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE, OPT_SSE)
++    /* VAES: also ymm (VEX.256) and zmm (EVEX.512) */
++    DEF_ASM_OP3(vaesenc, 0x66dc, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA | OPT_VEC, OPT_VEC, OPT_VEC)
++    DEF_ASM_OP3(vaesenclast, 0x66dd, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA | OPT_VEC, OPT_VEC, OPT_VEC)
++    DEF_ASM_OP3(vaesdec, 0x66de, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA | OPT_VEC, OPT_VEC, OPT_VEC)
++    DEF_ASM_OP3(vaesdeclast, 0x66df, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA | OPT_VEC, OPT_VEC, OPT_VEC)
+     /* floating point */
+     DEF_VEX3(vandps, 0x0f54, 0)
+     DEF_VEX3(vandpd, 0x660f54, 0)
+@@ -881,17 +883,17 @@ ALT(DEF_ASM_OP2(vmovq, 0x660f7e, 0, OPC_MODRM | OPC_VEX | OPC_48, OPT_SSE, OPT_E
+     DEF_ASM_OP3(vpermps, 0x6616, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA | OPT_YMM, OPT_YMM, OPT_YMM)
+     /* shifts: by the count in an xmm register or memory, or by an immediate
+        (VEX.NDD: ModRM.reg is the group, VEX.vvvv the destination) */
+-#define DEF_VEXSHIFT(name, opcode, immop, group) \
+-    DEF_ASM_OP3(name, opcode, 0, OPC_MODRM | OPC_VEX, OPT_EA | OPT_SSE, OPT_VEC, OPT_VEC) \
+-ALT(DEF_ASM_OP3(name, immop, group, OPC_MODRM | OPC_VEX | OPC_NDD, OPT_IM8, OPT_VEC, OPT_VEC))
+-    DEF_VEXSHIFT(vpsllw, 0x660ff1, 0x660f71, 6)
+-    DEF_VEXSHIFT(vpslld, 0x660ff2, 0x660f72, 6)
+-    DEF_VEXSHIFT(vpsllq, 0x660ff3, 0x660f73, 6)
+-    DEF_VEXSHIFT(vpsrlw, 0x660fd1, 0x660f71, 2)
+-    DEF_VEXSHIFT(vpsrld, 0x660fd2, 0x660f72, 2)
+-    DEF_VEXSHIFT(vpsrlq, 0x660fd3, 0x660f73, 2)
+-    DEF_VEXSHIFT(vpsraw, 0x660fe1, 0x660f71, 4)
+-    DEF_VEXSHIFT(vpsrad, 0x660fe2, 0x660f72, 4)
++#define DEF_VEXSHIFT(name, opcode, immop, group, flags) \
++    DEF_ASM_OP3(name, opcode, 0, OPC_MODRM | OPC_VEX | flags, OPT_EA | OPT_SSE, OPT_VEC, OPT_VEC) \
++ALT(DEF_ASM_OP3(name, immop, group, OPC_MODRM | OPC_VEX | OPC_NDD | flags, OPT_IM8, OPT_EA | OPT_VEC, OPT_VEC))
++    DEF_VEXSHIFT(vpsllw, 0x660ff1, 0x660f71, 6, 0)
++    DEF_VEXSHIFT(vpslld, 0x660ff2, 0x660f72, 6, 0)
++    DEF_VEXSHIFT(vpsllq, 0x660ff3, 0x660f73, 6, OPC_EW1)
++    DEF_VEXSHIFT(vpsrlw, 0x660fd1, 0x660f71, 2, 0)
++    DEF_VEXSHIFT(vpsrld, 0x660fd2, 0x660f72, 2, 0)
++    DEF_VEXSHIFT(vpsrlq, 0x660fd3, 0x660f73, 2, OPC_EW1)
++    DEF_VEXSHIFT(vpsraw, 0x660fe1, 0x660f71, 4, 0)
++    DEF_VEXSHIFT(vpsrad, 0x660fe2, 0x660f72, 4, 0)
+ #undef DEF_VEXSHIFT
+     DEF_ASM_OP3(vpslldq, 0x660f73, 7, OPC_MODRM | OPC_VEX | OPC_NDD, OPT_IM8, OPT_VEC, OPT_VEC)
+     DEF_ASM_OP3(vpsrldq, 0x660f73, 3, OPC_MODRM | OPC_VEX | OPC_NDD, OPT_IM8, OPT_VEC, OPT_VEC)
+@@ -913,7 +915,8 @@ ALT(DEF_ASM_OP3(name, immop, group, OPC_MODRM | OPC_VEX | OPC_NDD, OPT_IM8, OPT_
+     DEF_ASM_OP3(vextracti128, 0x6639, 0, OPC_MODRM | OPC_VEX | OPC_0F3A, OPT_IM8, OPT_YMM, OPT_EA | OPT_SSE)
+     DEF_ASM_OP3(vextractf128, 0x6619, 0, OPC_MODRM | OPC_VEX | OPC_0F3A, OPT_IM8, OPT_YMM, OPT_EA | OPT_SSE)
+     /* the 128-bit form only: the 256-bit one is the VPCLMULQDQ extension */
+-    DEF_ASM_OP4(vpclmulqdq, 0x6644, 0, OPC_MODRM | OPC_VEX | OPC_0F3A, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE, OPT_SSE)
++    /* VPCLMULQDQ: also ymm and zmm */
++    DEF_ASM_OP4(vpclmulqdq, 0x6644, 0, OPC_MODRM | OPC_VEX | OPC_0F3A, OPT_IM8, OPT_EA | OPT_VEC, OPT_VEC, OPT_VEC)
+     DEF_ASM_OP4(vpinsrb, 0x6620, 0, OPC_MODRM | OPC_VEX | OPC_0F3A, OPT_IM8, OPT_EA | OPT_REG32, OPT_SSE, OPT_SSE)
+     DEF_ASM_OP4(vpinsrw, 0x660fc4, 0, OPC_MODRM | OPC_VEX, OPT_IM8, OPT_EA | OPT_REG32, OPT_SSE, OPT_SSE)
+     DEF_ASM_OP4(vpinsrd, 0x6622, 0, OPC_MODRM | OPC_VEX | OPC_0F3A, OPT_IM8, OPT_EA | OPT_REG32, OPT_SSE, OPT_SSE)
+@@ -953,6 +956,19 @@ ALT(DEF_ASM_OP3(rorx, 0xf2f0, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_48, OPT_IM
+     DEF_ASM_OP3(vprold, 0x660f72, 1, OPC_MODRM | OPC_EVEX | OPC_NDD, OPT_IM8, OPT_EA | OPT_VEC, OPT_VEC)
+     DEF_ASM_OP3(vprorq, 0x660f72, 0, OPC_MODRM | OPC_EVEX | OPC_NDD | OPC_VEXW, OPT_IM8, OPT_EA | OPT_VEC, OPT_VEC)
+     DEF_ASM_OP3(vprolq, 0x660f72, 1, OPC_MODRM | OPC_EVEX | OPC_NDD | OPC_VEXW, OPT_IM8, OPT_EA | OPT_VEC, OPT_VEC)
++    /* AVX-512F/BW (zmm, masks): EVEX only */
++    DEF_ASM_OP3(vpxord, 0x66ef, 0, OPC_MODRM | OPC_EVEX, OPT_EA | OPT_VEC, OPT_VEC, OPT_VEC)
++    DEF_ASM_OP3(vpxorq, 0x66ef, 0, OPC_MODRM | OPC_EVEX | OPC_VEXW, OPT_EA | OPT_VEC, OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vmovdqu8, 0xf20f6f, 0, OPC_MODRM | OPC_EVEX, OPT_EA | OPT_VEC, OPT_VEC)
++ALT(DEF_ASM_OP2(vmovdqu8, 0xf20f7f, 0, OPC_MODRM | OPC_EVEX, OPT_VEC, OPT_EA))
++    DEF_ASM_OP2(vmovdqu64, 0xf30f6f, 0, OPC_MODRM | OPC_EVEX | OPC_VEXW, OPT_EA | OPT_VEC, OPT_VEC)
++ALT(DEF_ASM_OP2(vmovdqu64, 0xf30f7f, 0, OPC_MODRM | OPC_EVEX | OPC_VEXW, OPT_VEC, OPT_EA))
++    DEF_ASM_OP2(vmovdqa64, 0x660f6f, 0, OPC_MODRM | OPC_EVEX | OPC_VEXW, OPT_EA | OPT_VEC, OPT_VEC)
++ALT(DEF_ASM_OP2(vmovdqa64, 0x660f7f, 0, OPC_MODRM | OPC_EVEX | OPC_VEXW, OPT_VEC, OPT_EA))
++    DEF_ASM_OP2(vbroadcasti32x4, 0x665a, 0, OPC_MODRM | OPC_EVEX | OPC_0F38, OPT_EA, OPT_VEC)
++    /* kmovq between a mask register and a 64-bit register (VEX.L0.F2.0F.W1 92/93) */
++    DEF_ASM_OP2(kmovq, 0xf20f92, 0, OPC_MODRM | OPC_VEX | OPC_VEXW, OPT_REG64, OPT_KREG)
++ALT(DEF_ASM_OP2(kmovq, 0xf20f93, 0, OPC_MODRM | OPC_VEX | OPC_VEXW, OPT_KREG, OPT_REG64))
+     DEF_ASM_OP4(vpternlogd, 0x6625, 0, OPC_MODRM | OPC_EVEX | OPC_0F3A, OPT_IM8, OPT_EA | OPT_VEC, OPT_VEC, OPT_VEC)
+     DEF_ASM_OP4(vpternlogq, 0x6625, 0, OPC_MODRM | OPC_EVEX | OPC_0F3A | OPC_VEXW, OPT_IM8, OPT_EA | OPT_VEC, OPT_VEC, OPT_VEC)
+     DEF_ASM_OP3(vpermi2d, 0x6676, 0, OPC_MODRM | OPC_EVEX | OPC_0F38, OPT_EA | OPT_VEC, OPT_VEC, OPT_VEC)

@@ -458,6 +458,10 @@ step_busybox() {
         sed -i 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/; s/^CONFIG_TC=y/# CONFIG_TC is not set/
                 s/^CONFIG_EXTRA_CFLAGS=.*/CONFIG_EXTRA_CFLAGS="-D__GNUC__=4 -D__GNUC_MINOR__=2"/' .config
         $MAKE -s oldconfig </dev/null >>"$LOGS/busybox-config.log" 2>&1
+    else
+        # a newer busybox may add options: each takes its default (busybox's kconfig has
+        # no olddefconfig; oldconfig with empty answers does the same)
+        yes "" | $MAKE -s oldconfig >>"$LOGS/busybox-config.log" 2>&1 || true
     fi
     total=$(cat "$STEPS/busybox" 2>/dev/null || echo "$BUSYBOX_STEPS_DEFAULT")
     learn=1; [ ! -x busybox ] || learn=0

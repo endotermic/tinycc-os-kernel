@@ -22,7 +22,11 @@ i=0; new_series=
 for p in "$tmp"/*.patch; do
     [ -f "$p" ] || continue          # no commits: an empty series
     i=$((i + 1))
-    entry=$(echo "$old" | sed -n "${i}p")
+    # the old entry of the same name (without its number) keeps its category, also when
+    # commits before it were dropped or reordered (a rebase); a commit of a new name goes
+    # to --category (default: unsorted)
+    slug=$(basename "$p" | sed 's/^[0-9]*-//')
+    entry=$(echo "$old" | awk -v s="$slug" '{ b = $0; sub(/^.*\//, "", b); sub(/^[0-9]*-/, "", b); if (b == s) { print; exit } }')
     cat=${entry%%/*}; [ -n "$entry" ] || cat=$cat_new
     [ "$cat" != "$entry" ] || cat=$cat_new   # entry without a directory
     f=$cat/$(printf '%04d' $i)-$(basename "$p" | sed 's/^[0-9]*-//')

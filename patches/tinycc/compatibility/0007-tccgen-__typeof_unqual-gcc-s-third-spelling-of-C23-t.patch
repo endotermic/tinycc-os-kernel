@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 21 Oct 2026 16:20:08 +0300
+Subject: [PATCH] tccgen: __typeof_unqual, gcc's third spelling of C23
+ typeof_unqual
+
+mob has typeof_unqual and __typeof_unqual__ (51effec); gcc also accepts
+__typeof_unqual, which was an unknown identifier, so a configure probe
+for it passed (implicit declaration warning only) and real uses then
+failed.  It shares mob's typeof_unqual code.
+---
+ tccgen.c | 4 +++-
+ tcctok.h | 1 +
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/tccgen.c b/tccgen.c
+index e4165b7..08112c5 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -5010,12 +5010,14 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
+         case TOK_TYPEOF3:
+         case TOK_TYPEOF_UNQUAL1:
+         case TOK_TYPEOF_UNQUAL2:
++        case TOK_TYPEOF_UNQUAL3:            /* __typeof_unqual, as gcc */
+             n = tok;
+             next();
+             parse_expr_type(&type1);
+             if (type1.t & VT_BITFIELD)
+                 tcc_error("typeof applied to a bit-field");
+-            if ((n == TOK_TYPEOF_UNQUAL1 || n == TOK_TYPEOF_UNQUAL2)
++            if ((n == TOK_TYPEOF_UNQUAL1 || n == TOK_TYPEOF_UNQUAL2
++                 || n == TOK_TYPEOF_UNQUAL3)
+                 && type_qualifiers(&type1))
+                 copy_type_refs(&type1)->t &= ~VT_QUAL;
+             /* remove all storage modifiers except typedef */
+diff --git a/tcctok.h b/tcctok.h
+index de368c7..939b33a 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -69,6 +69,7 @@
+      DEF(TOK_TYPEOF3, "__typeof__")
+      DEF(TOK_TYPEOF_UNQUAL1, "typeof_unqual")
+      DEF(TOK_TYPEOF_UNQUAL2, "__typeof_unqual__")
++     DEF(TOK_TYPEOF_UNQUAL3, "__typeof_unqual")
+      DEF(TOK___AUTO_TYPE, "__auto_type")
+      DEF(TOK_LABEL, "__label__")
+ 

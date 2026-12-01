@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Tue, 1 Dec 2026 12:12:04 +0200
+Subject: [PATCH] x86 asm: SSE4.1 pblendvb, blendvps and blendvpd, the mask in
+ the implicit %xmm0, also written as the first of three operands like
+ sha256rnds2 (Linux master's lib/crypto/x86/aes-aesni.S: "unknown opcode
+ 'pblendvb'"); the same bytes as GNU as on x86_64 and i386, forms in
+ tests/asmtest.S
+
+---
+ i386-asm.c      | 8 +++++---
+ tests/asmtest.S | 5 +++++
+ x86_64-asm.h    | 5 +++++
+ 3 files changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 996aeaf..7ccb789 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1408,10 +1408,12 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+ 
+     s = 0; /* avoid warning */
+ 
+-    /* 'sha256rnds2 %xmm0, src, dst': the implicit xmm0 may be written */
+-    if (opcode == TOK_ASM_sha256rnds2 && nb_ops == 3) {
++    /* 'sha256rnds2 %xmm0, src, dst' and the SSE4.1 blends 'pblendvb/
++       blendvps/blendvpd %xmm0, src, dst': the implicit xmm0 may be written */
++    if ((opcode == TOK_ASM_sha256rnds2 || opcode == TOK_ASM_pblendvb
++         || opcode == TOK_ASM_blendvps || opcode == TOK_ASM_blendvpd) && nb_ops == 3) {
+         if (!(ops[0].type & OP_SSE) || ops[0].reg != 0)
+-            tcc_error("the first operand of sha256rnds2 must be %%xmm0");
++            tcc_error("the first operand of %s must be %%xmm0", get_tok_str(opcode, NULL));
+         ops[0] = ops[1], ops[1] = ops[2], nb_ops = 2;
+     }
+ 
+diff --git a/tests/asmtest.S b/tests/asmtest.S
+index cc75246..0200d5c 100644
+--- a/tests/asmtest.S
++++ b/tests/asmtest.S
+@@ -1064,6 +1064,11 @@ TEST_MMX_SSE_I8(psrlq)
+     sha256rnds2 %xmm0, %xmm9, %xmm12
+     sha256msg1 %xmm4, %xmm3
+     sha256msg2 %xmm6, %xmm3
++    pblendvb %xmm6, %xmm1
++    pblendvb %xmm0, %xmm6, %xmm9
++    pblendvb 16(%rax), %xmm2
++    blendvps %xmm3, %xmm4
++    blendvpd %xmm0, 8(%rsi), %xmm5
+     paddd %xmm8, %xmm0
+     paddd 16(%rax), %xmm9
+     .octa 0x000102030405060708090a0b0c0d0e0f
+diff --git a/x86_64-asm.h b/x86_64-asm.h
+index fcaf2d8..c11993a 100644
+--- a/x86_64-asm.h
++++ b/x86_64-asm.h
+@@ -709,6 +709,11 @@ ALT(DEF_ASM_OP2(invpcid, 0x6682, 0, OPC_MODRM | OPC_0F38, OPT_EA, OPT_REG32))
+     DEF_ASM_OP3(aeskeygenassist, 0x66df, 0, OPC_MODRM | OPC_0F3A, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP3(pclmulqdq, 0x6644, 0, OPC_MODRM | OPC_0F3A, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(movntdqa, 0x662a, 0, OPC_MODRM | OPC_0F38, OPT_EA, OPT_SSE)
++    /* SSE4.1 variable blends, the mask in the implicit %xmm0 (the kernel's
++       aes-aesni.S: pblendvb with RSHIFT_MASK in xmm0); 'op %xmm0, src, dst' too */
++    DEF_ASM_OP2(pblendvb, 0x6610, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(blendvps, 0x6614, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(blendvpd, 0x6615, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
+ 
+     /* AVX, AVX2, BMI1/2 and the AVX-512VL subset of the kernel's lib/crypto
+        (VEX and EVEX encodings, fix 122).  AT&T order, sources first and the

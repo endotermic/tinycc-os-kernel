@@ -4284,3 +4284,62 @@ then corrupted memory.
     changed: build/linux-tcc-tools/mkdriver.sh) and the ISO boots in QEMU to the test init
     ("LINUX-TCC-INIT: userspace init is running (pid 1)", ext2 initrd: his DEBUG config has no
     romfs); with 168 reverted it hangs with no serial output, as he reported.
+
+REBASE 2026-12-01: the series moved from tinycc mob e23dabed to mob 79ba990 (2026-11-27, 35
+upstream commits: Christopher Bazley's qualifier work and typeof_unqual, grischka's "i386: fix
+linux kernel build", Michael Ackermann's commits taking our 0061, the restrict and bcheck
+reverts, PT_GNU_STACK). 217 patches became 213 before the new fixes: dropped 0001
+(lib/Makefile bcheck_run.o, which 79ba990 removed), 0061 (an initialized definition after a
+tentative one in a named section: upstream 857cbeb/49ed952 reuse the tentative address), 0215
+and 0216 (the backports of fixes 170-171, empty on top of the upstream code); 0008
+(typeof_unqual) reduced to the one spelling mob lacks, __typeof_unqual; conflicts resolved by
+hand in 0007 (__auto_type next to typeof_unqual), 0013 (cast to union next to
+has_const_member), 0030 (our section-flags OR, upstream's debug comment kept), 0034 (register
+variables: "register" keeps ad->a.regvar, auto/restrict skip, restrict support being reverted
+upstream) and 0056 (the GNU as section defaults instead of upstream's ".text*" special case,
+which they cover). The exported series applies onto 79ba990 and gives the same tree; `make
+test` ALL TESTS PASSED. scripts/export-patches.sh now keeps each patch's category by its name
+instead of its position (a dropped patch shifted every category after it).
+
+172. 2026-12-01, COMMITTED (patches/tinycc/compatibility/0214), `x86_64-asm.h`, `i386-asm.c`
+    (asm_opcode()). Problem: Linux master's lib/crypto/x86/aes-aesni.S uses SSE4.1's pblendvb:
+    "unknown opcode 'pblendvb'". Fix: pblendvb, blendvps and blendvpd (66 0F 38 10/14/15), the
+    mask in the implicit %xmm0, also written as the first of three operands like sha256rnds2.
+    Verification: the same bytes as GNU as for register, memory and %xmm8-15 forms on x86_64
+    and i386; forms in tests/asmtest.S; `make test` ALL TESTS PASSED.
+
+173. 2026-12-01, COMMITTED (patches/tinycc/compatibility/0215), `tccasm.c` (asm_expr_unary()).
+    Problem: aes-ctr-avx-x86_64.S has ".if !\final": "bad expression syntax [!]". Fix: "!" is
+    GNU as's logical not (0 or 1) beside unary - and ~. Verification: .if !0/!1/!7 in a macro,
+    !0, !5, !!3, -!0, ~!0, !(2-2)+4: the same bytes as GNU as; a case in tests/asmtest.S.
+
+174. 2026-12-01, COMMITTED (patches/tinycc/bugfixes/0216, test 0217 =
+    tests2/211_asm_jump_relax_passes), `tccasm.c` (asm_pass_jump()). Problem: a forward jump's
+    distance was the target's address in the previous pass minus the jump's end in this pass;
+    when jumps before it had grown in this pass, a jump 9 bytes ahead measured -132 and became
+    long for good (aes-ctr-avx-x86_64.S: 7 bytes more than GNU as, found by comparing the whole
+    .text). Fix: the distance of the previous pass, the target then minus the jump's own end
+    then (recorded per jump); the emitted displacement is the current one. Verification: 60 jcc
+    that turn long in the third pass then a jmp 2 bytes ahead: the old tcc makes it long, now
+    short as GNU as (test 211); both kernel crypto files byte-identical to GNU as; `make test`.
+
+175. 2026-12-01, COMMITTED (patches/tinycc/compatibility/0218), `i386-asm.c`, `x86_64-asm.h`.
+    Problem: Linux master moved the AES CTR/XTS code into lib/crypto, built for every x86_64
+    kernel (CRYPTO_LIB_AES_ARCH is forced for x86, Wi-Fi's CCMP selects CRYPTO_LIB_AES_CTR);
+    its aes-ctr-avx-x86_64.S and aes-xts-avx-x86_64.S assemble each function for xmm (AVX),
+    ymm (VAES + AVX2) and zmm (VAES + AVX-512): "bad operand with opcode 'vaesenc'", then zmm
+    and mask registers tcc did not know. Fix: %zmm0-31, %xmm16-31, %ymm16-31, %k0-7 (OP_ZMM,
+    OP_KREG); the {%kN} and {z} decorations; a VEX entry is EVEX-encoded when an operand is
+    zmm, a register is above 15 or a mask is given (EVEX.L'L, R', V', X for a register r/m,
+    aaa, z), with W = 1 for the entries marked OPC_EW1 (vpaddq, vpsllq, vpsrlq); disp8*N by
+    tuple type (Full; T4 for vbroadcasti32x4; OVM for vpmovzxbq); VAES and VPCLMULQDQ on ymm
+    and zmm; new entries vpxord/q, vmovdqu8/64, vmovdqa64, vbroadcasti32x4, vpbroadcastq from
+    a 64-bit register, kmovq; a register move whose source needs VEX.B takes the store opcode
+    to fit the 2-byte VEX prefix, as GNU as does; the template operand type field is 7 bits
+    (it was masked to 5, the composite types now go past 31). Verification:
+    build/avx512/check.py assembles each of the 723 distinct vector/mask lines of GNU as's
+    disassembly of both files with tcc and GNU as: all identical; each whole .text identical
+    (7000 and 6578 bytes); 33 forms in tests/asmtest.S; `make test` ALL TESTS PASSED.
+    With 172-175 and tld's objcopy --dump-section (Kbuild's modules.builtin.modinfo since 7.4)
+    Linux master 19cc08c1 (7.4.0-rc5) builds with tcc, with musl, busybox, nnn and linux-firmware at
+    their branch heads too: devices-test 18 checks, 0 failed, on x86_64 and on i386.

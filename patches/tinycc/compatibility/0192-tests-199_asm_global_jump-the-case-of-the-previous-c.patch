@@ -1,0 +1,267 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Sat, 28 Nov 2026 21:39:15 +0200
+Subject: [PATCH] tests: 199_asm_global_jump, the case of the previous commit
+ (188_asm_small_pcrel and 192_asm_jump_relax retargeted)
+
+---
+ tests/tests2/188_asm_small_pcrel.c      |   7 +-
+ tests/tests2/192_asm_jump_relax.c       |   6 +-
+ tests/tests2/192_asm_jump_relax.expect  |   2 +-
+ tests/tests2/199_asm_global_jump.c      | 145 ++++++++++++++++++++++++
+ tests/tests2/199_asm_global_jump.expect |  10 ++
+ tests/tests2/Makefile                   |   3 +
+ 6 files changed, 166 insertions(+), 7 deletions(-)
+ create mode 100644 tests/tests2/199_asm_global_jump.c
+ create mode 100644 tests/tests2/199_asm_global_jump.expect
+
+diff --git a/tests/tests2/188_asm_small_pcrel.c b/tests/tests2/188_asm_small_pcrel.c
+index b8369a9..5d0f360 100644
+--- a/tests/tests2/188_asm_small_pcrel.c
++++ b/tests/tests2/188_asm_small_pcrel.c
+@@ -5,8 +5,9 @@
+    does not implement ("relocation 0xd is not implemented yet" for the
+    forward branches of its relocator16.S).  The test is compiled with -c
+    and then reads its own object: the local branches must have no
+-   relocation and must land on their labels; the branches to a label of
+-   another section and to a global symbol keep theirs. */
++   relocation and must land on their labels; the branch to a label of
++   another section and the call of a global symbol keep theirs (a jmp to
++   a global label of the section is resolved since fix 159, as by GNU as). */
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -43,7 +44,7 @@ __asm__(
+     "  .space 300\n"
+     "L_done:  ret\n"
+     "s_ext:   jmp ext16\n"           /* local, another section: keeps it */
+-    "s_glob:  jmp g16\n"             /* global: keeps it, as with GNU as */
++    "s_glob:  call g16\n"            /* call of a global: keeps it, as with GNU as */
+     "  .code32\n"
+     "s_jecxz: jecxz L_end32\n"       /* e3 rel8 */
+     "s_loop32: loop L_end32\n"       /* e2 rel8 */
+diff --git a/tests/tests2/192_asm_jump_relax.c b/tests/tests2/192_asm_jump_relax.c
+index 6380eec..0b140c1 100644
+--- a/tests/tests2/192_asm_jump_relax.c
++++ b/tests/tests2/192_asm_jump_relax.c
+@@ -12,8 +12,8 @@
+    - labels made with \@ in a macro, the same in each pass;
+    - .file before strings (a .S file of GRUB: "string constant expected");
+    - jumps to another section and out of range stay long; 16-bit code.
+-   A jump to a global label of the section stays long with its relocation
+-   (GNU as without -mshared resolves and shortens it; not done here). */
++   A jump to a global label of the section is resolved and shortened too,
++   as by GNU as without -mshared (fix 159). */
+ #include <stdio.h>
+ 
+ int f_chain(void), f_align(void), f_org(void), f_macro(int);
+@@ -38,7 +38,7 @@ __asm__(
+     "c_long0: jmp c_end2\n"                /* out of range: long */
+     "c_long1: jne c_end2\n"
+     "  .fill 130, 1, 0x90\n"
+-    "c_end2: jmp g_target\n"               /* global: long, with its relocation */
++    "c_end2: jmp g_target\n"               /* global: short too (fix 159) */
+     "c_glob_end: jmp c_other\n"            /* another section: long */
+     "c_other_end:\n"
+     "g_target: ret\n"
+diff --git a/tests/tests2/192_asm_jump_relax.expect b/tests/tests2/192_asm_jump_relax.expect
+index f14aa53..24cb194 100644
+--- a/tests/tests2/192_asm_jump_relax.expect
++++ b/tests/tests2/192_asm_jump_relax.expect
+@@ -3,7 +3,7 @@ jmp over 39 jmps             2
+ code after the chain         47
+ jmp out of range             5
+ jne out of range             6
+-jmp global                   5
++jmp global                   2
+ jmp other section            5
+ aligned far jmp + padding    187
+ .org after a short jmp       5
+diff --git a/tests/tests2/199_asm_global_jump.c b/tests/tests2/199_asm_global_jump.c
+new file mode 100644
+index 0000000..726c766
+--- /dev/null
++++ b/tests/tests2/199_asm_global_jump.c
+@@ -0,0 +1,145 @@
++/* i386, x86_64 (tinycc-os-kernel fix 159): like GNU as without -mshared,
++   a jmp or jcc to a global label of the same section is resolved by the
++   assembler and gets the 2-byte form when it fits, backward and forward
++   (tcc kept the long form with a relocation: one byte more for the
++   kernel's setup header.S); the long form of a forward jump to a label of
++   the section, local or global, keeps no relocation either (tcc left one,
++   for the linker).  A call of a global symbol and a jump to a weak one keep
++   their relocation (the linker may pick another definition), as with GNU as.
++   The test is compiled with -c and reads its own object (the sizes are
++   label differences, the relocations those of .text.gj), then runs the
++   code, which goes through every jump. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <elf.h>
++
++#ifdef __x86_64__
++typedef Elf64_Ehdr Ehdr; typedef Elf64_Shdr Shdr; typedef Elf64_Sym Esym;
++#define R_SYM(i) ELF64_R_SYM(i)
++#else
++typedef Elf32_Ehdr Ehdr; typedef Elf32_Shdr Shdr; typedef Elf32_Sym Esym;
++#define R_SYM(i) ELF32_R_SYM(i)
++#endif
++
++int gj_run(void), gj_call(void);
++extern int gj_sizes[];
++
++__asm__(
++    "  .section .text.gj,\"ax\"\n"
++    "  .globl gj_run, gj_call, g_back, g_fwd, g_far, g_hid, g_fn, w_weak\n"
++    "  .hidden g_hid\n"
++    "  .weak w_weak\n"
++    "gj_run:\n"
++    "  xor %eax, %eax\n"
++    "g_back:\n"
++    "  add $1, %eax\n"
++    "  cmp $3, %eax\n"
++    "s_back: jb g_back\n"                 /* backward: short */
++    "e_back:\n"
++    "s_fwd: jmp g_fwd\n"                  /* forward: short */
++    "e_fwd:\n"
++    "  mov $100, %eax\n"
++    "g_fwd: add $10, %eax\n"
++    "s_far: jmp g_far\n"                  /* forward, out of reach: long, resolved */
++    "e_far:\n"
++    "s_lfar: jmp l_far\n"                 /* the same to a local label */
++    "e_lfar:\n"
++    "  .fill 200, 1, 0xcc\n"
++    "l_far: .fill 2, 1, 0x90\n"
++    "g_far: add $20, %eax\n"
++    "s_jne: jne g_hid\n"                  /* jcc, hidden: short */
++    "e_jne:\n"
++    "  mov $0, %eax\n"
++    "g_hid: add $40, %eax\n"
++    "s_weak: jmp w_weak\n"                /* weak: long, with its relocation */
++    "e_weak:\n"
++    "  mov $0, %eax\n"
++    "w_weak: ret\n"
++    "gj_call:\n"
++    "s_call: call g_fn\n"                 /* call: keeps its relocation */
++    "e_call:\n"
++    "  ret\n"
++    "g_fn: mov $5, %eax\n"
++    "  ret\n"
++    "  .data\n"
++    "  .globl gj_sizes\n"
++    "gj_sizes:\n"
++    "  .long e_back - s_back, e_fwd - s_fwd, e_far - s_far, e_lfar - s_lfar\n"
++    "  .long e_jne - s_jne, e_weak - s_weak, e_call - s_call\n"
++    "  .text\n");
++
++static const char *names[] = {
++    "jb backward", "jmp forward", "jmp far global", "jmp far local",
++    "jne hidden", "jmp weak", "call global" };
++
++static struct rel { unsigned long off; const char *name; } rels[16];
++static int nrel;
++
++static int by_offset(const void *a, const void *b)
++{
++    unsigned long x = ((const struct rel *)a)->off, y = ((const struct rel *)b)->off;
++    return x < y ? -1 : x > y;
++}
++
++int main(int argc, char **argv)
++{
++    FILE *f;
++    long len;
++    int i, n, nsym = 0, gj = -1;
++    unsigned char *obj;
++    Shdr *sh;
++    Esym *syms = NULL;
++    char *str = NULL, *shstr;
++
++    if (argc < 2 || !(f = fopen(argv[1], "rb")))
++        return printf("usage: %s OBJ\n", argv[0]), 1;
++    fseek(f, 0, SEEK_END);
++    len = ftell(f);
++    rewind(f);
++    obj = malloc(len);
++    if (fread(obj, 1, len, f) != (size_t)len)
++        return 1;
++    fclose(f);
++    sh = (Shdr *)(obj + ((Ehdr *)obj)->e_shoff);
++    n = ((Ehdr *)obj)->e_shnum;
++    shstr = (char *)obj + sh[((Ehdr *)obj)->e_shstrndx].sh_offset;
++    for (i = 0; i < n; i++) {
++        if (sh[i].sh_type == SHT_SYMTAB) {
++            syms = (Esym *)(obj + sh[i].sh_offset);
++            nsym = sh[i].sh_size / sizeof(Esym);
++            str = (char *)obj + sh[sh[i].sh_link].sh_offset;
++        }
++        if (!strcmp(shstr + sh[i].sh_name, ".text.gj"))
++            gj = i;
++    }
++    for (i = 0; i < (int)(sizeof names / sizeof *names); i++)
++        printf("%-16s %d bytes\n", names[i], gj_sizes[i]);
++    for (i = 0; i < n; i++) {
++        unsigned char *r;
++        int k, entsize = sh[i].sh_entsize;
++        if ((sh[i].sh_type != SHT_REL && sh[i].sh_type != SHT_RELA) || (int)sh[i].sh_info != gj)
++            continue;
++        for (r = obj + sh[i].sh_offset, k = 0; k < (int)(sh[i].sh_size / entsize); k++, r += entsize) {
++            unsigned long info = sh[i].sh_type == SHT_RELA
++#ifdef __x86_64__
++                ? ((Elf64_Rela *)r)->r_info : ((Elf64_Rel *)r)->r_info;
++#else
++                ? ((Elf32_Rela *)r)->r_info : ((Elf32_Rel *)r)->r_info;
++#endif
++            unsigned long off = sh[i].sh_type == SHT_RELA
++#ifdef __x86_64__
++                ? ((Elf64_Rela *)r)->r_offset : ((Elf64_Rel *)r)->r_offset;
++#else
++                ? ((Elf32_Rela *)r)->r_offset : ((Elf32_Rel *)r)->r_offset;
++#endif
++            if ((int)R_SYM(info) < nsym && nrel < 16)
++                rels[nrel].off = off, rels[nrel++].name = str + syms[R_SYM(info)].st_name;
++        }
++    }
++    qsort(rels, nrel, sizeof *rels, by_offset);   /* GNU as writes them in another order */
++    for (i = 0; i < nrel; i++)
++        printf("relocation against %s\n", rels[i].name);
++    printf("gj_run %d, gj_call %d\n", gj_run(), gj_call());
++    return 0;
++}
+diff --git a/tests/tests2/199_asm_global_jump.expect b/tests/tests2/199_asm_global_jump.expect
+new file mode 100644
+index 0000000..83ae786
+--- /dev/null
++++ b/tests/tests2/199_asm_global_jump.expect
+@@ -0,0 +1,10 @@
++jb backward      2 bytes
++jmp forward      2 bytes
++jmp far global   5 bytes
++jmp far local    5 bytes
++jne hidden       2 bytes
++jmp weak         5 bytes
++call global      5 bytes
++relocation against w_weak
++relocation against g_fn
++gj_run 73, gj_call 5
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 5bd4ff5..6e67bce 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -34,6 +34,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 196_pragma_predefs.test # x86 asm, Linux predefines
+  SKIP += 197_asm_seg_default.test # x86 asm
+  SKIP += 198_asm_index_only.test # x86 asm
++ SKIP += 199_asm_global_jump.test # x86 asm, ELF objects
+  SKIP += 193_asm_output.test # x86 -S output
+ endif
+ ifeq ($(CONFIG_backtrace),no)
+@@ -214,6 +215,8 @@ endif
+ # the asm test reads its own object: compiled with -c first
+ 188_asm_small_pcrel.test: T1 = ( $(TCC) -c $1 -o $*.o && $(TCC) -run $1 $*.o && rm -f $*.o )
+ 188_asm_small_pcrel.test: GEN = $(GEN-TCC)
++199_asm_global_jump.test: T1 = ( $(TCC) -c $1 -o $*.o && $(TCC) -run $1 $*.o && rm -f $*.o )
++199_asm_global_jump.test: GEN = $(GEN-TCC)
+ 191_asm_addr16.test: T1 = ( $(TCC) -c $1 -o $*.o && $(TCC) -run $1 $*.o && rm -f $*.o )
+ 191_asm_addr16.test: GEN = $(GEN-TCC)
+ 193_asm_output.test: T1 = ( $(TCC) -S $1 -o $*.s && $(TCC) -run $*.s && grep -e '^\.ascii "->' -e 'asm \* /' $*.s && rm -f $*.s )

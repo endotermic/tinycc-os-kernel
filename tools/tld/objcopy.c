@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
-/* objcopy: the subset Kbuild uses (-O binary, -j, -R/--remove-section, -S, --strip-debug, --prefix-symbols,
+/* objcopy: the subset Kbuild uses (-O binary, -j, -R/--remove-section, --dump-section, -S, --strip-debug, --prefix-symbols,
    --set-section-flags, -w --strip-unneeded-symbol, plain copy), and --strip-unneeded (GRUB's modules: the
    debug sections, also tcc's .stab, and the local symbols no relocation needs), -K, strip -o OUT and
    --add-section NAME=FILE. */
@@ -8,7 +8,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 
-static PArr remove_pats, keep_only, flag_sets, strip_sym_pats, redefines, strip_keep, add_secs;
+static PArr remove_pats, keep_only, flag_sets, strip_sym_pats, redefines, strip_keep, add_secs, dump_secs;
 static const char *out_file;
 static int out_binary, strip_all, strip_debug, strip_unneeded, wildcard;
 int tld_strip;
@@ -272,6 +272,29 @@ static void copy_elf(GElf *e, const char *out)
     if (e->e_type != ET_REL) chmod(out, 0755);
 }
 
+/* --dump-section NAME=FILE: the contents of section NAME, raw, into FILE (GNU
+   objcopy does it before writing its output; Kbuild takes the kernel's
+   modules.builtin.modinfo out of vmlinux that way, the output /dev/null) */
+static void dump_sections(GElf *e)
+{
+    for (int k = 0; k < dump_secs.n; k++) {
+        char *name = xstrdup(dump_secs.p[k]), *file = strchr(name, '=');
+        GSec *s = NULL;
+        FILE *f;
+        if (!file || !file[1]) fatal("--dump-section %s: expected NAME=FILE", name);
+        *file++ = 0;
+        for (int i = 1; i < e->nsecs; i++)
+            if (!strcmp(e->secs[i].name, name)) { s = &e->secs[i]; break; }
+        if (!s) fatal("--dump-section: no section %s", name);
+        if (s->type == SHT_NOBITS) fatal("--dump-section: section %s has no contents", name);
+        f = fopen(file, "wb");
+        if (!f) fatal("cannot create %s: %s", file, strerror(errno));
+        if (s->size && s->data) fwrite(s->data, 1, s->size, f);
+        if (fclose(f)) fatal("cannot write %s", file);
+        free(name);
+    }
+}
+
 int objcopy_main(int argc, char **argv)
 {
     PArr files = { 0 };
@@ -295,6 +318,7 @@ int objcopy_main(int argc, char **argv)
         else if (!strcmp(a, "-K") || !strcmp(a, "--keep-symbol")) parr_add(&strip_keep, ARG());
         else if (!strcmp(a, "-o")) out_file = ARG(); /* strip -o OUT IN */
         else if (!strcmp(a, "--add-section")) parr_add(&add_secs, ARG());
+        else if (!strcmp(a, "--dump-section")) parr_add(&dump_secs, ARG());
         else if (!strcmp(a, "-w") || !strcmp(a, "--wildcard")) wildcard = 1;
         else if (!strcmp(a, "--strip-unneeded-symbol") || !strcmp(a, "--strip-symbol") || !strcmp(a, "-N")) parr_add(&strip_sym_pats, ARG());
         else if (!strcmp(a, "--set-section-flags")) parr_add(&flag_sets, ARG());
@@ -331,6 +355,7 @@ int objcopy_main(int argc, char **argv)
     }
     in = files.p[0]; out = files.n > 1 ? files.p[1] : out_file;
     e = gelf_open(in);
+    dump_sections(e);
     if (out_binary) {
         write_binary(e, out ? out : in);
     } else {

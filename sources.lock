@@ -5,13 +5,13 @@
 # A release tarball instead of a git commit: "sha256:<digest>" in the commit field, the
 # version in the ref field and the tarball URLs; fetch.sh unpacks it into src/<component> and
 # commits it there as branch 'base', so that the component looks like the others.
-tinycc   e23dabed154a8495f3ac1ff3cc9d04fa1c207893  mob     https://repo.or.cz/tinycc.git,https://github.com/TinyCC/tinycc.git
-linux    f47d223627f80cb7a1eb14c585fe6cb35de5e984  master  https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git,https://github.com/torvalds/linux.git
-musl     9fa28ece75d8a2191de7c5bb53bed224c5947417  v1.2.6  https://git.musl-libc.org/git/musl
-busybox  fc71374dfccd46448c62947269a35f1420d7ee28  1_38_0  https://git.busybox.net/busybox
+tinycc   79ba990875c3c316f8cd06672896063e38f40887  mob     https://repo.or.cz/tinycc.git,https://github.com/TinyCC/tinycc.git
+linux    19cc08c1a6a650f8e54c0461ff198be6448f425d  master  https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git,https://github.com/torvalds/linux.git
+musl     7813e9119eb5fe681b6750b8a033a0490bca0941  master  https://git.musl-libc.org/git/musl
+busybox  9c79b6b1c7fea130d4bbff20d574b3496a1d9322  master  https://git.busybox.net/busybox
 make     sha256:dd16fb1d67bfab79a72f5e8390735c49e3e8e70b4945a15ab1f81ddb78658fb3  4.4.1   https://ftp.gnu.org/gnu/make/make-4.4.1.tar.gz,https://ftpmirror.gnu.org/make/make-4.4.1.tar.gz
 ncurses  sha256:136d91bc269a9a5785e5f9e980bc76ab57428f604ce3e5a5a90cebc767971cc6  6.5     https://ftp.gnu.org/gnu/ncurses/ncurses-6.5.tar.gz,https://ftpmirror.gnu.org/ncurses/ncurses-6.5.tar.gz
-nnn      5f1c78b2c591b12fcbdb5b84d16b7ecd28eb12dc  v5.3    https://github.com/jarun/nnn.git
+nnn      a93d0bd4c1871bc442165c792c1433984bd1cde5  master    https://github.com/jarun/nnn.git
 musl-fts 0bde52df588e8969879a2cae51c3a4774ec62472  v1.2.7  https://github.com/void-linux/musl-fts.git
 links    sha256:7f0d54f4f7d1f094c25c9cbd657f98bc998311122563b1d757c9aeb1d3423b9e  2.30    http://links.twibright.com/download/links-2.30.tar.gz
 # Fonts metric-compatible with Arial/Helvetica, Times New Roman and Courier New (2026-11-13):
@@ -120,7 +120,7 @@ iw        sha256:7d182e498289ab39b257da6780d562e415377107f50358ee5b55b8cfe40b1e3
 # a partial clone with only these directories and files checked out; the firmware step copies
 # what the built kernel's drivers request (modules.builtin.modinfo) into out/<arch>/firmware.cpio.gz,
 # the second initrd of the ISO, with the licences of what it took.
-linux-firmware a2dcb924f0897368b0b4f305cbf9808cdda90ce0  20261019  https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git,https://gitlab.com/kernel-firmware/linux-firmware.git
+linux-firmware 3c804b10fbda6f0f103cc9007cd7c6a6e5be4c0e  main      https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git,https://gitlab.com/kernel-firmware/linux-firmware.git
 #sparse linux-firmware /WHENCE
 #sparse linux-firmware /LICENCE.*
 #sparse linux-firmware /LICENSE.*

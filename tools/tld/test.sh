@@ -96,6 +96,7 @@ if $LD -m elf_x86_64 -z noexecstack --no-warn-rwx-segments -z max-page-size=0x20
     $NM "$W/vmlinux" | sed -n -e "$vo" > "$W/voffset.h"; nm vmlinux | sed -n -e "$vo" > "$W/voffset.gnu.h"
     check_cmp "$W/voffset.gnu.h" "$W/voffset.h" "voffset.h: tld nm"
     $OBJCOPY -j .modinfo -O binary "$W/vmlinux.unstripped" "$W/modinfo" && objcopy -j .modinfo -O binary vmlinux.unstripped "$W/modinfo.gnu" && check_cmp "$W/modinfo.gnu" "$W/modinfo" "modules.builtin.modinfo: objcopy -j .modinfo -O binary"
+    $OBJCOPY -O binary -j .modinfo --dump-section .modinfo="$W/modinfo.dump" "$W/vmlinux.unstripped" /dev/null && check_cmp "$W/modinfo.gnu" "$W/modinfo.dump" "modules.builtin.modinfo: objcopy --dump-section (Linux 7.4)"
 else res FAIL "vmlinux: link"; fi
 
 # 5. vmlinux.o (-r) + modpost

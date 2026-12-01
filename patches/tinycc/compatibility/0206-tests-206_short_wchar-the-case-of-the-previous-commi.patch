@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Mon, 30 Nov 2026 16:10:10 +0200
+Subject: [PATCH] tests: 206_short_wchar, the case of the previous commit
+
+---
+ tests/tests2/206_short_wchar.c      | 36 +++++++++++++++++++++++++++++
+ tests/tests2/206_short_wchar.expect |  7 ++++++
+ tests/tests2/Makefile               |  1 +
+ 3 files changed, 44 insertions(+)
+ create mode 100644 tests/tests2/206_short_wchar.c
+ create mode 100644 tests/tests2/206_short_wchar.expect
+
+diff --git a/tests/tests2/206_short_wchar.c b/tests/tests2/206_short_wchar.c
+new file mode 100644
+index 0000000..c3b577f
+--- /dev/null
++++ b/tests/tests2/206_short_wchar.c
+@@ -0,0 +1,36 @@
++/* i386, x86_64 (tinycc-os-kernel fix 166): -fshort-wchar, which the Linux
++   kernel passes for every file (UEFI strings are UCS-2: efi_char16_t
++   names in the EFI stub and the runtime services): wchar_t is unsigned
++   short, L"..." has 2-byte elements, L'x' is a wchar_t, and the
++   __WCHAR_*__ macros follow, as with GCC.  tcc ignored the option and wrote
++   4-byte characters (the stub compared the firmware's "initrd=" against a
++   UCS-4 L"initrd=").  Also a narrow literal after a wide one joins the wide
++   string (the stub's L"" CONFIG_CMDLINE).  Run with -fshort-wchar; the
++   output is gcc -fshort-wchar's. */
++#include <stdio.h>
++#include <string.h>
++typedef unsigned short u16;
++static const u16 apple[] = L"Apple";
++static const u16 cmd[] = L"" "console=ttyS0 initrd=\\a.gz";
++static const u16 two[] = L"ab" L"cd";
++static void dump(const char *n, const void *p, int sz)
++{
++    const unsigned char *b = p; int i;
++    printf("%-6s %3d:", n, sz);
++    for (i = 0; i < sz; i++) printf(" %02x", b[i]);
++    printf("\n");
++}
++int main(void)
++{
++    const u16 *lit = L"Hi";
++    dump("apple", apple, sizeof apple);
++    dump("cmd", cmd, sizeof cmd);
++    dump("two", two, sizeof two);
++    dump("lit", lit, 6);
++    printf("sizeof L\"xy\" %d, sizeof L'x' %d, L'x' %d, L'\\xffff' > 0: %d\n",
++           (int)sizeof L"xy", (int)sizeof L'x', (int)L'x', L'\xffff' > 0);
++    printf("__SIZEOF_WCHAR_T__ %d __WCHAR_MAX__ %d __WCHAR_MIN__ %d\n",
++           __SIZEOF_WCHAR_T__, (int)__WCHAR_MAX__, (int)__WCHAR_MIN__);
++    { __WCHAR_TYPE__ w = -1; printf("wchar_t -1 > 0: %d size %d\n", w > 0, (int)sizeof w); }
++    return 0;
++}
+diff --git a/tests/tests2/206_short_wchar.expect b/tests/tests2/206_short_wchar.expect
+new file mode 100644
+index 0000000..5421576
+--- /dev/null
++++ b/tests/tests2/206_short_wchar.expect
+@@ -0,0 +1,7 @@
++apple   12: 41 00 70 00 70 00 6c 00 65 00 00 00
++cmd     54: 63 00 6f 00 6e 00 73 00 6f 00 6c 00 65 00 3d 00 74 00 74 00 79 00 53 00 30 00 20 00 69 00 6e 00 69 00 74 00 72 00 64 00 3d 00 5c 00 61 00 2e 00 67 00 7a 00 00 00
++two     10: 61 00 62 00 63 00 64 00 00 00
++lit      6: 48 00 69 00 00 00
++sizeof L"xy" 6, sizeof L'x' 2, L'x' 120, L'\xffff' > 0: 1
++__SIZEOF_WCHAR_T__ 2 __WCHAR_MAX__ 65535 __WCHAR_MIN__ 0
++wchar_t -1 > 0: 1 size 2
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index a69b834..26b4afc 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -223,6 +223,7 @@ endif
+ # the asm test reads its own object: compiled with -c first
+ 188_asm_small_pcrel.test: T1 = ( $(TCC) -c $1 -o $*.o && $(TCC) -run $1 $*.o && rm -f $*.o )
+ 188_asm_small_pcrel.test: GEN = $(GEN-TCC)
++206_short_wchar.test: FLAGS += -fshort-wchar
+ 199_asm_global_jump.test: T1 = ( $(TCC) -c $1 -o $*.o && $(TCC) -run $1 $*.o && rm -f $*.o )
+ 199_asm_global_jump.test: GEN = $(GEN-TCC)
+ 191_asm_addr16.test: T1 = ( $(TCC) -c $1 -o $*.o && $(TCC) -run $1 $*.o && rm -f $*.o )

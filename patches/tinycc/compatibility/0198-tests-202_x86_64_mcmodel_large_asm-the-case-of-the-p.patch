@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Mon, 30 Nov 2026 09:56:22 +0200
+Subject: [PATCH] tests: 202_x86_64_mcmodel_large_asm, the case of the previous
+ commit
+
+---
+ tests/tests2/202_x86_64_mcmodel_large_asm.c   | 83 +++++++++++++++++++
+ .../202_x86_64_mcmodel_large_asm.expect       |  2 +
+ tests/tests2/Makefile                         |  3 +
+ 3 files changed, 88 insertions(+)
+ create mode 100644 tests/tests2/202_x86_64_mcmodel_large_asm.c
+ create mode 100644 tests/tests2/202_x86_64_mcmodel_large_asm.expect
+
+diff --git a/tests/tests2/202_x86_64_mcmodel_large_asm.c b/tests/tests2/202_x86_64_mcmodel_large_asm.c
+new file mode 100644
+index 0000000..1d173b7
+--- /dev/null
++++ b/tests/tests2/202_x86_64_mcmodel_large_asm.c
+@@ -0,0 +1,83 @@
++/* x86_64 (tinycc-os-kernel fix 162): -mcmodel=large and inline asm: a
++   memory operand ("m", "+m", "=m") that is a symbol which may be defined
++   elsewhere (not static) is reached through its 64-bit address in a
++   register, "movabs $sym, %reg" (R_X86_64_64) and "(%reg)", as GCC does it
++   and as tcc's own code reaches it since fix 155.  tcc printed it as
++   "sym(%rip)" with an R_X86_64_PC32, which GRUB's module verifier rejects
++   for a symbol of another module.  A static one may stay PC-relative.
++   The test is compiled with -mcmodel=large -c and reads its own object,
++   then runs the same code. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <elf.h>
++
++int g_i = 10;
++int g_arr[10] = { 0, 1, 2, 3, 4, 50 };
++struct { int a, b; } g_s = { 7, 8 };
++long g_l = 100;
++static int s_i = 5;
++
++long use(int k)
++{
++    long r;
++    int t;
++    __asm__ volatile("incl %0" : "+m"(g_i));
++    __asm__ volatile("addl %1, %0" : "+m"(g_arr[3]) : "r"(k));
++    __asm__ volatile("movl %1, %0" : "=r"(t) : "m"(g_s.b));
++    __asm__ volatile("movl %1, %0" : "=m"(g_arr[7]) : "r"(t + 1));
++    __asm__ volatile("movq %1, %0" : "=r"(r) : "m"(g_l));
++    __asm__ volatile("incl %0" : "+m"(s_i));            /* static: may stay PC-relative */
++    return r + t + g_i + g_arr[3] + g_arr[7] + s_i;
++}
++
++static unsigned char *obj;
++
++int main(int argc, char **argv)
++{
++    FILE *fl;
++    long len;
++    int i, n, count64 = 0, other = 0;
++    Elf64_Ehdr *eh;
++    Elf64_Shdr *sh;
++    Elf64_Sym *syms = NULL;
++    char *str = NULL;
++
++    if (argc < 2 || !(fl = fopen(argv[1], "rb")))
++        return printf("usage: %s OBJ\n", argv[0]), 1;
++    fseek(fl, 0, SEEK_END);
++    len = ftell(fl);
++    rewind(fl);
++    obj = malloc(len);
++    if (fread(obj, 1, len, fl) != (size_t)len)
++        return 1;
++    fclose(fl);
++    eh = (Elf64_Ehdr *)obj;
++    sh = (Elf64_Shdr *)(obj + eh->e_shoff);
++    for (i = 0; i < eh->e_shnum; i++)
++        if (sh[i].sh_type == SHT_SYMTAB) {
++            syms = (Elf64_Sym *)(obj + sh[i].sh_offset);
++            str = (char *)obj + sh[sh[i].sh_link].sh_offset;
++        }
++    /* the relocations of .text against the g_ symbols */
++    for (i = 0; i < eh->e_shnum; i++) {
++        Elf64_Rela *r;
++        if (sh[i].sh_type != SHT_RELA
++            || strcmp((char *)obj + sh[eh->e_shstrndx].sh_offset + sh[sh[i].sh_info].sh_name, ".text"))
++            continue;
++        r = (Elf64_Rela *)(obj + sh[i].sh_offset);
++        for (n = 0; n < (int)(sh[i].sh_size / sizeof *r); n++) {
++            const char *name = str + syms[ELF64_R_SYM(r[n].r_info)].st_name;
++            if (strncmp(name, "g_", 2))
++                continue;
++            if (ELF64_R_TYPE(r[n].r_info) == R_X86_64_64)
++                count64++;
++            else
++                other++, printf("%s: relocation type %d\n", name, (int)ELF64_R_TYPE(r[n].r_info));
++        }
++    }
++    printf("R_X86_64_64 to the globals: %s, other types: %d\n", count64 >= 5 ? "yes" : "too few", other);
++    len = use(4);
++    printf("use %ld g_i %d g_arr[3] %d g_arr[7] %d s_i %d\n", len, g_i, g_arr[3], g_arr[7], s_i);
++    return 0;
++}
+diff --git a/tests/tests2/202_x86_64_mcmodel_large_asm.expect b/tests/tests2/202_x86_64_mcmodel_large_asm.expect
+new file mode 100644
+index 0000000..195265a
+--- /dev/null
++++ b/tests/tests2/202_x86_64_mcmodel_large_asm.expect
+@@ -0,0 +1,2 @@
++R_X86_64_64 to the globals: yes, other types: 0
++use 141 g_i 11 g_arr[3] 7 g_arr[7] 9 s_i 6
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index e3ed682..7756b0e 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -20,6 +20,7 @@ ifneq (x86_64-,$(ARCH)-$(CONFIG_WIN32))
+  SKIP += 167_int128.test # __int128 is x86-64 SysV only
+  SKIP += 187_x86_64_ms_abi.test # ms_abi beside SysV: x86-64 ELF only
+  SKIP += 195_x86_64_mcmodel_large.test # x86-64 ELF only
++ SKIP += 202_x86_64_mcmodel_large_asm.test # x86-64 ELF only
+ endif
+ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 85_asm-outside-function.test # x86 asm
+@@ -212,6 +213,8 @@ endif
+ 194_i386_mrtd.test: GEN = $(GEN-TCC)
+ 195_x86_64_mcmodel_large.test: T1 = ( $(TCC) -mcmodel=large -c $1 -o $*.o && $(TCC) -mcmodel=large -run $1 $*.o && rm -f $*.o )
+ 195_x86_64_mcmodel_large.test: GEN = $(GEN-TCC)
++202_x86_64_mcmodel_large_asm.test: T1 = ( $(TCC) -mcmodel=large -c $1 -o $*.o && $(TCC) -mcmodel=large -run $1 $*.o && rm -f $*.o )
++202_x86_64_mcmodel_large_asm.test: GEN = $(GEN-TCC)
+ 196_pragma_predefs.test: T1 = ( $(TCC) -run $1 && $(TCC) -x assembler-with-cpp -c $1 -o $*.o && echo assembled && $(TCC) -E -P $1 | grep '^\#pragma' && rm -f $*.o )
+ 196_pragma_predefs.test: GEN = $(GEN-TCC)
+ # the asm test reads its own object: compiled with -c first

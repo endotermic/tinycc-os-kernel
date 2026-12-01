@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Mon, 30 Nov 2026 09:56:21 +0200
+Subject: [PATCH] -mcmodel=large: an inline asm memory operand that is a symbol
+ which may be defined elsewhere is reached through its 64-bit address in a
+ register ("movabs $sym, %reg" and "(%reg)"), as GCC does it and as the code
+ generator reaches it since -mcmodel=large was added, not as "sym(%rip)" with
+ an R_X86_64_PC32, which GRUB's module verifier rejects for a symbol of
+ another module
+
+---
+ tccasm.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/tccasm.c b/tccasm.c
+index f25224e..a2a423b 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -2822,6 +2822,23 @@ static void parse_asm_operands(ASMOperand *operands, int *nb_operands_ptr,
+             pstrcpy(op->constraint, sizeof op->constraint, astr);
+             skip('(');
+             gexpr();
++#if defined TCC_TARGET_X86_64 && !defined TCC_TARGET_PE
++            /* -mcmodel=large: a memory operand that is a symbol which may be
++               defined elsewhere is reached through its 64-bit address in a
++               register, "movabs $sym, %reg" and "(%reg)", as GCC does it and
++               as the code generator reaches it (sym_is_far()), not as
++               "sym(%rip)" with a 32-bit PC-relative relocation */
++            if (tcc_state->mcmodel_large && strchr(op->constraint, 'm')
++                && (vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == (VT_CONST | VT_LVAL | VT_SYM)
++                && !(vtop->sym->type.t & (VT_STATIC | VT_TLS))) {
++                CType t = vtop->type;
++                vtop->r &= ~VT_LVAL;
++                vtop->type = char_pointer_type;
++                gv(RC_INT);
++                vtop->type = t;
++                vtop->r |= VT_LVAL;
++            }
++#endif
+             if (is_output) {
+                 if (!(vtop->type.t & VT_ARRAY))
+                     test_lvalue();

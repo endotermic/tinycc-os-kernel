@@ -264,10 +264,10 @@ been tried on real hardware yet.
 The boot ends with:
 
 ```
-*** Autarkeia OS: Linux 7.3.0+ x86_64, #1 SMP PREEMPT ...
+*** Autarkeia OS: Linux 7.4.0-rc5+ x86_64, #1 SMP PREEMPT ...
 *** every file of this kernel was compiled, assembled and linked by tinycc (tcc, tld)
-*** BusyBox v1.38.0 (static, musl -- compiled and linked by tinycc as well)
-*** tcc version 0.9.28rc e23dabe+114p (x86_64 Linux) is installed, static, musl libc:  try  tcc -run hello.c
+*** BusyBox v1.39.0.git (static, musl -- compiled and linked by tinycc as well)
+*** tcc version 0.9.28rc 79ba990+218p (x86_64 Linux) is installed, static, musl libc:  try  tcc -run hello.c
 *** file manager: nnn (? lists its keys, q quits, Enter opens a file in vi)
 *** web browser: links (text mode, http and https: links https://linux.org/ or http://10.0.2.2:8000/; Esc opens the menu, q quits; links -dump URL prints a page)
 *** graphical mode: startx [URL] (the X server Xfbdev on the framebuffer, the JWM window manager and its desktop, links -g only for a URL; Log out in JWM's menu, on the desktop or Alt-F1, ends it; Terminal in that menu or Ctrl-Alt-T opens mlterm; File manager there or Ctrl-Alt-F opens xfiles; Text editor there or Ctrl-Alt-E opens xedit; Web browser (NetSurf) there opens NetSurf, with CSS layout and JavaScript: netsurf [URL])
@@ -521,13 +521,13 @@ The release is in the image's `/etc/os-release`, and the boot banner prints it.
 
 | Component | Version | Commit |
 |-----------|---------|--------|
-| tinycc | mob, 2026-10-16 (0.9.28rc) | e23dabed |
-| linux | master, 2026-10-19 (7.3.0+, after the 7.4 merge window opened); fetched from kernel.org, GitHub as fallback | f47d2236 |
-| musl | 1.2.6 | 9fa28ece |
-| busybox | 1.38.0 | fc71374d |
+| tinycc | mob, 2026-11-27 (0.9.28rc) | 79ba9908 |
+| linux | master, 2026-11-30 (7.4.0-rc5); fetched from kernel.org, GitHub as fallback | 19cc08c1 |
+| musl | master, 2026-10-14 (1.2.6+) | 7813e911 |
+| busybox | master, 2026-11-27 (1.39.0.git) | 9c79b6b1 |
 | make | 4.4.1 (release tarball, sha256 in `sources.lock`; the guest's make for self-hosting) | dd16fb1d... |
 | ncurses | 6.5 (release tarball, sha256 in `sources.lock`; wide-char static library for nnn, the consoles' terminfo compiled in; 1 patch: smcup/rmcup for the Linux console, whose alternate screen the kernel implements) | 136d91bc... |
-| nnn | v5.3 (the guest's file manager, static, musl, built by tcc against that ncurses) | 5f1c78b2 |
+| nnn | master, 2026-11-22 (5.3+; the guest's file manager, static, musl, built by tcc against that ncurses) | a93d0bd4 |
 | musl-fts | v1.2.7 (only its `fts.h`: nnn includes the header, which musl lacks) | 0bde52df |
 | libressl | 4.4.0 (release tarball, sha256 in `sources.lock`; libcrypto, libssl and libtls, static, musl, built by tcc unpatched without assembly: the TLS library of links; its `cert.pem`, Mozilla's root store, is the guest's `/etc/ssl/cert.pem`) | 7d02522a... |
 | links | 2.30 (release tarball, sha256 in `sources.lock`; the guest's web browser: text mode and graphics mode (its X driver on the TinyX server: `startx`), static, musl, with TLS from that LibreSSL, so http:// and https://; FreeType text in the fonts fontconfig finds; 3 patches: a subset of CSS (stylesheets, simple selectors; widths, alignment, colours, bold/italic/underline, display:none, inline list items, form control widths; no box model), CSS fonts (font-family through fontconfig, font-size), and hidden list items that hid their siblings) | 7f0d54f4... |
@@ -557,7 +557,7 @@ The release is in the image's `/etc/os-release`, and the boot banner prints it.
 | libnl | 3.12.0 (release tarball; only libnl-3 and libnl-genl-3, static, musl, built by tcc unpatched: the netlink library of wpa_supplicant, hostapd and iw) | fc51ca71... |
 | wpa_supplicant, hostapd | 2.12, 2.12 (release tarballs; the Wi-Fi client and access point, static, musl, nl80211 through libnl, WPA2/WPA3 (SAE, OWE), 802.11r and enterprise EAP with TLS from LibreSSL, built by tcc unpatched; their build configurations are `userland/wifi/*.config`) | 08e23937..., f4350256... |
 | iw | 6.17 (release tarball; nl80211 from the shell, built by tcc unpatched) | 7d182e49... |
-| linux-firmware | 20261019, a partial clone with only the directories of the kernel's drivers checked out (the `#sparse` lines of `sources.lock`); `scripts/build.sh firmware` takes the files the drivers request into `out/<arch>/firmware.cpio.gz` (Wi-Fi, Bluetooth, Ethernet and GPU firmware: 1 517 files, 257 MB unpacked; not NVIDIA's GSP firmware), with the licences of linux-firmware | a2dcb924 |
+| linux-firmware | main, 2026-11-30, a partial clone with only the directories of the kernel's drivers checked out (the `#sparse` lines of `sources.lock`); `scripts/build.sh firmware` takes the files the drivers request into `out/<arch>/firmware.cpio.gz` (Wi-Fi, Bluetooth, Ethernet and GPU firmware: 1 517 files, 257 MB unpacked; not NVIDIA's GSP firmware), with the licences of linux-firmware | 3c804b10 |
 | wireless-regdb | 2026.09.03 (release tarball; `regulatory.db`, the channels and powers per country, ISC licence; part of the firmware image) | b22e0901... |
 | unifont | 18.0.01 (a single PCF file, sha256 in `sources.lock`; GNU Unifont as the fallback font for the scripts DejaVu lacks, OFL-1.1 / GPL-2.0-or-later with the font exception; `userland/xfiles/LICENSE.unifont`) | 3f770242... |
 

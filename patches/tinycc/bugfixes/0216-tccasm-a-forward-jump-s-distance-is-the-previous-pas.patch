@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Tue, 1 Dec 2026 12:31:55 +0200
+Subject: [PATCH] tccasm: a forward jump's distance is the previous pass's (the
+ target then minus the jump's own end then), not the target of the previous
+ pass minus the end in this one: after earlier jumps had grown in this pass, a
+ jump 9 bytes ahead measured -132 and became long for good (Linux master's
+ lib/crypto/x86/aes-ctr-avx-x86_64.S: 7 bytes more than GNU as)
+
+---
+ tccasm.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/tccasm.c b/tccasm.c
+index 40768f6..d389659 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -64,6 +64,7 @@ static struct {
+     Section *text, *last_text;
+ #if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
+     unsigned char *jumps;     /* the form each forward jump of the statement got */
++    int *jump_ends;           /* the end of each forward jump in the previous pass */
+     int nb_jumps, jump_n;
+     int jump_changed;         /* a jump of this pass got another form */
+ #endif
+@@ -278,6 +279,7 @@ ST_FUNC int asm_pass_jump(Sym *sym, int addend, int end, int *disp)
+         int nb = n < 32 ? 64 : 2 * n;
+         asm_pass.jumps = tcc_realloc(asm_pass.jumps, nb);
+         memset(asm_pass.jumps + asm_pass.nb_jumps, 0, nb - asm_pass.nb_jumps);
++        asm_pass.jump_ends = tcc_realloc(asm_pass.jump_ends, nb * sizeof(int));
+         asm_pass.nb_jumps = nb;
+     }
+     /* 0: not seen yet, 1: short, 2: long for good, 3: not a label of
+@@ -288,7 +290,13 @@ ST_FUNC int asm_pass_jump(Sym *sym, int addend, int end, int *disp)
+         asm_pass.jumps[n] = 3;
+         return 0;
+     }
+-    d = val + addend - end;
++    /* the distance in the previous pass, whose label values these are: the
++       target's address then minus the jump's own end then.  This pass's end
++       is no measure (the jumps before this one may have grown since, which
++       made a forward jump of 9 bytes "-132" and long for good in the
++       kernel's aes-ctr-avx-x86_64.S, where GNU as has it short) */
++    d = val + addend - (asm_pass.jumps[n] ? asm_pass.jump_ends[n] : end);
++    asm_pass.jump_ends[n] = end;
+     if (asm_pass.jumps[n] == 2 || (asm_pass.jumps[n] == 1 && d != (int8_t)d)) {
+         if (asm_pass.jumps[n] == 1)
+             asm_pass.jump_changed = 1;
+@@ -301,7 +309,7 @@ ST_FUNC int asm_pass_jump(Sym *sym, int addend, int end, int *disp)
+         asm_pass.jump_changed = 1; /* its displacement is a guess yet */
+     asm_pass.jumps[n] = 1;
+     gen_relax_asm_fixed(sh);
+-    *disp = (int8_t)d;
++    *disp = (int8_t)(val + addend - end);
+     return 1;
+ }
+ #endif
+@@ -459,6 +467,7 @@ static int asm_pass_next(TCCState *s1)
+     tcc_free(asm_pass.data_ends), asm_pass.data_ends = NULL;
+ #if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
+     tcc_free(asm_pass.jumps), asm_pass.jumps = NULL;
++    tcc_free(asm_pass.jump_ends), asm_pass.jump_ends = NULL;
+     asm_pass.nb_jumps = 0;
+ #endif
+     asm_pass.pass = 0;
