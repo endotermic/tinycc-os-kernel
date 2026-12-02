@@ -1804,7 +1804,7 @@ step_selfhost() {
     # the Kbuild wrappers and the commands are C scripts ("#!/usr/bin/tcc -run"), installed
     # under their command names
     for w in tcc-kcc tcc-hostcc; do cp "$ROOT/kernels/linux/$w.c" "$STAGE/usr/bin/$w"; done
-    for c in build-kernel build-toolchain build-disk send-file flex bison; do cp "$ROOT/userland/selfhost/$c.c" "$STAGE/usr/bin/$c"; done
+    for c in build-kernel build-toolchain build-disk send-file flex bison autarkeia-sync; do cp "$ROOT/userland/selfhost/$c.c" "$STAGE/usr/bin/$c"; done
     chmod 755 "$STAGE"/usr/bin/*
     # 4. the Kconfig fragments, the pre-generated Kconfig lexer and parser (flex and bison are
     #    not in the guest), the kernel and tcc patches and the notes

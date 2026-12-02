@@ -45,6 +45,12 @@ Commands:
   send-file FILE...     copy files to the host over the second serial port (ttyS1); with
                         ./run.sh --selfhost the host gets them in out/<arch>/selfhost/
                         (scripts/recv-file.sh cuts them out of the capture)
+  autarkeia-sync [COMPONENT...]  on an installed system (docs/INSTALLER.md): pull the
+                        project repository /usr/src/autarkeia, then fetch each component at
+                        the commit sources.lock pins into src/<component> (branch base) and
+                        apply its patch series (branch patched), as scripts/fetch.sh and
+                        scripts/patch.sh do on a host; default tinycc and make, --all
+                        everything, --list what there is; as root, needs the network
 
 The host boots the result with KERNEL=out/<arch>/selfhost/bzImage ./run.sh and the banner
 shows generation #2.  The build runs on the build disk (build-disk) or in RAM: ./run.sh --selfhost gives the

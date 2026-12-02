@@ -51,7 +51,7 @@ The same disk can also be written from a Linux host: `install.sh --mode disk`.
 | Fact (as of 2026-11-27) | Consequence |
 |---|---|
 | The whole system runs from RAM: GRUB loads `initramfs.cpio.gz` (51 MB x86_64, 48 MB i386), `rootfstype=ramfs`, `/init` is `userland/busybox-init.c` run by `tcc -run` | an installed system is that same tree unpacked onto a disk partition; nothing on it needs a different build |
-| Guest scripts must be C run with `tcc -run` (memory: guest scripts in C) | the installer is `userland/installer.c` and the sync tool `userland/autarkeia-sync.c`, C scripts, not shell scripts |
+| Guest scripts must be C run with `tcc -run` (memory: guest scripts in C) | the installer is `userland/installer.c` and the sync tool `userland/selfhost/autarkeia-sync.c`, C scripts, not shell scripts |
 | busybox has `fdisk` (MBR only, no `FDISK_SUPPORT_LARGE_DISKS`, GPT read off), `mke2fs` (ext2 only), `mkfs.vfat`, `mkswap`/`swapon`, `blkid`, `cpio`, `xz`, `switch_root`, `chpasswd`; no `e2fsck`, no `sfdisk`, no GPT writer | the installer writes the GPT itself (in C); ext4 needs e2fsprogs built with tcc (decision 2) |
 | Kernel: `EFI_PARTITION`, `EXT4_FS`, `VFAT_FS`, `NLS_CODEPAGE_437`, `NLS_ISO8859_1`, `EFIVAR_FS`, NVMe, AHCI, ATA_PIIX, USB storage, SDHCI, all built in; `EFI_STUB` since 2026-11-30 (decision 5; KASLR off) | the kernel mounts a GPT ext4 root with no initramfs (`root=PARTUUID=...`); on UEFI the firmware starts it directly, on BIOS GRUB loads it |
 | GRUB is not built by tcc; the host's `grub-mkrescue` makes the ISO (`boot/mkiso.sh`); the host has `/usr/lib/grub/{i386-pc,x86_64-efi,i386-efi}` | the GRUB pieces a disk needs are made on the host at ISO build time and shipped on the ISO; the guest only copies and patches them |
@@ -269,10 +269,31 @@ power off; the SMBIOS OEM string `menu=install ARGS` selects it).
 `tests/installer/disk-image.sh --writer guest` installs from the ISO in QEMU onto a marked blank
 12 GiB disk (the test accounts' hashes and the options in the marker sector) and then runs the
 same 36 checks as for install.sh's image: all pass on x86_64 and i386; devices-test still passes.
-Not done yet in stage 4: the interactive mode is untested (the same code after the questions;
-the questions themselves need a terminal test), the refusal tests of "Tests", `run.sh
---install`, the component sources as git repositories under `/usr/src/autarkeia/src`
-(step 9), and `autarkeia-sync`.
+`tests/installer/run.sh [--arch ARCH] [--only interactive|refusals]` covers the rest:
+the interactive mode answered on the serial console (the disk, its name to confirm, a login
+name, both passwords twice, a host name; no password echoed; the hashes in /etc/shadow are of
+the typed passwords, the host name is set), the installed disk booted alone with GRUB's default
+entry (the graphical login: the serial port gets its own getty when it is a console but not the
+primary one), a login there, `su` with the root password, and `autarkeia-sync --no-pull tinycc`
+over the network; and four refusals of the automatic mode, each with its message and the disk
+left untouched (an unmarked disk, a marked disk under 10 GiB, a marker without `user_hash`, a
+marker with the hash of a published password: both writers check a hash against the published
+passwords and the empty one with its own salt).  `./run.sh --install` boots the ISO's installer
+entry with `out/<arch>/install/disk.img` (16 GiB, sparse) attached, the installer on the serial
+console.
+
+Step 9 is done differently from the plan above: the self-hosting image's pruned sources stay
+in `/usr/src` (build-kernel's, so self-hosting works offline), and the components become real
+repositories through **`autarkeia-sync`** (`userland/selfhost/autarkeia-sync.c`, in the
+self-hosting image and so on the installed disk): `git pull --ff-only` in `/usr/src/autarkeia`,
+then for each component named (default tinycc and make; `--all` everything of sources.lock)
+`src/<component>` at its pin, a git component fetched shallowly as branch `base` (each URL of
+sources.lock in turn, the one that answered kept as remote `upstream`), a release tarball
+downloaded with curl, checked against its sha256 and committed as `base`; then the patch
+series with `git am` on branch `patched`.  A component at the same pin and series is left
+alone; extra local commits on `patched` stop it (export them first).  Checked on the host:
+tinycc's `patched` gets the same tree as the host's own src/tinycc (809042db), make's base
+the release; in the installed guest the test above.
 
 ## The host side: `install.sh --mode disk`
 

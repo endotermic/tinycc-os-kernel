@@ -477,9 +477,11 @@ static pid_t spawn_on_tty(const char *tty, char *const argv[], int with_banner)
  * a getty on each, which runs login (/etc/passwd: root, no password) and then the shell;
  * when the session ends, a new getty.  tty1 keeps the shell with the banner, the X server
  * (startx) takes the next free terminal after these. */
-#define NGETTY 4
+#define NGETTY 5
 /* the fourth: tty1 on an installed system (its console shell is a login prompt there) */
-static struct { const char *tty; pid_t pid; time_t started; } gettys[NGETTY] = { { "tty2" }, { "tty3" }, { "tty4" }, { NULL } };
+/* the fifth: the serial port on an installed system when it is a console but not the primary
+ * one (GRUB's graphical entries: console=ttyS0 console=tty0), so a headless machine has a login */
+static struct { const char *tty; pid_t pid; time_t started; } gettys[NGETTY] = { { "tty2" }, { "tty3" }, { "tty4" }, { NULL }, { NULL } };
 
 static void spawn_getty(int i)
 {
@@ -491,7 +493,9 @@ static void spawn_getty(int i)
     gettys[i].started = time(NULL);
     /* getty opens the terminal itself and makes it the controlling terminal of its new
      * session (spawn_on_tty's setsid); "linux" is the TERM it gives login */
-    gettys[i].pid = spawn_on_tty(NULL, (char *[]){ "getty", "38400", (char *)gettys[i].tty, "linux", NULL }, 0);
+    gettys[i].pid = strncmp(gettys[i].tty, "ttyS", 4)
+        ? spawn_on_tty(NULL, (char *[]){ "getty", "38400", (char *)gettys[i].tty, "linux", NULL }, 0)
+        : spawn_on_tty(NULL, (char *[]){ "getty", "-L", "115200", (char *)gettys[i].tty, "xterm-256color", NULL }, 0);
 }
 
 static void start_gettys(void)
@@ -863,6 +867,12 @@ int main(void)
             spawn_on_tty("/dev/tty1", (char *[]){ "/bin/busybox", "true", NULL }, 1);
         } else
             spawn_on_tty("/dev/tty1", (char *[]){ "login", "-p", "-f", CONSOLE_USER, NULL }, 1);
+    }
+    /* installed, the screen the primary console and the serial port a console as well: a
+     * login on the serial port too (its banner first) */
+    if (installed && primary && strncmp(primary, "ttyS", 4) && strstr(s, "ttyS0") && exists("/dev/ttyS0")) {
+        gettys[4].tty = "ttyS0";
+        spawn_on_tty("/dev/ttyS0", (char *[]){ "/bin/busybox", "true", NULL }, 1);
     }
     if (exists("/dev/tty1"))
         start_gettys();

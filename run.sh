@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # run.sh - boot out/<arch> in QEMU on the serial console.  Extra arguments go to QEMU.
 # QEMU exits when the guest reboots (-no-reboot): 'exit' in the shell, or Ctrl-A X.
-# Usage: ./run.sh [--arch ARCH] [--iso] [--efi] [--vga|--no-vga] [--xdm] [--startx[=URL]] [--no-devices] [--firmware] [--nolibc] [--selfhost [--auto]] [qemu args...]
+# Usage: ./run.sh [--arch ARCH] [--iso] [--efi] [--vga|--no-vga] [--xdm] [--startx[=URL]] [--no-devices] [--firmware] [--nolibc] [--selfhost [--auto]] [--install] [qemu args...]
 #        ./run.sh --list
 #   --arch    x86_64 or i386 (also ARCH in the environment).  Without it, run.sh looks at what
 #             is in place in out/<arch>/ (the ISO, or the kernel and the initramfs image a
@@ -49,6 +49,12 @@
 #             toolchain first and uses it; --auto=test rebuilds the toolchain and runs tcc's
 #             test suite on it, no kernel: the logs come back); scripts/selfhost-test.sh
 #             drives the first two
+#   --install the ISO's installer entry ("Install Autarkeia OS to a hard disk", implies --iso)
+#             with a target disk attached: out/<arch>/install/disk.img, sparse, INSTALL_DISK
+#             in size (default 16G; made when missing, kept afterwards); the installer asks on
+#             the serial console.  Boot the result afterwards with
+#             qemu-system-x86_64 -m 512 -drive file=out/<arch>/install/disk.img,format=raw
+#             (docs/INSTALLER.md; tests/installer/ has the automatic runs)
 #   --firmware  the direct boot of the busybox image with out/<arch>/firmware.cpio.gz appended
 #             to the initrd (scripts/build.sh firmware: the firmware files of the kernel's
 #             drivers in /lib/firmware, 320 MB; MEM 1G; the ISO has them on the medium); QEMU
@@ -92,6 +98,7 @@ while [ $# -gt 0 ]; do
         --xdm) xdm=tcc.xdm; shift;;
         --nolibc) form=nolibc; shift;;
         --selfhost) selfhost=1; form=selfhost; shift;;
+        --install) install=1; iso=1; form=iso; shift;;
         --auto) auto=auto; shift;; --auto=*) auto=${1#--auto=}; shift;;
         --) shift; break;; *) break;;
     esac
@@ -183,6 +190,7 @@ if [ -z "$TIMEOUT" ]; then if [ -t 0 ]; then TIMEOUT=0; else TIMEOUT=30; fi; fi
 # populate_rootfs (2026-11-17).  The ISO keeps the files on the medium (/firmware, which /init
 # mounts: userland/firmware-medium.c) and needs no more than without them.  This is checked
 # first: the 640 MB of the graphical mode would otherwise win
+if [ -z "$MEM" ] && [ -n "${install:-}" ]; then MEM=1G; fi   # --install: the live system and the unpacking
 if [ -z "$MEM" ] && [ -n "$firmware" ]; then MEM=1G; fi
 if [ -z "$MEM" ] && { [ -n "$xdm" ] || [ -n "$startx" ] || [ -n "$iso" ]; }; then MEM=640M; fi
 if [ -n "$efi" ]; then
@@ -247,6 +255,15 @@ if [ -n "$iso" ]; then
     # comma in a QEMU option value; GRUB's "smbios --get-string 4" returns the string whose
     # index is the byte at offset 4, the string count, so a second string would hide the first)
     oem="${RES:+gfxpayload=${RES}x32,,${RES},,auto}${selfhost:+${RES:+ }menu=selfhost${auto:+ tcc.selfhost=$auto}}"
+    # --install: the installer's entry, the serial console as the installer's terminal, and
+    # the target disk
+    if [ -n "${install:-}" ]; then
+        oem="${oem:+$oem }menu=install console=ttyS0"
+        mkdir -p "$O/install"
+        [ -f "$O/install/disk.img" ] || truncate -s "${INSTALL_DISK-16G}" "$O/install/disk.img" || die "cannot create $O/install/disk.img"
+        set -- -drive if=none,id=instdisk,format=raw,file="$O/install/disk.img" -device ide-hd,drive=instdisk "$@"
+        echo "== --install: target disk $O/install/disk.img ($(du -h --apparent-size "$O/install/disk.img" | cut -f1)); the installer asks on this terminal" >&2
+    fi
     [ -z "$oem" ] || set -- -smbios "type=11,value=$oem" "$@"
 else
     if [ -n "$firmware" ]; then

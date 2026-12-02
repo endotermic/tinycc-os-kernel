@@ -389,6 +389,19 @@ static int valid_hash(const char *h)
     return !strncmp(h, "$6$", 3) && strlen(h) > 20 && !strpbrk(h, ":\n ");
 }
 
+/* a hash of one of the live image's published passwords (or of an empty one): crypt() with
+ * the hash's own salt gives the hash again */
+static int published_hash(const char *h)
+{
+    static const char *pw[] = { "", "lovelace", "hopper", "ritchie", NULL };
+    for (int i = 0; pw[i]; i++) {
+        const char *c = crypt(pw[i], h);
+        if (c && !strcmp(c, h))
+            return 1;
+    }
+    return 0;
+}
+
 /* a password asked twice and hashed: crypt SHA-512 with 16 random salt characters */
 static void ask_password(const char *who, char *hash, size_t len)
 {
@@ -916,6 +929,8 @@ int main(int argc, char **argv)
         if (marker_value("default", a, sizeof a)) opt_default = atoi(a);
         if (!valid_login(opt_user) || !valid_hash(root_hash) || !valid_hash(user_hash))
             die("--auto: the marker's user or hashes are not valid");
+        if (published_hash(root_hash) || published_hash(user_hash))
+            die("--auto: a password of the marker is empty or one of the live image's published ones");
         step("automatic mode: disk %s (marked), user %s", k->name, opt_user);
     } else {
         if (!*opt_disk) {

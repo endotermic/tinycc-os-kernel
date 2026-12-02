@@ -68,6 +68,14 @@ case $user in root|tty|audio|video|input|daemon|bin|sys|nobody|ada|grace|dennis)
 for h in "$root_hash" "$user_hash"; do
     printf '%s' "$h" | grep -qE '^\$6\$[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{86}$' || die "accounts: a hash is not crypt SHA-512 (\$6\$salt\$...; openssl passwd -6)"
 done
+# none of the live image's published passwords (nor an empty one): the hash with its own salt
+need_reset; need_tool openssl; need_done
+for h in "$root_hash" "$user_hash"; do
+    salt=$(echo "$h" | cut -d'$' -f3)
+    for pw in '' lovelace hopper ritchie; do
+        [ "$(printf '%s' "$pw" | openssl passwd -6 -salt "$salt" -stdin)" != "$h" ] || die "accounts: a password is empty or one of the live image's published ones"
+    done
+done
 
 work=$(mktemp -d "$BUILD/write-disk.XXXXXX")
 cleanup() { [ -z "$work" ] || { chmod -R u+w "$work" 2>/dev/null; rm -rf -- "$work"; }; }

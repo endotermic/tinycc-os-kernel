@@ -1,0 +1,134 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# tests/installer/run.sh: the guest installer's interactive mode and its refusals (installer
+# stage 4, docs/INSTALLER.md; tests/installer/disk-image.sh --writer guest covers the
+# automatic install and the installed system).  Boots out/<arch>/autarkeia-<arch>.iso in QEMU
+# with the installer's GRUB entry (the SMBIOS OEM string menu=install) and a sparse disk:
+#
+#  1. interactive: the questions answered on the serial console (the disk, its name typed to
+#     confirm, a login name, the root password and the user's password twice each, a host
+#     name), "install: done"; then from the host: the hashes in /etc/shadow match the typed
+#     passwords, the host name; the disk booted alone on SeaBIOS: a login with the password;
+#  2. refusals of the automatic mode (tcc.install=auto), each with its message and the disk
+#     not written (its first and last MiB unchanged): an unmarked disk, a marked disk smaller
+#     than 10 GiB, a marker without user_hash, a marker with a published password's hash.
+#
+#   tests/installer/run.sh [--arch x86_64|i386] [--only interactive|refusals]
+#
+# Logs and disks in build/<arch>/installer-test/; each QEMU run is capped (TIMEOUT, default
+# 600 s for an install, 120 s for a refusal) and at 2000 MB.  Exit status: failed checks.
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+. "$ROOT/scripts/lib.sh"
+ONLY=
+while [ $# -gt 0 ]; do
+    case $1 in
+        --arch) ARCH=$2; shift 2;; --arch=*) ARCH=${1#*=}; shift;;
+        --only) ONLY=$2; shift 2;;
+        -h|--help) sed -n '3,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+        *) die "unknown argument '$1' (see the header of $0)";;
+    esac
+done
+ARCH=${ARCH:-x86_64}
+case $ARCH in x86_64|i386) ;; *) die "--arch $ARCH: x86_64 or i386";; esac
+need_reset; need_qemu x86_64; need_tool openssl debugfs:e2fsprogs sfdisk:fdisk; need_done
+ISO=$OUT/$ARCH/autarkeia-$ARCH.iso; D=$BUILD/$ARCH/installer-test
+[ -f "$ISO" ] || die "no $ISO: ./build.sh --arch $ARCH --output iso first"
+mkdir -p "$D"; TMPDIR=${TMPDIR:-$BUILD/qemu-tmp}; mkdir -p "$TMPDIR"; export TMPDIR
+fails=0
+check() { if [ "$2" = ok ]; then echo "   ok    $1"; else echo "   FAIL  $1: $2"; fails=$((fails + 1)); fi; }
+scope=; ! systemd-run --user --scope -q true 2>/dev/null || scope="systemd-run --user --scope -q -E TMPDIR=$TMPDIR -p MemoryMax=2000M --"
+
+# start NAME DISK OEM [cdrom]: QEMU in the background, its serial console on $S, input via fd 3
+start() {
+    S=$D/$1.log; rm -f "$S" "$D/in.fifo"; mkfifo "$D/in.fifo"
+    if [ -n "$3" ]; then set -- "$@" -drive file="$ISO",media=cdrom,readonly=on -boot d -smbios "type=11,value=$3"; fi
+    disk=$2; shift 3
+    $scope timeout "${TIMEOUT:-600}" qemu-system-x86_64 -machine pc,accel=kvm:tcg -m 1024 -smp 2 \
+        -display none -monitor none -serial stdio -no-reboot ${NET:--net none} \
+        -drive file="$disk",format=raw "$@" < "$D/in.fifo" > "$S" 2>&1 &
+    qpid=$!; exec 3>"$D/in.fifo"
+}
+wait_text() { # TEXT SECONDS
+    i=0; while [ $i -lt $(($2 * 2)) ]; do grep -aqF -- "$1" "$S" 2>/dev/null && return 0; kill -0 $qpid 2>/dev/null || break; sleep 0.5; i=$((i + 1)); done
+    grep -aqF -- "$1" "$S" 2>/dev/null
+}
+send() { sleep 0.5; printf '%s\n' "$1" >&3; }
+stop() { # SECONDS to wait for QEMU to end by itself
+    i=0; while kill -0 $qpid 2>/dev/null && [ $i -lt $(($1 * 2)) ]; do sleep 0.5; i=$((i + 1)); done
+    kill $qpid 2>/dev/null; wait $qpid 2>/dev/null; exec 3>&-; rm -f "$D/in.fifo"
+    tr -d '\r' < "$S" | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' > "$S.txt"
+}
+ends() { { dd if="$1" bs=1M count=1 status=none; dd if="$1" bs=1M skip=$(( $(stat -c %s "$1") / 1048576 - 1 )) status=none; } | sha256sum | cut -c1-16; }
+
+# ---- 1. interactive ------------------------------------------------------------------------
+if [ "$ONLY" != refusals ]; then
+    msg "installer-test $ARCH: interactive install"
+    rp="root-$(head -c 6 /dev/urandom | base64 | tr -dc a-zA-Z0-9)"; up="user-$(head -c 6 /dev/urandom | base64 | tr -dc a-zA-Z0-9)"
+    rm -f "$D/disk.img"; truncate -s 12G "$D/disk.img"
+    start interactive "$D/disk.img" "menu=install console=ttyS0"
+    ok=1
+    wait_text "Install onto which disk" 120 && send sda || ok=
+    [ -z "$ok" ] || { wait_text "Type the disk's name" 20 && send sda; } || ok=
+    [ -z "$ok" ] || { wait_text "Your login name:" 20 && send tester2; } || ok=
+    [ -z "$ok" ] || { wait_text "New root password:" 20 && send "$rp" && wait_text "New root password again:" 20 && send "$rp"; } || ok=
+    [ -z "$ok" ] || { wait_text "Password for tester2:" 20 && send "$up" && wait_text "Password for tester2 again:" 20 && send "$up"; } || ok=
+    [ -z "$ok" ] || { wait_text "Host name [autarkeia]:" 20 && send box1; } || ok=
+    check "the questions were asked in order" "$([ -n "$ok" ] && echo ok || echo "stopped (log $S.txt)")"
+    [ -z "$ok" ] || wait_text "install: done" 600
+    sleep 2; stop 0
+    check "interactive install: install: done" "$(grep -aq '^install: done' "$S.txt" && echo ok || echo "no (log $S.txt)")"
+    check "no password echoed on the console" "$(grep -aqF -e "$rp" -e "$up" "$S.txt" && echo "a password is in the log" || echo ok)"
+    if grep -aq '^install: done' "$S.txt"; then
+        off=$(( $(sfdisk -d "$D/disk.img" | awk -F'[=,]' '/name="autarkeia"/ { gsub(/ /, "", $2); print $2 }') * 512 ))
+        I="$D/disk.img?offset=$off"
+        debugfs -R "cat /etc/shadow" "$I" 2>/dev/null > "$D/shadow"
+        for who in root:$rp tester2:$up; do
+            n=${who%%:*} pw=${who#*:}
+            h=$(sed -n "s/^$n:\([^:]*\):.*/\1/p" "$D/shadow"); salt=$(echo "$h" | cut -d'$' -f3)
+            check "shadow: $n's hash is of the typed password" "$([ -n "$h" ] && [ "$(printf '%s' "$pw" | openssl passwd -6 -salt "$salt" -stdin)" = "$h" ] && echo ok || echo "no")"
+        done
+        rm -f "$D/shadow"
+        check "host name box1" "$([ "$(debugfs -R 'cat /etc/hostname' "$I" 2>/dev/null)" = box1 ] && echo ok || echo no)"
+        msg "installer-test $ARCH: the installed disk alone on SeaBIOS: a login"
+        # GRUB's default entry (the graphical login: the screen is the primary console): the
+        # serial port has its own login; with the network, autarkeia-sync as root
+        NET="-nic user,model=e1000" start installed "$D/disk.img" ""
+        npatch=$(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$ROOT/patches/tinycc/series" | wc -l)
+        if wait_text "login:" 120; then
+            send tester2; wait_text "Password:" 10; send "$up"; send 'echo IN-$(id -un)-$(hostname)'
+            wait_text "IN-tester2-box1" 20
+            send su; wait_text "Password:" 10; send "$rp"; send 'echo ROOT-$(id -un)'; wait_text "ROOT-root" 10
+            send 'autarkeia-sync --no-pull tinycc; echo SYNC-DONE-$?'; wait_text "SYNC-DONE-" 600
+        fi
+        send poweroff; wait_text "remounted read-only" 30; stop 15
+        check "installed disk: a login on the serial port as tester2" "$(grep -aq 'IN-tester2-box1' "$S.txt" && echo ok || echo "no (log $S.txt)")"
+        check "installed disk: su with the root password" "$(grep -aq 'ROOT-root' "$S.txt" && echo ok || echo no)"
+        check "autarkeia-sync: src/tinycc with the $npatch patches" "$(grep -aq "src/tinycc on branch patched, $npatch patches" "$S.txt" && grep -aq 'SYNC-DONE-0' "$S.txt" && echo ok || echo "no (log $S.txt)")"
+    fi
+fi
+
+# ---- 2. refusals ---------------------------------------------------------------------------
+refusal() { # NAME SIZE MARKER-FILE|"" EXPECTED-TEXT
+    rm -f "$D/r.img"; truncate -s "$2" "$D/r.img"
+    [ -z "$3" ] || dd if="$3" of="$D/r.img" conv=notrunc status=none
+    before=$(ends "$D/r.img")
+    TIMEOUT=${RTIMEOUT:-120} start "refuse-$1" "$D/r.img" "menu=install tcc.install=auto console=ttyS0"
+    wait_text "install: finished with status" 120; stop 5
+    check "refused: $1" "$(grep -aqF -- "$4" "$S.txt" && grep -aq 'install: finished with status 1' "$S.txt" && echo ok || echo "no '$4' (log $S.txt)")"
+    check "refused: $1: the disk not written" "$([ "$(ends "$D/r.img")" = "$before" ] && echo ok || echo "it changed")"
+    rm -f "$D/r.img"
+}
+if [ "$ONLY" != interactive ]; then
+    msg "installer-test $ARCH: refusals of the automatic mode"
+    good=$(printf 'good-pass-1' | openssl passwd -6 -stdin)
+    printf 'TCC-INSTALL-DISK\nroot_hash=%s\nuser=tester\nuser_hash=%s\n' "$good" "$good" > "$D/m-good"
+    printf 'TCC-INSTALL-DISK\nroot_hash=%s\nuser=tester\n' "$good" > "$D/m-nouser"
+    printf 'TCC-INSTALL-DISK\nroot_hash=%s\nuser=tester\nuser_hash=%s\n' "$good" "$(printf lovelace | openssl passwd -6 -stdin)" > "$D/m-published"
+    refusal "an unmarked disk"            12G ""                "no disk marked TCC-INSTALL-DISK"
+    refusal "a marked disk under 10 GiB"  3G  "$D/m-good"       "no disk marked TCC-INSTALL-DISK"
+    refusal "a marker without user_hash"  12G "$D/m-nouser"     "lacks root_hash, user or user_hash"
+    refusal "a published password's hash" 12G "$D/m-published" "one of the live image's published ones"
+    rm -f "$D"/m-*
+fi
+[ $fails = 0 ] && msg "installer-test $ARCH: all checks passed" || msg "installer-test $ARCH: $fails checks failed"
+exit $fails
