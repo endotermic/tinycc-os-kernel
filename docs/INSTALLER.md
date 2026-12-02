@@ -252,6 +252,28 @@ Options: `--disk NAME`, `--yes`, `--swap SIZE`, `--hostname NAME`, `--user NAME`
 `--no-selfhost`, `--no-firmware`, `--auto`, `--list`, `-h`.  Passwords are only ever asked on
 the terminal or read as hashes from the marked disk; there is no password option.
 
+Status 2026-12-02: **the installer works in its automatic mode** (`userland/installer.c`,
+`/usr/sbin/autarkeia-install` in the busybox image).  It finds the payload on
+`/run/boot-medium` (or mounts each CD and disk as iso9660 or vfat), checks the GRUB pieces'
+SHA256SUMS, lists the disks of `/sys/block` (refusing the medium's, one with a mounted
+partition, one too small), writes GPT itself (protective MBR, both headers and tables, CRC32;
+`sfdisk --verify` and `sgdisk -v` find no problems), re-reads the partitions (BLKRRPART, the
+nodes found through `/sys/block/<disk>/<part>/partition`, so `sda4` and `nvme0n1p4` alike),
+formats with busybox's mkfs.vfat and mkswap and e2fsprogs' mke2fs, unpacks the images with
+cpio as root, clones the bundle with the new system's git in a chroot (with `/dev` and `/proc`
+mounted there), fills the same templates as boot/write-disk.sh (on the ISO as
+`/install/templates`), writes the ESP, the MBR boot code and core.img, and verifies.  The ISO
+has the entry "Install Autarkeia OS to a hard disk" (`--id install`; `tcc.install`: /init runs
+the installer on the console, then the live shell; `tcc.install=auto`: the marked disk, then
+power off; the SMBIOS OEM string `menu=install ARGS` selects it).
+`tests/installer/disk-image.sh --writer guest` installs from the ISO in QEMU onto a marked blank
+12 GiB disk (the test accounts' hashes and the options in the marker sector) and then runs the
+same 36 checks as for install.sh's image: all pass on x86_64 and i386; devices-test still passes.
+Not done yet in stage 4: the interactive mode is untested (the same code after the questions;
+the questions themselves need a terminal test), the refusal tests of "Tests", `run.sh
+--install`, the component sources as git repositories under `/usr/src/autarkeia/src`
+(step 9), and `autarkeia-sync`.
+
 ## The host side: `install.sh --mode disk`
 
 A third mode next to `raw` and `files`, for a drive attached to the host (USB-SATA adapter,

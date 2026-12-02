@@ -86,12 +86,18 @@ fi
 # The same string may carry, space-separated, "menu=selfhost" (run.sh --iso --selfhost: boot
 # the self-hosting entry) and extra kernel parameters after it (tcc.selfhost=auto).
 set selfhost_args=""
+set install_args=""
 if smbios --type 11 --get-string 4 --set oem; then
     regexp --set 1:gfxpayload '(^| )gfxpayload=([^ ]*)' "$oem"
     regexp --set 2:gfxpayload '(^| )gfxpayload=([^ ]*)' "$oem"
     if regexp --set 1:selfhost_args '(^| )menu=selfhost ?(.*)$' "$oem"; then
         regexp --set 2:selfhost_args '(^| )menu=selfhost ?(.*)$' "$oem"
         set default=5
+    fi
+    # "menu=install ARGS": the installer's entry (tests/installer/run.sh: tcc.install=auto)
+    if regexp --set 1:install_args '(^| )menu=install ?(.*)$' "$oem"; then
+        regexp --set 2:install_args '(^| )menu=install ?(.*)$' "$oem"
+        set default=install
     fi
 fi
 
@@ -113,6 +119,10 @@ menuentry "text console: Linux, busybox and tcc (screen + serial; startx opens t
 }
 menuentry "the same, serial console first (QEMU -nographic, headless machines)" {
     linux /boot/bzImage console=tty0 console=ttyS0 rootfstype=ramfs
+    initrd /boot/initramfs.cpio.gz
+}
+menuentry "Install Autarkeia OS to a hard disk (text mode: choose the disk, set your accounts)" --id install {
+    linux /boot/bzImage console=ttyS0 console=tty0 rootfstype=ramfs tcc.install $install_args
     initrd /boot/initramfs.cpio.gz
 }
 menuentry "smoke test: libc-free init, prints a banner and reboots" {
@@ -137,8 +147,10 @@ sed -i -E 's#^(    linux /boot/bzImage .*)$#    echo "Loading Linux and the syst
 # installed system (boot/install-grub.sh: mbr.bin, core.img, BOOTX64.EFI, BOOTIA32.EFI, the
 # modules, SHA256SUMS) and the project repository as a git bundle (HEAD, every branch and tag), the
 # self-hosting tree's /usr/src/autarkeia
-mkdir -p "$R/install"
+mkdir -p "$R/install/templates"
 sh "$ROOT/boot/install-grub.sh" "$R/install/grub"
+# the system files' templates, the same for the guest installer and install.sh --mode disk
+cp "$ROOT"/boot/install/*.in "$ROOT/boot/install/README" "$R/install/templates/"
 git -C "$ROOT" bundle create -q "$R/install/repo.bundle" HEAD --branches --tags >/dev/null 2>&1 \
     || die "git bundle of $ROOT failed"
 echo "   install: GRUB pieces, repo.bundle $(ls -l "$R/install/repo.bundle" | awk '{print $5}') bytes ($(git -C "$ROOT" describe --always --dirty))"

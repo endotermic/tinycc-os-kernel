@@ -911,6 +911,21 @@ int main(void)
         printf("*** devices-test finished with status %d, shutting down\n", rc);
         power_off();
     }
+    /* tcc.install (the ISO's "Install Autarkeia OS to a hard disk"): the installer on this
+     * console (as root, text mode), then the usual shell; tcc.install=auto (the installer
+     * test): the unattended install onto the disk marked TCC-INSTALL-DISK, then power off */
+    if (!installed && (p = strstr(s, "tcc.install")) && (p == s || p[-1] == ' ')) {
+        int rc;
+        char *au = strstr(s, "tcc.install=auto");
+        if (au && (au == s || au[-1] == ' ')) {
+            rc = runl("/usr/sbin/autarkeia-install", "--auto", NULL);
+            printf("*** install: finished with status %d, shutting down\n", rc);
+            power_off();
+        }
+        printf("*** tcc.install: the hard disk installer (autarkeia-install; Ctrl-C leaves it, nothing is written before you type the disk's name)\n");
+        wait_for(spawn_on_tty(NULL, (char *[]){ "cttyhack", "/usr/sbin/autarkeia-install", NULL }, 0));
+        printf("*** installer finished; this is the live system's shell (reboot to start the installed system)\n");
+    }
     /* tcc.startx[=URL] (run.sh --startx, APPEND=tcc.startx=URL): the graphical mode from the
      * start: startx (the X server on the screen and links -g on it, userland/startx.c),
      * detached, its messages on this console; the shell below is there as usual */

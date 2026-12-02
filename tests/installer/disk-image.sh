@@ -13,18 +13,23 @@
 # QEMU killed in the middle of a 200 MB write; the next boot replays the journal, comes up, logs
 # in, the file intact, and the disk is clean at the end.
 #
-#   tests/installer/disk-image.sh [--arch x86_64|i386] [--size SIZE] [--swap SIZE]
+#   tests/installer/disk-image.sh [--arch x86_64|i386] [--size SIZE] [--swap SIZE] [--writer host|guest]
+#
+# --writer guest (stage 4): the image is written by the guest installer instead: a blank disk
+# marked TCC-INSTALL-DISK with the hashes, the ISO booted with tcc.install=auto (the installer's
+# GRUB entry chosen by the SMBIOS OEM string); then the same checks.
 #
 # The image is build/<arch>/disk-test/disk.img (default 12G, sparse; QEMU runs it with
 # snapshot=on for the first two boots, writable for the stage-3 sessions); TIMEOUT (default 90 s) caps each boot, the QEMU process is capped at 1500 MB.
 # Exit status: the number of failed checks.
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 . "$ROOT/scripts/lib.sh"
-SIZE=12G SWAP=512M
+SIZE=12G SWAP=512M WRITER=host
 while [ $# -gt 0 ]; do
     case $1 in
         --arch) ARCH=$2; shift 2;; --arch=*) ARCH=${1#*=}; shift;;
         --size) SIZE=$2; shift 2;; --swap) SWAP=$2; shift 2;;
+        --writer) WRITER=$2; shift 2;; --writer=*) WRITER=${1#*=}; shift;;
         -h|--help) sed -n '3,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
         *) die "unknown argument '$1' (see the header of $0)";;
     esac
@@ -45,10 +50,30 @@ umask 077
   echo "root_hash=$(printf '%s' "$rp" | openssl passwd -6 -stdin)"
   echo "user_hash=$(printf '%s' "$up" | openssl passwd -6 -stdin)"; } > "$D/accounts"
 umask 022
-msg "disk-test: $ARCH, install.sh --mode disk --image $D/disk.img --size $SIZE --swap $SWAP"
-"$ROOT/install.sh" --iso "$ISO" --mode disk --image "$D/disk.img" --size "$SIZE" --swap "$SWAP" \
-    --accounts "$D/accounts" --default 3 --yes 2>&1 | sed 's/^/ /' || true
-[ -f "$D/disk.img" ] || die "install.sh wrote no image"
+case $WRITER in host|guest) ;; *) die "--writer $WRITER: host or guest";; esac
+if [ $WRITER = host ]; then
+    msg "disk-test: $ARCH, install.sh --mode disk --image $D/disk.img --size $SIZE --swap $SWAP"
+    "$ROOT/install.sh" --iso "$ISO" --mode disk --image "$D/disk.img" --size "$SIZE" --swap "$SWAP" \
+        --accounts "$D/accounts" --default 3 --yes 2>&1 | sed 's/^/ /' || true
+    [ -f "$D/disk.img" ] || die "install.sh wrote no image"
+else
+    # the guest installer: a blank disk whose first sector is the marker with the test
+    # accounts' hashes and the options; the ISO booted with the installer's entry in its
+    # automatic mode (SMBIOS OEM string, as run.sh does for menu=selfhost); it powers off
+    msg "disk-test: $ARCH, the guest installer: the ISO booted with tcc.install=auto, a marked blank $SIZE disk"
+    rm -f "$D/disk.img"; truncate -s "$SIZE" "$D/disk.img"
+    { printf 'TCC-INSTALL-DISK\n'; sed 's/$//' "$D/accounts"; printf 'swap=%s\ndefault=3\nhostname=autarkeia\n' "$(( $(numfmt --from=iec "$SWAP") / 1048576 ))"; } > "$D/marker"
+    [ "$(stat -c %s "$D/marker")" -le 510 ] || die "the marker is longer than a sector"
+    dd if="$D/marker" of="$D/disk.img" conv=notrunc status=none
+    LOG=$D/install-guest.log; rm -f "$LOG"
+    scope=; ! systemd-run --user --scope -q true 2>/dev/null || scope="systemd-run --user --scope -q -E TMPDIR=$TMPDIR -p MemoryMax=2000M --"
+    $scope timeout "${INSTALL_TIMEOUT:-600}" qemu-system-x86_64 -machine pc,accel=kvm:tcg -m 1024 -smp 2 \
+        -display none -monitor none -serial file:"$LOG" -no-reboot -net none \
+        -drive file="$ISO",media=cdrom,readonly=on -drive file="$D/disk.img",format=raw -boot d \
+        -smbios type=11,value="menu=install tcc.install=auto console=ttyS0" >/dev/null 2>&1
+    tr -d '\r' < "$LOG" | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' | grep -a '^install: \|^\*\*\* install:' | sed 's/^/   /'
+    check "guest installer: install: done" "$(grep -aq '^install: done' "$LOG" && echo ok || echo "no (log $LOG)")"
+fi
 
 msg "disk-test: the root file system"
 off=$(( $(sfdisk -d "$D/disk.img" | awk -F'[=,]' '/name="autarkeia"/ { gsub(/ /, "", $2); print $2 }') * 512 ))
