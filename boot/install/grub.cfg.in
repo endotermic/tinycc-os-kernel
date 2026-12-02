@@ -7,21 +7,21 @@ insmod all_video
 set gfxpayload=auto
 menuentry "Autarkeia OS: graphical login" {
     echo "Loading Linux ..."
-    linux /boot/bzImage root=PARTUUID=@ROOT_PARTUUID@ rootfstype=ext4 ro rootwait init=/init console=ttyS0 console=tty0 tcc.xdm
+    linux @KERNEL@ root=PARTUUID=@ROOT_PARTUUID@ rootfstype=ext4 ro rootwait init=/init console=ttyS0 console=tty0 tcc.xdm
 }
 menuentry "Autarkeia OS: graphical mode without a login" {
     echo "Loading Linux ..."
-    linux /boot/bzImage root=PARTUUID=@ROOT_PARTUUID@ rootfstype=ext4 ro rootwait init=/init console=ttyS0 console=tty0 tcc.startx
+    linux @KERNEL@ root=PARTUUID=@ROOT_PARTUUID@ rootfstype=ext4 ro rootwait init=/init console=ttyS0 console=tty0 tcc.startx
 }
 menuentry "Autarkeia OS: text console" {
     echo "Loading Linux ..."
-    linux /boot/bzImage root=PARTUUID=@ROOT_PARTUUID@ rootfstype=ext4 ro rootwait init=/init console=ttyS0 console=tty0
+    linux @KERNEL@ root=PARTUUID=@ROOT_PARTUUID@ rootfstype=ext4 ro rootwait init=/init console=ttyS0 console=tty0
 }
 menuentry "Autarkeia OS: text console, serial first" {
     echo "Loading Linux ..."
-    linux /boot/bzImage root=PARTUUID=@ROOT_PARTUUID@ rootfstype=ext4 ro rootwait init=/init console=tty0 console=ttyS0
+    linux @KERNEL@ root=PARTUUID=@ROOT_PARTUUID@ rootfstype=ext4 ro rootwait init=/init console=tty0 console=ttyS0
 }
 menuentry "Autarkeia OS: the previous kernel (kept by an upgrade or autarkeia-install --kernel), text console" {
     echo "Loading the previous Linux ..."
-    linux /boot/bzImage.prev root=PARTUUID=@ROOT_PARTUUID@ rootfstype=ext4 ro rootwait init=/init console=ttyS0 console=tty0
+    linux @KERNEL@.prev root=PARTUUID=@ROOT_PARTUUID@ rootfstype=ext4 ro rootwait init=/init console=ttyS0 console=tty0
 }

@@ -13,4 +13,5 @@ Every @NAME@ is replaced; a line that is only @NAME@ is dropped when NAME is emp
 Values: ROOT_PARTUUID ESP_PARTUUID SWAP_LINE (the whole fstab line of the swap partition, or
 empty) DEFAULT (the default menu entry, 0-3) HOSTNAME USER USER_UID ROOT_HASH USER_HASH (crypt
 SHA-512 "$6$" hashes) DAYS (the date in days since 1970, for shadow) DATE VERSION DISK_GUID
-COMMIT WRITER.
+COMMIT WRITER KERNEL (the kernel's path on the ESP: /boot/bzImage, or /EFI/autarkeia/bzImage
+on an ESP shared with another system) LAYOUT (whole-disk or alongside).

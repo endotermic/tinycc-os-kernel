@@ -332,6 +332,42 @@ All pass on x86_64.  (OVMF on this host hangs at power-on about one run in three
 any CPU count or serial backend; the test starts such a run again when no "BdsDxe" line comes
 within 45 s.)
 
+Status 2026-12-02, **stage 6 (next to another system): built and tested in QEMU** — before
+stages 1-5 were used on real hardware, which the plan below asks for first; treat it as
+untried on real machines.  `autarkeia-install --alongside [--partition N]`:
+
+- **UEFI only**, with the firmware's runtime services: the other system's boot code (the MBR,
+  core.img's gap, `EFI/BOOT`) is never touched, so our system starts through its own firmware
+  boot entry.  Booted by BIOS, or as an i386 kernel on 64-bit UEFI (no runtime services, no
+  efivarfs), it refuses before writing anything.
+- **The disk's own GPT** is read and checked (signature, header and table CRC32) and kept: the
+  new root (and `--swap`) partition goes into the largest free MiB-aligned stretch, or
+  `--partition N` is reformatted as the root; the new entries go into empty slots and both
+  copies of the table are written again with new CRCs (`sfdisk --verify` clean).  The kernel
+  re-reads the table, or, when another partition of the disk is in use, gets the new ones with
+  BLKPG_ADD_PARTITION.
+- **The ESP is shared**: found by its type GUID (its name is the other system's), at least 48 MiB
+  free; ours is all under `EFI/autarkeia`: `grubx64.efi` / `grubia32.efi` (made by
+  boot/install-grub.sh with an embedded config that searches for `/EFI/autarkeia/installed` and
+  reads `EFI/autarkeia/grub/grub.cfg`), the modules in `EFI/autarkeia/grub`, the kernel as
+  `EFI/autarkeia/bzImage` (the templates' `@KERNEL@`).  Then `Boot####` "Autarkeia OS" for
+  `\EFI\autarkeia\grubx64.efi`, first in BootOrder, the other system's entries after it.
+- `/etc/autarkeia-installed` records `layout=alongside`; `--upgrade` and `--kernel` read it and
+  keep to `EFI/autarkeia` (no `EFI/BOOT`, no MBR code, no core.img), and find the shared ESP by
+  its type.
+- The automatic mode takes a disk with another system when its ESP holds `TCC-INSTALL-HERE`
+  (the marker's lines; removed after the install), so a test never needs the disk's first sector.
+
+`tests/installer/run.sh --only alongside` makes such a disk (an ESP named "EFI system
+partition" with the other system's `EFI/BOOT/BOOTX64.EFI` and `EFI/otheros/loader.efi`, a 2 GiB
+ext4 partition of its data, free space) and checks on OVMF: the install next to it; the other
+partition and the MBR's boot code byte for byte the same; the other system's ESP files the
+same; ours in `EFI/autarkeia`; the marker gone; the GPT valid with three partitions; the boot
+through our entry and a login; then the ISO's upgrade (on SeaBIOS: on OVMF our entry, first in
+BootOrder, starts the installed system rather than the CD, as a real machine would without its
+boot menu), the other system's files still the same, and a login.  Not covered: shrinking
+another system's partition to make room (its own tools do that), and a BIOS machine.
+
 ## The host side: `install.sh --mode disk`
 
 A third mode next to `raw` and `files`, for a drive attached to the host (USB-SATA adapter,

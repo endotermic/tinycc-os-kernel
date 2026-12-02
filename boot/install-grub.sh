@@ -14,6 +14,10 @@
 #   modules/<platform>/  the modules and lists normal loads later: the ESP's boot/grub/<platform>
 #   early.cfg      the embedded configuration of all three: the ESP is the partition that has
 #                  /autarkeia/installed, its boot/grub/grub.cfg the menu
+#   grubx64.efi, grubia32.efi  the same EFI images for an ESP shared with another system
+#                  (installer stage 6): everything of ours under EFI/autarkeia, so their
+#                  embedded early-alongside.cfg looks for /EFI/autarkeia/installed and reads
+#                  EFI/autarkeia/grub/grub.cfg; started by our own firmware boot entry
 #   SHA256SUMS     of all of them
 # No grub-bios-setup and no grub-install: those resolve the host's own disks.  The fields that
 # grub-bios-setup patches are patched here (the layout puts partition 1 at LBA 2048 on every
@@ -37,9 +41,15 @@ CFG
 MODS="part_gpt part_msdos fat search search_fs_file configfile normal echo"
 grub-mkimage -O i386-pc -c "$D/early.cfg" -p /boot/grub -o "$D/core.img" biosdisk $MODS
 grub-mkimage -O x86_64-efi -c "$D/early.cfg" -p /boot/grub -o "$D/BOOTX64.EFI" $MODS
+cat > "$D/early-alongside.cfg" <<'CFG'
+search --no-floppy --file --set=root /EFI/autarkeia/installed
+set prefix=($root)/EFI/autarkeia/grub
+CFG
+grub-mkimage -O x86_64-efi -c "$D/early-alongside.cfg" -p /EFI/autarkeia/grub -o "$D/grubx64.efi" $MODS
 platforms="i386-pc x86_64-efi"
 if [ -d /usr/lib/grub/i386-efi ]; then
     grub-mkimage -O i386-efi -c "$D/early.cfg" -p /boot/grub -o "$D/BOOTIA32.EFI" $MODS
+    grub-mkimage -O i386-efi -c "$D/early-alongside.cfg" -p /EFI/autarkeia/grub -o "$D/grubia32.efi" $MODS
     platforms="$platforms i386-efi"
 else
     echo "   no /usr/lib/grub/i386-efi (grub-efi-ia32-bin): no BOOTIA32.EFI, 32-bit UEFI machines cannot boot the disk" >&2

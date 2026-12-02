@@ -166,6 +166,7 @@ fill() { # fill TEMPLATE: the template with every @NAME@ replaced; lines that we
         -e "s|@HOSTNAME@|$hostname|g; s|@USER@|$user|g; s|@USER_UID@|1000|g; s|@DAYS@|$(( $(date +%s) / 86400 ))|g" \
         -e "s|@ROOT_HASH@|$root_hash|g; s|@USER_HASH@|$user_hash|g; s|@DATE@|$(date -u +%Y-%m-%dT%H:%M:%SZ)|g" \
         -e "s|@VERSION@|$version|g; s|@DISK_GUID@|$disk_guid|g; s|@COMMIT@|$commit|g; s|@WRITER@|$writer|g" \
+        -e "s|@KERNEL@|/boot/bzImage|g; s|@LAYOUT@|whole-disk|g" \
         "$ROOT/boot/install/$1"
 }
 writer="install.sh --mode disk ($(basename "$iso"))"

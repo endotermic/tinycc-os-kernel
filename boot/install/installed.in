@@ -4,3 +4,4 @@ commit=@COMMIT@
 disk_guid=@DISK_GUID@
 root_partuuid=@ROOT_PARTUUID@
 writer=@WRITER@
+layout=@LAYOUT@

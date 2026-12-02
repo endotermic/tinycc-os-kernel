@@ -34,6 +34,11 @@
  *            /etc/passwd, shadow, group, hostname, fstab, /home, /root, /usr/src/autarkeia stay
  *   --kernel FILE  a self-built kernel (build-kernel's) onto the running installed system's
  *            ESP, the running one kept as /boot/bzImage.prev (GRUB's last entry)
+ *   --alongside [--partition N]  next to another system on a GPT disk (UEFI only): into the
+ *            largest free stretch, or partition N reformatted; the disk's ESP shared (our files
+ *            in EFI/autarkeia, our own firmware boot entry first); the MBR, EFI/BOOT and the
+ *            other partitions are not touched.  --auto finds such a disk by TCC-INSTALL-HERE
+ *            (the marker's lines) on its ESP, which is removed after the install
  *   --no-nvram  no UEFI boot entry (by default, booted on UEFI: Boot#### "Autarkeia OS" for the
  *            ESP's \EFI\BOOT image, first in BootOrder)
  *   --auto   the unattended test mode (tcc.install=auto): the one disk marked TCC-INSTALL-DISK,
@@ -61,6 +66,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/sysinfo.h>
+#include <sys/statvfs.h>
 /* BLKRRPART of <linux/fs.h>: the guest's tcc has musl's headers, not the kernel's */
 #define BLKRRPART _IO(0x12, 95)
 
@@ -72,6 +78,7 @@
 static char medium[256] = MEDIUM;
 static int opt_auto, opt_yes, opt_selfhost = 1, opt_firmware = 1, opt_default = 0, opt_list, opt_nvram = 1, opt_upgrade;
 static char opt_kernel[256];
+static int opt_alongside, opt_partition, layout_alongside;
 static long opt_swap = -1;          /* MiB; -1: the default, min(RAM, 2 GiB) */
 static char opt_disk[64], opt_user[40], opt_hostname[64] = "autarkeia";
 static char root_hash[160], user_hash[160];
@@ -637,24 +644,29 @@ static int efi_write(const char *name, const unsigned char *data, int len)
 /* Boot#### "Autarkeia OS" for the ESP (partition PARTN, at FIRST, SECTORS long, GPT GUID UB),
  * first in BootOrder; the firmware's other entries stay.  An entry of ours from an earlier
  * install on this partition is reused. */
-static void efi_boot_entry(int partn, uint64_t first, uint64_t nsect, const unsigned char *ub)
+static int efi_boot_entry(int partn, uint64_t first, uint64_t nsect, const unsigned char *ub, const char *dir)
 {
     static const char desc[] = "Autarkeia OS";
     unsigned char opt[512], cur[512], order[512];
-    char bits[8], path[40], name[16];
+    char bits[8], path[80], name[16];
     int n = 0, fplen, num = -1, olen, i;
     if (!exists("/sys/firmware/efi")) {
         step("BIOS boot (no UEFI): no firmware boot entry needed");
-        return;
+        return -1;
     }
     mkdir(EFIVARS, 0755);
     if (!exists(EFIVARS "/BootOrder-" GLOBAL_GUID) && mount("efivarfs", EFIVARS, "efivarfs", 0, NULL) != 0 && errno != EBUSY) {
         step("UEFI: cannot mount efivarfs (%s): no firmware boot entry; the disk boots by the removable path", strerror(errno));
-        return;
+        return -1;
     }
     /* the firmware's word size picks the image: 32-bit UEFI starts BOOTIA32.EFI */
     first_line("/sys/firmware/efi/fw_platform_size", bits, sizeof bits);
-    snprintf(path, sizeof path, "\\EFI\\BOOT\\%s", strcmp(bits, "32") ? "BOOTX64.EFI" : "BOOTIA32.EFI");
+    /* DIR: NULL the removable path \EFI\BOOT, else our own directory (an ESP shared with another
+     * system: \EFI\autarkeia\grubx64.efi) */
+    if (dir)
+        snprintf(path, sizeof path, "%s\\%s", dir, strcmp(bits, "32") ? "grubx64.efi" : "grubia32.efi");
+    else
+        snprintf(path, sizeof path, "\\EFI\\BOOT\\%s", strcmp(bits, "32") ? "BOOTX64.EFI" : "BOOTIA32.EFI");
     /* EFI_LOAD_OPTION: attributes (active), the device path's length, the description
      * (UTF-16, NUL), then the device path: hard drive (GPT partition), file path, end */
     put32(opt, 1);
@@ -697,12 +709,12 @@ static void efi_boot_entry(int partn, uint64_t first, uint64_t nsect, const unsi
     }
     if (num < 0) {
         step("UEFI: no free Boot#### number: no firmware boot entry");
-        return;
+        return -1;
     }
     snprintf(name, sizeof name, "Boot%04X", num);
     if (efi_write(name, opt, n)) {
         step("UEFI: writing %s failed (%s): the disk boots by the removable path", name, strerror(errno));
-        return;
+        return -1;
     }
     /* BootOrder: ours first, the others after it in their order */
     olen = efi_read("BootOrder", cur, sizeof cur);
@@ -713,9 +725,10 @@ static void efi_boot_entry(int partn, uint64_t first, uint64_t nsect, const unsi
             memcpy(order + n, cur + i, 2), n += 2;
     if (efi_write("BootOrder", order, n)) {
         step("UEFI: writing BootOrder failed (%s)", strerror(errno));
-        return;
+        return -1;
     }
     step("UEFI: firmware boot entry %s \"%s\" (%s on the ESP), first in BootOrder", name, desc, path);
+    return 0;
 }
 
 /* ---- the templates ------------------------------------------------------------------------ */
@@ -724,7 +737,7 @@ struct kv { const char *k; char v[256]; };
 static struct kv vals[] = {
     { "ROOT_PARTUUID" }, { "ESP_PARTUUID" }, { "SWAP_LINE" }, { "DEFAULT" }, { "HOSTNAME" }, { "USER" },
     { "USER_UID" }, { "ROOT_HASH" }, { "USER_HASH" }, { "DAYS" }, { "DATE" }, { "VERSION" }, { "DISK_GUID" },
-    { "COMMIT" }, { "WRITER" }, { NULL }
+    { "COMMIT" }, { "WRITER" }, { "KERNEL" }, { "LAYOUT" }, { NULL }
 };
 
 static void set(const char *k, const char *fmt, ...)
@@ -796,69 +809,15 @@ static int same(const char *a, const char *b)
     return runl("cmp", "-s", a, b, NULL) == 0;
 }
 
-static void install(struct disk *k)
+/* the new root on P_ROOT: formatted already; mounted on TARGET, the system copied, the template
+ * values set (ROOT/ESP/SWAP PARTUUIDs given), the accounts, the repository and the system
+ * files written.  It stays mounted; VER gets the release. */
+static void populate_root(const char *p_root, const char *root_uuid, const char *esp_uuid, const char *swap_uuid,
+                          const char *disk_guid, const char *kernel, const char *layout, char *ver, size_t verlen)
 {
-    char dev[80], p_esp[80], p_swap[80] = "", p_root[80], disk_guid[40], cmd[600], commit[64] = "?", ver[128] = "?";
-    uint64_t sectors = k->bytes / 512, esp = 256 * 2048, swap, root_first, root_last;
-    struct part pt[4];
-    int np = 0, fd, i;
-    struct sysinfo si;
+    char cmd[600], commit[64] = "?";
     char *s;
-
-    sysinfo(&si);
-    if (opt_swap < 0) {     /* min(RAM, 2 GiB) */
-        unsigned long long ram = (unsigned long long)si.totalram * si.mem_unit / MIB;
-        opt_swap = ram < 2048 ? (long)ram : 2048;
-    }
-    swap = (uint64_t)opt_swap * 2048;
-    snprintf(dev, sizeof dev, "/dev/%s", k->name);
-
-    /* partitions: 1 BIOS boot at LBA 2048, 2 the ESP, 3 swap (when any), then the root to a MiB
-     * boundary before the backup GPT */
-    pt[np++] = (struct part){ "21686148-6449-6E6F-744E-656564454649", "BIOS boot", 2048, 4095 };
-    pt[np++] = (struct part){ "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "EFI System", 4096, 4096 + esp - 1 };
-    root_first = 4096 + esp;
-    if (swap) {
-        pt[np++] = (struct part){ "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F", "swap", root_first, root_first + swap - 1 };
-        root_first += swap;
-    }
-    root_last = ((sectors - 34 - root_first) / 2048) * 2048 + root_first - 1;
-#ifdef __x86_64__
-    pt[np++] = (struct part){ "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709", "autarkeia", root_first, root_last };
-#else
-    pt[np++] = (struct part){ "44479540-F297-41B2-9AF7-D131D5F0458A", "autarkeia", root_first, root_last };
-#endif
-    for (i = 0; i < np; i++)
-        random_guid(pt[i].uuid, pt[i].ub);
-
-    step("partitioning %s: GPT, BIOS boot, ESP 256 MiB, swap %ld MiB, root %llu MiB",
-         dev, swap ? opt_swap : 0L, (unsigned long long)((root_last - root_first + 1) / 2048));
-    if ((fd = open(dev, O_RDWR)) < 0)
-        die("cannot open %s: %s", dev, strerror(errno));
-    {   /* the old signatures at both ends go (a backup GPT, RAID, file systems at the start) */
-        static unsigned char zero[1 << 20];
-        pwrite_all(fd, zero, sizeof zero, 0);
-        pwrite_all(fd, zero, sizeof zero, k->bytes - sizeof zero);
-    }
-    write_gpt(fd, sectors, pt, np, disk_guid);
-    for (i = 0; i < 20 && ioctl(fd, BLKRRPART) != 0; i++)
-        usleep(250000);
-    close(fd);
-    for (i = 0; i < 40 && (part_node(k->name, 2, p_esp, sizeof p_esp) || part_node(k->name, np, p_root, sizeof p_root)); i++)
-        usleep(250000);
-    if (part_node(k->name, 2, p_esp, sizeof p_esp) || part_node(k->name, np, p_root, sizeof p_root))
-        die("the new partitions of %s did not appear", dev);
-    if (swap && part_node(k->name, 3, p_swap, sizeof p_swap))
-        die("the swap partition of %s did not appear", dev);
-
-    step("formatting: %s FAT32 AUTARKEIA, %s%s%s ext4 autarkeia", p_esp, swap ? p_swap : "", swap ? " swap, " : "", p_root);
-    if (runl("mkfs.vfat", "-F", "32", "-n", "AUTARKEIA", p_esp, NULL))
-        die("mkfs.vfat %s failed", p_esp);
-    if (swap && runl("mkswap", "-L", "swap", p_swap, NULL))
-        die("mkswap %s failed", p_swap);
-    if (runl("mke2fs", "-q", "-t", "ext4", "-L", "autarkeia", p_root, NULL))
-        die("mke2fs %s failed", p_root);
-
+    int i;
     mkdir("/mnt", 0755);
     mkdir(TARGET, 0755);
     if (mount(p_root, TARGET, "ext4", 0, NULL))
@@ -882,14 +841,14 @@ static void install(struct disk *k)
         char *v = strstr(s, "\nVERSION=\"");
         if (v) {
             v += 10;
-            snprintf(ver, sizeof ver, "%.*s", (int)strcspn(v, "\""), v);
+            snprintf(ver, verlen, "%.*s", (int)strcspn(v, "\""), v);
         }
         free(s);
     }
-    set("ROOT_PARTUUID", "%s", pt[np - 1].uuid);
-    set("ESP_PARTUUID", "%s", pt[1].uuid);
-    if (swap)
-        set("SWAP_LINE", "PARTUUID=%s  none       swap  sw                          0 0", pt[2].uuid);
+    set("ROOT_PARTUUID", "%s", root_uuid);
+    set("ESP_PARTUUID", "%s", esp_uuid);
+    if (*swap_uuid)
+        set("SWAP_LINE", "PARTUUID=%s  none       swap  sw                          0 0", swap_uuid);
     else
         set("SWAP_LINE", "%s", "");
     set("DEFAULT", "%d", opt_default);
@@ -909,6 +868,8 @@ static void install(struct disk *k)
     set("VERSION", "%s", ver);
     set("DISK_GUID", "%s", disk_guid);
     set("WRITER", "autarkeia-install (the guest installer)");
+    set("KERNEL", "%s", kernel);
+    set("LAYOUT", "%s", layout);
 
     step("the accounts and the system files (root, %s; host name %s)", opt_user, opt_hostname);
     {   /* the user's home from the demo accounts' desktop skeleton; the demo accounts gone */
@@ -966,6 +927,378 @@ static void install(struct disk *k)
         snprintf(cmd, sizeof cmd, "%s\n", opt_hostname);
         write_file(TARGET "/etc/hostname", cmd, 0644);
     }
+}
+
+/* ---- next to another system (stage 6): the disk's own GPT ------------------------------------- */
+
+static uint32_t get32(const unsigned char *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint64_t get64(const unsigned char *p) { return get32(p) | (uint64_t)get32(p + 4) << 32; }
+
+struct gpt { unsigned char hdr[512]; unsigned char *ents; uint32_t nents, esize; uint64_t sectors, first, last, tbl; };
+
+/* the primary GPT, its header and table CRCs checked; 0 when there is a valid one */
+static int gpt_read(int fd, uint64_t sectors, struct gpt *g)
+{
+    unsigned char h[512];
+    uint32_t crc;
+    memset(g, 0, sizeof *g);
+    if (pread(fd, g->hdr, 512, 512) != 512 || memcmp(g->hdr, "EFI PART", 8) || get32(g->hdr + 12) != 92)
+        return -1;
+    memcpy(h, g->hdr, 92);
+    put32(h + 16, 0);
+    if (crc32(h, 92) != get32(g->hdr + 16))
+        return -1;
+    g->sectors = sectors;
+    g->first = get64(g->hdr + 40);
+    g->last = get64(g->hdr + 48);
+    g->tbl = get64(g->hdr + 72);
+    g->nents = get32(g->hdr + 80);
+    g->esize = get32(g->hdr + 84);
+    if (g->esize != 128 || g->nents == 0 || g->nents > 1024)
+        return -1;
+    g->ents = malloc(g->nents * g->esize);
+    if (!g->ents || pread(fd, g->ents, g->nents * g->esize, g->tbl * 512) != (ssize_t)(g->nents * g->esize))
+        return -1;
+    crc = crc32(g->ents, g->nents * g->esize);
+    return crc == get32(g->hdr + 88) ? 0 : -1;
+}
+
+static int gpt_used(const struct gpt *g, int i)
+{
+    static const unsigned char zero[16];
+    return memcmp(g->ents + i * g->esize, zero, 16) != 0;
+}
+
+/* both copies written again from the (changed) table: the primary header keeps its fields,
+ * the backup is its mirror at the end of the disk */
+static void gpt_write(int fd, struct gpt *g)
+{
+    unsigned char b[512];
+    uint64_t alt = get64(g->hdr + 32), btbl = alt - (g->nents * g->esize + 511) / 512;
+    put32(g->hdr + 88, crc32(g->ents, g->nents * g->esize));
+    put32(g->hdr + 16, 0);
+    put32(g->hdr + 16, crc32(g->hdr, 92));
+    memcpy(b, g->hdr, 512);
+    put64(b + 24, alt);
+    put64(b + 32, 1);
+    put64(b + 72, btbl);
+    put32(b + 16, 0);
+    put32(b + 16, crc32(b, 92));
+    pwrite_all(fd, g->ents, g->nents * g->esize, g->tbl * 512);
+    pwrite_all(fd, g->hdr, 512, 512);
+    pwrite_all(fd, g->ents, g->nents * g->esize, btbl * 512);
+    pwrite_all(fd, b, 512, alt * 512);
+    fsync(fd);
+}
+
+/* the largest free stretch inside the usable area, MiB-aligned: [*first, *last]; its size in sectors */
+static uint64_t gpt_free(const struct gpt *g, uint64_t *first, uint64_t *last)
+{
+    uint64_t best = 0, pos = g->first;
+    for (;;) {
+        uint64_t next = g->last + 1, s, e;
+        int found = 0;
+        /* the partition starting first at or after pos, or the one pos is inside */
+        for (uint32_t i = 0; i < g->nents; i++) {
+            uint64_t a, z;
+            if (!gpt_used(g, i))
+                continue;
+            a = get64(g->ents + i * g->esize + 32);
+            z = get64(g->ents + i * g->esize + 40);
+            if (a <= pos && z >= pos) {
+                pos = z + 1;
+                found = 1;
+                break;
+            }
+            if (a > pos && a < next)
+                next = a;
+        }
+        if (found)
+            continue;
+        s = (pos + 2047) / 2048 * 2048;
+        e = next == g->last + 1 ? g->last : next - 1;
+        e = (e + 1) / 2048 * 2048 - 1;
+        if (e > s && e - s + 1 > best) {
+            best = e - s + 1;
+            *first = s;
+            *last = e;
+        }
+        if (next > g->last)
+            break;
+        pos = next;
+    }
+    return best;
+}
+
+/* a new entry in the first empty slot; its number (1-based), -1 if the table is full */
+static int gpt_add(struct gpt *g, const char *type, const char *name, uint64_t first, uint64_t last, char *uuid)
+{
+    for (uint32_t i = 0; i < g->nents; i++) {
+        unsigned char *e = g->ents + i * g->esize;
+        if (gpt_used(g, i))
+            continue;
+        memset(e, 0, g->esize);
+        guid_bytes(type, e);
+        random_guid(uuid, e + 16);
+        put64(e + 32, first);
+        put64(e + 40, last);
+        for (int k = 0; name[k] && k < 36; k++)
+            put16(e + 56 + 2 * k, (unsigned char)name[k]);
+        return i + 1;
+    }
+    return -1;
+}
+
+static void guid_text(const unsigned char *b, char *t)
+{
+    sprintf(t, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+            b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+}
+
+/* the partition table re-read; when the kernel refuses (another partition of the disk in use),
+ * the new partitions added one by one (BLKPG) */
+#define BLKPG _IO(0x12, 105)
+struct blkpg_ioctl_arg_ { int op, flags, datalen; void *data; };
+struct blkpg_partition_ { long long start, length; int pno; char devname[64], volname[64]; };
+static void reread(int fd, const int *nums, const uint64_t *firsts, const uint64_t *lasts, int n)
+{
+    for (int i = 0; i < 8; i++) {
+        if (ioctl(fd, BLKRRPART) == 0)
+            return;
+        usleep(250000);
+    }
+    for (int i = 0; i < n; i++) {
+        struct blkpg_partition_ bp = { (long long)firsts[i] * 512, (long long)(lasts[i] - firsts[i] + 1) * 512, nums[i] };
+        struct blkpg_ioctl_arg_ a = { 1 /* BLKPG_ADD_PARTITION */, 0, sizeof bp, &bp };
+        if (ioctl(fd, BLKPG, &a) != 0)
+            printf("install: adding partition %d to the kernel's view: %s\n", nums[i], strerror(errno));
+    }
+}
+
+/* the content of the auto-mode marker file on a disk's ESP (TCC-INSTALL-HERE), into marker[] */
+static int esp_marker(const struct disk *k, int *espn)
+{
+    char dev[80], node[80];
+    struct gpt g;
+    int fd, found = 0;
+    snprintf(dev, sizeof dev, "/dev/%s", k->name);
+    if ((fd = open(dev, O_RDONLY)) < 0)
+        return 0;
+    if (gpt_read(fd, k->bytes / 512, &g) == 0) {
+        unsigned char esp[16];
+        guid_bytes("C12A7328-F81F-11D2-BA4B-00A0C93EC93B", esp);
+        for (uint32_t i = 0; i < g.nents && !found; i++)
+            if (gpt_used(&g, i) && !memcmp(g.ents + i * g.esize, esp, 16) && part_node(k->name, i + 1, node, sizeof node) == 0) {
+                mkdir("/mnt", 0755);
+                mkdir("/mnt/probe", 0755);
+                if (mount(node, "/mnt/probe", "vfat", MS_RDONLY, NULL) == 0) {
+                    FILE *f = fopen("/mnt/probe/TCC-INSTALL-HERE", "r");
+                    if (f) {
+                        size_t n = fread(marker + 1, 1, sizeof marker - 2, f);
+                        marker[0] = '\n';
+                        marker[n + 1] = 0;
+                        fclose(f);
+                        found = 1;
+                        *espn = i + 1;
+                    }
+                    umount("/mnt/probe");
+                }
+            }
+        free(g.ents);
+    }
+    close(fd);
+    return found;
+}
+
+static void alongside(struct disk *k, int part)
+{
+    char dev[80], p_root[80], p_swap[80] = "", p_esp[80], root_uuid[40], swap_uuid[40] = "", esp_uuid[40], disk_guid[40], ver[128] = "?", buf[400];
+    struct gpt g;
+    unsigned char esptype[16];
+    uint64_t first = 0, last = 0, need = min_bytes() / 512, swap = opt_swap > 0 ? (uint64_t)opt_swap * 2048 : 0, esp_first = 0, esp_size = 0;
+    int fd, espn = 0, rootn, swapn = 0, nums[2], n = 0;
+    uint64_t firsts[2], lasts[2];
+    unsigned char espub[16];
+    snprintf(dev, sizeof dev, "/dev/%s", k->name);
+    /* only UEFI with its runtime services: the system starts through its own firmware entry;
+     * the other system's boot code (MBR, EFI/BOOT) is never touched */
+    if (!exists("/sys/firmware/efi"))
+        die("installing next to another system needs UEFI: this machine booted by BIOS, whose boot code belongs to the other system");
+    mkdir(EFIVARS, 0755);
+    if (!exists(EFIVARS "/BootOrder-" GLOBAL_GUID) && mount("efivarfs", EFIVARS, "efivarfs", 0, NULL) != 0 && errno != EBUSY)
+        die("installing next to another system needs the firmware's boot entries (efivarfs: %s; a 32-bit kernel on 64-bit UEFI has none)", strerror(errno));
+    if ((fd = open(dev, O_RDWR)) < 0)
+        die("cannot open %s: %s", dev, strerror(errno));
+    if (gpt_read(fd, k->bytes / 512, &g))
+        die("%s has no valid GPT: installing next to another system needs a GPT disk (the UEFI layout)", dev);
+    guid_bytes("C12A7328-F81F-11D2-BA4B-00A0C93EC93B", esptype);
+    for (uint32_t i = 0; i < g.nents; i++)
+        if (gpt_used(&g, i) && !memcmp(g.ents + i * g.esize, esptype, 16) && !espn) {
+            espn = i + 1;
+            esp_first = get64(g.ents + i * g.esize + 32);
+            esp_size = get64(g.ents + i * g.esize + 40) - esp_first + 1;
+            memcpy(espub, g.ents + i * g.esize + 16, 16);
+            guid_text(espub, esp_uuid);
+        }
+    if (!espn)
+        die("%s has no EFI System partition to share", dev);
+    guid_text(g.hdr + 56, disk_guid);
+    if (part > 0) {
+        /* a chosen partition: reformatted as the root (its type and name become ours) */
+        unsigned char *e = g.ents + (part - 1) * g.esize;
+        if (part > (int)g.nents || !gpt_used(&g, part - 1))
+            die("%s has no partition %d", dev, part);
+        if (part == espn)
+            die("partition %d is the EFI System partition", part);
+        first = get64(e + 32);
+        last = get64(e + 40);
+        if (last - first + 1 < need)
+            die("partition %d is %llu MiB, less than the %llu MiB needed", part, (unsigned long long)((last - first + 1) / 2048), (unsigned long long)(need / 2048));
+        memset(e, 0, g.esize);
+        swap = 0;
+    } else if (gpt_free(&g, &first, &last) < need + swap)
+        die("%s has no free stretch of %llu MiB (the largest is %llu MiB): make room with the other system's tools, or name a partition with --partition",
+            dev, (unsigned long long)((need + swap) / 2048), (unsigned long long)(gpt_free(&g, &first, &last) / 2048));
+    if (swap) {
+        swapn = gpt_add(&g, "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F", "swap", first, first + swap - 1, swap_uuid);
+        nums[n] = swapn, firsts[n] = first, lasts[n++] = first + swap - 1;
+        first += swap;
+    }
+#ifdef __x86_64__
+    rootn = gpt_add(&g, "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709", "autarkeia", first, last, root_uuid);
+#else
+    rootn = gpt_add(&g, "44479540-F297-41B2-9AF7-D131D5F0458A", "autarkeia", first, last, root_uuid);
+#endif
+    if (rootn < 0 || (swap && swapn < 0))
+        die("the partition table of %s is full", dev);
+    nums[n] = rootn, firsts[n] = first, lasts[n++] = last;
+    step("next to the other system on %s: %s partition %d, %llu MiB (sectors %llu-%llu)%s; the ESP (partition %d) shared, under EFI/autarkeia",
+         dev, part > 0 ? "the chosen" : "a new", rootn, (unsigned long long)((last - first + 1) / 2048),
+         (unsigned long long)first, (unsigned long long)last, swap ? ", swap before it" : "", espn);
+    gpt_write(fd, &g);
+    reread(fd, nums, firsts, lasts, n);
+    close(fd);
+    free(g.ents);
+    for (int i = 0; i < 40 && part_node(k->name, rootn, p_root, sizeof p_root); i++)
+        usleep(250000);
+    if (part_node(k->name, rootn, p_root, sizeof p_root) || part_node(k->name, espn, p_esp, sizeof p_esp))
+        die("the new partition of %s did not appear", dev);
+    if (swap && part_node(k->name, swapn, p_swap, sizeof p_swap))
+        die("the swap partition did not appear");
+    step("formatting %s ext4 autarkeia%s%s", p_root, swap ? ", swap " : "", swap ? p_swap : "");
+    if (swap && runl("mkswap", "-L", "swap", p_swap, NULL))
+        die("mkswap %s failed", p_swap);
+    if (runl("mke2fs", "-q", "-t", "ext4", "-L", "autarkeia", p_root, NULL))
+        die("mke2fs %s failed", p_root);
+    populate_root(p_root, root_uuid, esp_uuid, swap_uuid, disk_guid, "/EFI/autarkeia/bzImage", "alongside", ver, sizeof ver);
+
+    step("the shared ESP %s: GRUB, the kernel and grub.cfg in EFI/autarkeia (EFI/BOOT and the other system's files stay)", p_esp);
+    if (mount(p_esp, ESPMNT, "vfat", 0, NULL))
+        die("cannot mount %s: %s", p_esp, strerror(errno));
+    {
+        struct statvfs sv;
+        if (statvfs(ESPMNT, &sv) == 0 && (unsigned long long)sv.f_bavail * sv.f_frsize < 48 * MIB)
+            die("the ESP has %llu MiB free, our files need 48", (unsigned long long)sv.f_bavail * sv.f_frsize / MIB);
+    }
+    if (sh("mkdir -p %s/EFI/autarkeia/grub && cp %s/install/grub/grubx64.efi %s/EFI/autarkeia/ && "
+           "{ [ ! -f %s/install/grub/grubia32.efi ] || cp %s/install/grub/grubia32.efi %s/EFI/autarkeia/; } && "
+           "cp -r %s/install/grub/modules/. %s/EFI/autarkeia/grub/ && cp %s/boot/bzImage %s/EFI/autarkeia/bzImage",
+           ESPMNT, medium, ESPMNT, medium, medium, ESPMNT, medium, ESPMNT, medium, ESPMNT))
+        die("filling EFI/autarkeia on the ESP failed");
+    {
+        char *t = fill("grub.cfg.in");
+        write_file(ESPMNT "/EFI/autarkeia/grub/grub.cfg", t, 0644);
+        free(t);
+        snprintf(buf, sizeof buf, "%s\n", disk_guid);
+        write_file(ESPMNT "/EFI/autarkeia/installed", buf, 0644);
+    }
+    unlink(ESPMNT "/TCC-INSTALL-HERE");
+    if (efi_boot_entry(espn, esp_first, esp_size, espub, "\\EFI\\autarkeia"))
+        printf("install: WARNING: no firmware boot entry: add one for \\EFI\\autarkeia\\grubx64.efi on the ESP in the firmware's setup,\n"
+               "         or the machine keeps starting only the other system\n");
+    step("verifying");
+    sync();
+    {
+        int bad = 0;
+        snprintf(buf, sizeof buf, "%s/boot/bzImage", medium);
+        if (!same(buf, ESPMNT "/EFI/autarkeia/bzImage")) { printf("install: the kernel on the ESP differs\n"); bad = 1; }
+        umount(ESPMNT);
+        umount(TARGET);
+        sync();
+        if ((fd = open(dev, O_RDONLY)) < 0 || gpt_read(fd, k->bytes / 512, &g)) { printf("install: the GPT does not read back\n"); bad = 1; }
+        if (fd >= 0)
+            close(fd);
+        if (runl("e2fsck", "-fn", p_root, NULL)) { printf("install: e2fsck -fn %s reports problems\n", p_root); bad = 1; }
+        if (bad)
+            die("verification failed");
+    }
+    step("done: Autarkeia OS %s installed next to the other system on %s (partition %d, PARTUUID=%s); remove the medium and reboot",
+         ver, dev, rootn, root_uuid);
+}
+
+static void install(struct disk *k)
+{
+    char dev[80], p_esp[80], p_swap[80] = "", p_root[80], disk_guid[40], cmd[600], ver[128] = "?";
+    uint64_t sectors = k->bytes / 512, esp = 256 * 2048, swap, root_first, root_last;
+    struct part pt[4];
+    int np = 0, fd, i;
+    struct sysinfo si;
+
+    sysinfo(&si);
+    if (opt_swap < 0) {     /* min(RAM, 2 GiB) */
+        unsigned long long ram = (unsigned long long)si.totalram * si.mem_unit / MIB;
+        opt_swap = ram < 2048 ? (long)ram : 2048;
+    }
+    swap = (uint64_t)opt_swap * 2048;
+    snprintf(dev, sizeof dev, "/dev/%s", k->name);
+
+    /* partitions: 1 BIOS boot at LBA 2048, 2 the ESP, 3 swap (when any), then the root to a MiB
+     * boundary before the backup GPT */
+    pt[np++] = (struct part){ "21686148-6449-6E6F-744E-656564454649", "BIOS boot", 2048, 4095 };
+    pt[np++] = (struct part){ "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "EFI System", 4096, 4096 + esp - 1 };
+    root_first = 4096 + esp;
+    if (swap) {
+        pt[np++] = (struct part){ "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F", "swap", root_first, root_first + swap - 1 };
+        root_first += swap;
+    }
+    root_last = ((sectors - 34 - root_first) / 2048) * 2048 + root_first - 1;
+#ifdef __x86_64__
+    pt[np++] = (struct part){ "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709", "autarkeia", root_first, root_last };
+#else
+    pt[np++] = (struct part){ "44479540-F297-41B2-9AF7-D131D5F0458A", "autarkeia", root_first, root_last };
+#endif
+    for (i = 0; i < np; i++)
+        random_guid(pt[i].uuid, pt[i].ub);
+
+    step("partitioning %s: GPT, BIOS boot, ESP 256 MiB, swap %ld MiB, root %llu MiB",
+         dev, swap ? opt_swap : 0L, (unsigned long long)((root_last - root_first + 1) / 2048));
+    if ((fd = open(dev, O_RDWR)) < 0)
+        die("cannot open %s: %s", dev, strerror(errno));
+    {   /* the old signatures at both ends go (a backup GPT, RAID, file systems at the start) */
+        static unsigned char zero[1 << 20];
+        pwrite_all(fd, zero, sizeof zero, 0);
+        pwrite_all(fd, zero, sizeof zero, k->bytes - sizeof zero);
+    }
+    write_gpt(fd, sectors, pt, np, disk_guid);
+    for (i = 0; i < 20 && ioctl(fd, BLKRRPART) != 0; i++)
+        usleep(250000);
+    close(fd);
+    for (i = 0; i < 40 && (part_node(k->name, 2, p_esp, sizeof p_esp) || part_node(k->name, np, p_root, sizeof p_root)); i++)
+        usleep(250000);
+    if (part_node(k->name, 2, p_esp, sizeof p_esp) || part_node(k->name, np, p_root, sizeof p_root))
+        die("the new partitions of %s did not appear", dev);
+    if (swap && part_node(k->name, 3, p_swap, sizeof p_swap))
+        die("the swap partition of %s did not appear", dev);
+
+    step("formatting: %s FAT32 AUTARKEIA, %s%s%s ext4 autarkeia", p_esp, swap ? p_swap : "", swap ? " swap, " : "", p_root);
+    if (runl("mkfs.vfat", "-F", "32", "-n", "AUTARKEIA", p_esp, NULL))
+        die("mkfs.vfat %s failed", p_esp);
+    if (swap && runl("mkswap", "-L", "swap", p_swap, NULL))
+        die("mkswap %s failed", p_swap);
+    if (runl("mke2fs", "-q", "-t", "ext4", "-L", "autarkeia", p_root, NULL))
+        die("mke2fs %s failed", p_root);
+
+    populate_root(p_root, pt[np - 1].uuid, pt[1].uuid, swap ? pt[2].uuid : "", disk_guid, "/boot/bzImage", "whole-disk", ver, sizeof ver);
 
     step("the boot loader: the ESP (GRUB for BIOS and UEFI, the kernel, grub.cfg), MBR boot code, core.img");
     if (mount(p_esp, ESPMNT, "vfat", 0, NULL))
@@ -993,7 +1326,7 @@ static void install(struct disk *k)
     }
 
     if (opt_nvram)
-        efi_boot_entry(2, pt[1].first, pt[1].last - pt[1].first + 1, pt[1].ub);
+        (void)efi_boot_entry(2, pt[1].first, pt[1].last - pt[1].first + 1, pt[1].ub, NULL);
     step("verifying");
     sync();
     {
@@ -1018,19 +1351,24 @@ static void install(struct disk *k)
 
 /* ---- --kernel: a new kernel for the running installed system ----------------------------- */
 
+static void kv_from(const char *file, const char *key, char *out, size_t len);
 static int kernel_only(void)
 {
-    char head[0x206];
+    char head[0x206], lay[32], k[80], cmd[600];
     int fd = open(opt_kernel, O_RDONLY);
-    if (!exists("/etc/autarkeia-installed") || !exists("/boot/efi/boot/bzImage"))
-        die("--kernel is for an installed system with its ESP on /boot/efi (this is %s)", exists("/etc/autarkeia-installed") ? "one without /boot/efi/boot/bzImage" : "not an installed system");
+    /* the kernel's place on the ESP: boot/ (a whole disk) or EFI/autarkeia/ (next to another system) */
+    kv_from("/etc/autarkeia-installed", "layout=", lay, sizeof lay);
+    snprintf(k, sizeof k, "/boot/efi/%s/bzImage", strcmp(lay, "alongside") ? "boot" : "EFI/autarkeia");
+    if (!exists("/etc/autarkeia-installed") || !exists(k))
+        die("--kernel is for an installed system with its ESP on /boot/efi (this is %s)", exists("/etc/autarkeia-installed") ? "one without its kernel on /boot/efi" : "not an installed system");
     if (fd < 0 || read(fd, head, sizeof head) != sizeof head || memcmp(head + 0x202, "HdrS", 4))
         die("%s is not a Linux bzImage", opt_kernel);
     close(fd);
     step("the kernel %s onto the ESP; the running one kept as /boot/bzImage.prev (GRUB's last entry)", opt_kernel);
-    if (sh("cp /boot/efi/boot/bzImage /boot/efi/boot/bzImage.prev && cp '%s' /boot/efi/boot/bzImage.new && mv /boot/efi/boot/bzImage.new /boot/efi/boot/bzImage && sync", opt_kernel))
+    snprintf(cmd, sizeof cmd, "cp %s %s.prev && cp '%s' %s.new && mv %s.new %s && sync", k, k, opt_kernel, k, k, k);
+    if (sh("%s", cmd))
         die("copying the kernel failed");
-    if (!same(opt_kernel, "/boot/efi/boot/bzImage"))
+    if (!same(opt_kernel, k))
         die("the kernel on the ESP differs from %s", opt_kernel);
     step("done: the next boot starts it; GRUB's last entry starts the previous kernel");
     return 0;
@@ -1075,20 +1413,54 @@ static int part_by_name(const char *disk, const char *pname, char *out, size_t l
 }
 
 /* an installed disk: an "EFI System" partition with /autarkeia/installed and an "autarkeia" one */
-static int is_installed_disk(const struct disk *k)
+/* the disk's EFI System partition by its GPT type (a shared one has the other system's name) */
+static int esp_of(const struct disk *k, char *node, size_t len, int *num)
+{
+    char dev[80];
+    struct gpt g;
+    unsigned char t[16];
+    int fd, found = -1;
+    snprintf(dev, sizeof dev, "/dev/%s", k->name);
+    if ((fd = open(dev, O_RDONLY)) < 0)
+        return -1;
+    guid_bytes("C12A7328-F81F-11D2-BA4B-00A0C93EC93B", t);
+    if (gpt_read(fd, k->bytes / 512, &g) == 0) {
+        for (uint32_t i = 0; i < g.nents && found < 0; i++)
+            if (gpt_used(&g, i) && !memcmp(g.ents + i * g.esize, t, 16) && part_node(k->name, i + 1, node, len) == 0) {
+                found = 0;
+                if (num)
+                    *num = i + 1;
+            }
+        free(g.ents);
+    }
+    close(fd);
+    return found;
+}
+
+/* an installed disk: an ESP with our marker (/autarkeia/installed, or /EFI/autarkeia/installed
+ * on a shared one) and an "autarkeia" partition; *alongside_out says which */
+static int is_installed_disk2(const struct disk *k, int *alongside_out)
 {
     char esp[80], root[80];
     int ok = 0;
-    if (k->medium || k->mounted || part_by_name(k->name, "EFI System", esp, sizeof esp, NULL)
-        || part_by_name(k->name, "autarkeia", root, sizeof root, NULL))
+    if (k->medium || k->mounted || esp_of(k, esp, sizeof esp, NULL) || part_by_name(k->name, "autarkeia", root, sizeof root, NULL))
         return 0;
     mkdir("/mnt", 0755);
     mkdir("/mnt/probe", 0755);
     if (mount(esp, "/mnt/probe", "vfat", MS_RDONLY, NULL) == 0) {
-        ok = exists("/mnt/probe/autarkeia/installed");
+        if (exists("/mnt/probe/EFI/autarkeia/installed"))
+            ok = 1, *alongside_out = 1;
+        else if (exists("/mnt/probe/autarkeia/installed"))
+            ok = 1, *alongside_out = 0;
         umount("/mnt/probe");
     }
     return ok;
+}
+
+static int is_installed_disk(const struct disk *k)
+{
+    int a;
+    return is_installed_disk2(k, &a);
 }
 
 static void kv_from(const char *file, const char *key, char *out, size_t len)
@@ -1111,7 +1483,7 @@ static int upgrade(struct disk *k)
     int espn = 2, rc;
     static const char *kept[] = { "etc/passwd", "etc/shadow", "etc/group", "etc/hostname", "etc/fstab", "etc/autarkeia-installed", NULL };
     snprintf(dev, sizeof dev, "/dev/%s", k->name);
-    if (part_by_name(k->name, "EFI System", p_esp, sizeof p_esp, &espn) || part_by_name(k->name, "autarkeia", p_root, sizeof p_root, NULL))
+    if (!is_installed_disk2(k, &layout_alongside) || esp_of(k, p_esp, sizeof p_esp, &espn) || part_by_name(k->name, "autarkeia", p_root, sizeof p_root, NULL))
         die("%s has no ESP and autarkeia root partition", dev);
     step("upgrading the system on %s (root %s, ESP %s): the accounts, host name, /home, /root and /usr/src/autarkeia stay", dev, p_root, p_esp);
     rc = runl("e2fsck", "-p", p_root, NULL);
@@ -1167,18 +1539,31 @@ static int upgrade(struct disk *k)
     mkdir(ESPMNT, 0755);
     if (mount(p_esp, ESPMNT, "vfat", 0, NULL))
         die("cannot mount %s: %s", p_esp, strerror(errno));
-    kv_from(ESPMNT "/boot/grub/grub.cfg", "set default=", v, sizeof v);
-    set("DEFAULT", "%s", *v ? v : "0");
-    if (sh("cp %s/boot/bzImage %s/boot/bzImage.prev && cp %s/boot/bzImage %s/boot/bzImage && cp %s/install/grub/BOOTX64.EFI %s/EFI/BOOT/ && "
-           "{ [ ! -f %s/install/grub/BOOTIA32.EFI ] || cp %s/install/grub/BOOTIA32.EFI %s/EFI/BOOT/; } && cp -r %s/install/grub/modules/. %s/boot/grub/",
-           ESPMNT, ESPMNT, medium, ESPMNT, medium, ESPMNT, medium, medium, ESPMNT, medium, ESPMNT))
+    /* the layout: a whole disk (boot/, EFI/BOOT, the MBR's boot code and core.img are ours) or
+     * next to another system (EFI/autarkeia only; EFI/BOOT and the boot code are the other's) */
+    const char *kdir = layout_alongside ? "EFI/autarkeia" : "boot", *gdir = layout_alongside ? "EFI/autarkeia/grub" : "boot/grub";
+    set("KERNEL", "/%s/bzImage", kdir);
+    snprintf(v, sizeof v, "%s/%s/grub.cfg", ESPMNT, gdir);
+    {
+        char d[16];
+        kv_from(v, "set default=", d, sizeof d);
+        set("DEFAULT", "%s", *d ? d : "0");
+    }
+    if (sh("cp %s/%s/bzImage %s/%s/bzImage.prev && cp %s/boot/bzImage %s/%s/bzImage && cp -r %s/install/grub/modules/. %s/%s/",
+           ESPMNT, kdir, ESPMNT, kdir, medium, ESPMNT, kdir, medium, ESPMNT, gdir))
         die("updating the ESP failed");
+    if (layout_alongside
+        ? sh("cp %s/install/grub/grubx64.efi %s/EFI/autarkeia/ && { [ ! -f %s/install/grub/grubia32.efi ] || cp %s/install/grub/grubia32.efi %s/EFI/autarkeia/; }",
+             medium, ESPMNT, medium, medium, ESPMNT)
+        : sh("cp %s/install/grub/BOOTX64.EFI %s/EFI/BOOT/ && { [ ! -f %s/install/grub/BOOTIA32.EFI ] || cp %s/install/grub/BOOTIA32.EFI %s/EFI/BOOT/; }",
+             medium, ESPMNT, medium, medium, ESPMNT))
+        die("updating the GRUB image on the ESP failed");
     {
         char *g = fill("grub.cfg.in");
-        write_file(ESPMNT "/boot/grub/grub.cfg", g, 0644);
+        write_file(v, g, 0644);
         free(g);
     }
-    if (sh("dd if=%s/install/grub/mbr.bin of=%s bs=440 count=1 conv=notrunc 2>/dev/null && dd if=%s/install/grub/core.img of=%s bs=512 seek=2048 conv=notrunc 2>/dev/null",
+    if (!layout_alongside && sh("dd if=%s/install/grub/mbr.bin of=%s bs=440 count=1 conv=notrunc 2>/dev/null && dd if=%s/install/grub/core.img of=%s bs=512 seek=2048 conv=notrunc 2>/dev/null",
            medium, dev, medium, dev))
         die("writing the boot code failed");
     if (opt_nvram) {
@@ -1194,7 +1579,7 @@ static int upgrade(struct disk *k)
         for (struct kv *x = vals; x->k; x++)
             if (!strcmp(x->k, "ESP_PARTUUID") && *x->v) {
                 guid_bytes(x->v, ub);
-                efi_boot_entry(espn, first, size, ub);
+                (void)efi_boot_entry(espn, first, size, ub, layout_alongside ? "\\EFI\\autarkeia" : NULL);
             }
     }
     step("verifying");
@@ -1202,8 +1587,10 @@ static int upgrade(struct disk *k)
     {
         char a[300];
         int bad = 0;
+        char b[300];
         snprintf(a, sizeof a, "%s/boot/bzImage", medium);
-        if (!same(a, ESPMNT "/boot/bzImage")) { printf("install: the kernel on the ESP differs\n"); bad = 1; }
+        snprintf(b, sizeof b, "%s/%s/bzImage", ESPMNT, kdir);
+        if (!same(a, b)) { printf("install: the kernel on the ESP differs\n"); bad = 1; }
         umount(ESPMNT);
         umount(TARGET);
         sync();
@@ -1230,6 +1617,8 @@ int main(int argc, char **argv)
         else if (!strcmp(o, "--no-firmware")) opt_firmware = 0;
         else if (!strcmp(o, "--no-nvram")) opt_nvram = 0;
         else if (!strcmp(o, "--upgrade")) opt_upgrade = 1;
+        else if (!strcmp(o, "--alongside")) opt_alongside = 1;
+        else if (!strcmp(o, "--partition") && v) opt_alongside = 1, opt_partition = atoi(argv[++i]);
         else if (!strcmp(o, "--kernel") && v) snprintf(opt_kernel, sizeof opt_kernel, "%s", argv[++i]);
         else if (!strcmp(o, "--disk") && v) snprintf(opt_disk, sizeof opt_disk, "%s", argv[++i]);
         else if (!strcmp(o, "--user") && v) snprintf(opt_user, sizeof opt_user, "%s", argv[++i]);
@@ -1239,6 +1628,7 @@ int main(int argc, char **argv)
         else {
             printf("usage: autarkeia-install [--disk NAME] [--yes] [--user NAME] [--hostname NAME] [--swap MIB]\n"
                    "                         [--no-selfhost] [--no-firmware] [--no-nvram] [--default 0-3] [--auto] [--list]\n"
+                   "       autarkeia-install --alongside [--partition N] [--disk NAME] ...  (next to another system, UEFI)\n"
                    "       autarkeia-install --upgrade [--disk NAME] [--yes] [--auto]\n"
                    "       autarkeia-install --kernel FILE\n"
                    "installs Autarkeia OS from the boot medium onto a whole disk (docs/INSTALLER.md)\n");
@@ -1301,9 +1691,23 @@ int main(int argc, char **argv)
                     die("more than one disk is marked TCC-INSTALL-DISK");
                 k = &disks[i];
             }
+        /* else a disk with another system whose ESP holds TCC-INSTALL-HERE: next to it */
+        if (!k) {
+            int espn;
+            for (int i = 0; i < ndisks; i++)
+                if (!disks[i].medium && !disks[i].mounted && esp_marker(&disks[i], &espn)) {
+                    if (k)
+                        die("more than one disk has TCC-INSTALL-HERE on its ESP");
+                    k = &disks[i];
+                    opt_alongside = 1;
+                }
+            if (k)
+                esp_marker(k, &espn);
+        }
         if (!k)
             die("--auto: no disk marked TCC-INSTALL-DISK (and free, and big enough)");
-        read_marker(k->name);
+        if (!opt_alongside)
+            read_marker(k->name);
         if (!marker_value("root_hash", root_hash, sizeof root_hash) || !marker_value("user", opt_user, sizeof opt_user)
             || !marker_value("user_hash", user_hash, sizeof user_hash))
             die("--auto: the marker of %s lacks root_hash, user or user_hash", k->name);
@@ -1316,7 +1720,7 @@ int main(int argc, char **argv)
             die("--auto: the marker's user or hashes are not valid");
         if (published_hash(root_hash) || published_hash(user_hash))
             die("--auto: a password of the marker is empty or one of the live image's published ones");
-        step("automatic mode: disk %s (marked), user %s", k->name, opt_user);
+        step("automatic mode: disk %s (%s), user %s", k->name, opt_alongside ? "its ESP marked TCC-INSTALL-HERE: next to the system on it" : "marked", opt_user);
     } else {
         if (!*opt_disk) {
             printf("Disks:\n");
@@ -1325,9 +1729,17 @@ int main(int argc, char **argv)
         }
         if (!(k = disk_named(opt_disk)))
             die("no disk %s", opt_disk);
-        if (why_not(k))
-            die("%s cannot be used: %s", k->name, why_not(k));
-        printf("\nEverything on %s (%.1f GiB, %s) will be lost.\n", k->name, k->bytes / 1073741824.0, *k->model ? k->model : "no model");
+        if (opt_alongside ? (k->medium || k->mounted) : why_not(k) != NULL)
+            die("%s cannot be used: %s", k->name, k->medium ? "the boot medium" : k->mounted ? "a partition is mounted" : why_not(k));
+        if (opt_alongside) {
+            if (opt_partition)
+                printf("\nPartition %d of %s will be reformatted for Autarkeia OS (everything on it lost); the other\n"
+                       "partitions, the ESP's other files and the firmware's other boot entries stay.\n", opt_partition, k->name);
+            else
+                printf("\nAutarkeia OS goes into the largest free stretch of %s; its partitions, the ESP's files and the\n"
+                       "firmware's other boot entries stay (ours is added first in the boot order).\n", k->name);
+        } else
+            printf("\nEverything on %s (%.1f GiB, %s) will be lost.\n", k->name, k->bytes / 1073741824.0, *k->model ? k->model : "no model");
         if (!opt_yes) {
             ask("Type the disk's name to go on: ", a, sizeof a, 1);
             if (strcmp(a, k->name))
@@ -1354,6 +1766,9 @@ int main(int argc, char **argv)
     for (const char *p = opt_hostname; *p; p++)
         if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '-'))
             die("host name '%s': letters, digits and - only", opt_hostname);
-    install(k);
+    if (opt_alongside)
+        alongside(k, opt_partition);
+    else
+        install(k);
     return 0;
 }

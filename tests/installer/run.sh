@@ -19,7 +19,15 @@
 #     ISO's upgrade (tcc.install=upgrade): /etc/shadow unchanged, the file still there, the
 #     upgrade recorded, a login afterwards.
 #
-#   tests/installer/run.sh [--arch x86_64|i386] [--only interactive|refusals|comfort]
+#  4. stage 6 (next to another system): a disk made to look like another system's (GPT, an ESP
+#     named "EFI system partition" with that system's EFI/BOOT and EFI/otheros files, a 2 GiB
+#     partition of its data, free space) with TCC-INSTALL-HERE on its ESP; the automatic install
+#     on OVMF: the other partition, the MBR and the other files byte for byte unchanged, ours in
+#     EFI/autarkeia, the marker gone, the GPT valid; the boot through our firmware entry and a
+#     login; the ISO's upgrade (EFI/BOOT still the other system's) and a login afterwards.
+#     (UEFI with runtime services only: on i386 the 64-bit OVMF has none, the installer refuses.)
+#
+#   tests/installer/run.sh [--arch x86_64|i386] [--only interactive|refusals|comfort|alongside]
 #
 # Logs and disks in build/<arch>/installer-test/; each QEMU run is capped (TIMEOUT, default
 # 600 s for an install, 120 s for a refusal) and at 2000 MB.  Exit status: failed checks.
@@ -166,7 +174,14 @@ if [ -z "$ONLY" ] || [ "$ONLY" = comfort ]; then
     start_efi install-efi "$D/disk.img" "menu=install tcc.install=auto console=ttyS0"
     wait_text "install: finished with status" 600; stop 10
     check "OVMF install: install: done" "$(grep -aq '^install: done' "$S.txt" && echo ok || echo "no (log $S.txt)")"
-    check "OVMF install: a firmware boot entry, first in BootOrder" "$(grep -aq 'firmware boot entry Boot[0-9A-F]* "Autarkeia OS".*first in BootOrder' "$S.txt" && echo ok || echo "no (log $S.txt)")"
+    # an i386 kernel on the 64-bit OVMF (the host has no 32-bit one) gets no EFI runtime
+    # services: no NVRAM; the installer says so and the disk boots by the removable path
+    noruntime=; ! grep -aq 'No EFI runtime due to 32/64-bit mismatch' "$S.txt" || noruntime=1
+    if [ -n "$noruntime" ]; then
+        check "OVMF install: no EFI runtime (32-bit kernel, 64-bit firmware): no entry, said so" "$(grep -aq 'no firmware boot entry; the disk boots by the removable path' "$S.txt" && echo ok || echo "no (log $S.txt)")"
+    else
+        check "OVMF install: a firmware boot entry, first in BootOrder" "$(grep -aq 'firmware boot entry Boot[0-9A-F]* "Autarkeia OS".*first in BootOrder' "$S.txt" && echo ok || echo "no (log $S.txt)")"
+    fi
     off=$(( $(sfdisk -d "$D/disk.img" | awk -F'[=,]' '/name="autarkeia"/ { gsub(/ /, "", $2); print $2 }') * 512 )); I="$D/disk.img?offset=$off"
     shadow1=$(debugfs -R "cat /etc/shadow" "$I" 2>/dev/null | sha256sum)
 
@@ -178,7 +193,11 @@ if [ -z "$ONLY" ] || [ "$ONLY" = comfort ]; then
         send 'cp /boot/efi/boot/bzImage /tmp/new-bzImage && autarkeia-install --kernel /tmp/new-bzImage; echo KERNEL-$?; ls /boot/efi/boot'; wait_text "KERNEL-" 60
     fi
     send poweroff; wait_text "remounted read-only" 30; stop 15
-    check "booted through the firmware entry" "$(grep -aq 'BdsDxe: starting Boot[0-9A-F]* "Autarkeia OS"' "$S.txt" && echo ok || echo "no (log $S.txt)")"
+    if [ -n "$noruntime" ]; then
+        check "booted by the removable path (EFI/BOOT)" "$(grep -aq 'BdsDxe: starting Boot[0-9A-F]* "UEFI QEMU HARDDISK' "$S.txt" && grep -aq 'IN-tester' "$S.txt" && echo ok || echo "no (log $S.txt)")"
+    else
+        check "booted through the firmware entry" "$(grep -aq 'BdsDxe: starting Boot[0-9A-F]* "Autarkeia OS"' "$S.txt" && echo ok || echo "no (log $S.txt)")"
+    fi
     check "--kernel: the new kernel in place, the old kept" "$(grep -aq 'KERNEL-0' "$S.txt" && grep -aq 'bzImage.prev' "$S.txt" && echo ok || echo "no (log $S.txt)")"
 
     msg "installer-test $ARCH: the ISO's upgrade (tcc.install=upgrade) of that disk, on SeaBIOS"
@@ -194,6 +213,66 @@ if [ -z "$ONLY" ] || [ "$ONLY" = comfort ]; then
     if wait_text "login:" 120; then send tester; wait_text "Password:" 10; send "$up"; send 'echo IN-$(id -un)-$(cat ~/keep)'; wait_text "IN-tester-kept-" 20; fi
     send poweroff; wait_text "remounted read-only" 30; stop 15
     check "after the upgrade: login, the file there" "$(grep -aq 'IN-tester-kept-' "$S.txt" && echo ok || echo "no (log $S.txt)")"
+fi
+# ---- 4. stage 6: next to another system -------------------------------------------------------
+if [ -z "$ONLY" ] || [ "$ONLY" = alongside ]; then
+    need_reset; need_tool mkfs.vfat:dosfstools mcopy:mtools mmd:mtools mkfs.ext4:e2fsprogs; need_done
+    msg "installer-test $ARCH: a disk with another system; the install next to it on OVMF"
+    up="user-$(head -c 6 /dev/urandom | base64 | tr -dc a-zA-Z0-9)"; rp="root-$(head -c 6 /dev/urandom | base64 | tr -dc a-zA-Z0-9)"
+    A=$D/other; rm -rf "$A"; mkdir -p "$A/data/home" "$A/esp"
+    rm -f "$D/disk.img"; truncate -s 16G "$D/disk.img"
+    sfdisk -q "$D/disk.img" <<SF
+label: gpt
+start=2048, size=$((100 * 2048)), type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI system partition"
+start=$((2048 + 100 * 2048)), size=$((2048 * 2048)), type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="other system"
+SF
+    esp_off=$((2048 * 512)); oth_off=$(( (2048 + 100 * 2048) * 512 )); oth_len=$((2048 * 2048 * 512))
+    truncate -s $((100 * 1048576)) "$A/esp.img"; mkfs.vfat -F 32 -n OTHERESP "$A/esp.img" >/dev/null
+    export MTOOLS_SKIP_CHECK=1
+    mmd -i "$A/esp.img" ::/EFI ::/EFI/BOOT ::/EFI/otheros
+    printf 'the other system s fallback loader\n' > "$A/esp/BOOTX64.EFI"; printf 'the other system s loader\n' > "$A/esp/loader.efi"
+    mcopy -i "$A/esp.img" "$A/esp/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI; mcopy -i "$A/esp.img" "$A/esp/loader.efi" ::/EFI/otheros/loader.efi
+    printf 'TCC-INSTALL-HERE\nroot_hash=%s\nuser=tester\nuser_hash=%s\ndefault=3\n' \
+        "$(printf '%s' "$rp" | openssl passwd -6 -stdin)" "$(printf '%s' "$up" | openssl passwd -6 -stdin)" > "$A/marker"
+    mcopy -i "$A/esp.img" "$A/marker" ::/TCC-INSTALL-HERE
+    dd if="$A/esp.img" of="$D/disk.img" bs=1M seek=1 conv=notrunc status=none
+    echo "the other system's file $$" > "$A/data/home/precious"
+    truncate -s $oth_len "$A/data.img"; mkfs.ext4 -q -L other -d "$A/data" "$A/data.img"
+    dd if="$A/data.img" of="$D/disk.img" bs=1M seek=$((oth_off / 1048576)) conv=notrunc status=none
+    rm -f "$A/esp.img" "$A/data.img"
+    oth_sum() { dd if="$D/disk.img" bs=1M skip=$((oth_off / 1048576)) count=$((oth_len / 1048576)) status=none | sha256sum; }
+    other_before=$(oth_sum); mbr_before=$(dd if="$D/disk.img" bs=440 count=1 status=none | sha256sum)
+    cp /usr/share/OVMF/OVMF_VARS_4M.fd "$D/vars.fd"
+    start_efi alongside-install "$D/disk.img" "menu=install tcc.install=auto console=ttyS0"
+    wait_text "install: finished with status" 600; stop 10
+    if grep -aq 'No EFI runtime due to 32/64-bit mismatch' "$S.txt"; then
+        check "no EFI runtime (32-bit kernel, 64-bit firmware): refused, nothing written" "$(grep -aq 'needs the firmware.s boot entries' "$S.txt" && [ "$(oth_sum)" = "$other_before" ] && echo ok || echo "no (log $S.txt)")"
+    else
+        check "alongside: install: done next to the other system" "$(grep -aq '^install: done: .*installed next to the other system' "$S.txt" && echo ok || echo "no (log $S.txt)")"
+        check "alongside: the other system's partition byte for byte the same" "$([ "$(oth_sum)" = "$other_before" ] && echo ok || echo "it changed")"
+        check "alongside: the MBR boot code untouched" "$([ "$(dd if="$D/disk.img" bs=440 count=1 status=none | sha256sum)" = "$mbr_before" ] && echo ok || echo "it changed")"
+        E="$D/disk.img@@$esp_off"
+        check "alongside: the other system's EFI/BOOT and EFI/otheros files the same" "$(mcopy -n -i "$E" ::/EFI/BOOT/BOOTX64.EFI - 2>/dev/null | cmp -s - "$A/esp/BOOTX64.EFI" && mcopy -n -i "$E" ::/EFI/otheros/loader.efi - 2>/dev/null | cmp -s - "$A/esp/loader.efi" && echo ok || echo "changed")"
+        check "alongside: ours in EFI/autarkeia (grubx64.efi, bzImage, grub/grub.cfg)" "$(mdir -b -i "$E" ::/EFI/autarkeia 2>/dev/null | grep -q grubx64.efi && mcopy -n -i "$E" ::/EFI/autarkeia/grub/grub.cfg - 2>/dev/null | grep -q '/EFI/autarkeia/bzImage' && echo ok || echo no)"
+        check "alongside: TCC-INSTALL-HERE removed from the ESP" "$(mdir -b -i "$E" ::/ 2>/dev/null | grep -q TCC-INSTALL-HERE && echo "still there" || echo ok)"
+        check "alongside: the GPT valid, three partitions" "$(sfdisk --verify "$D/disk.img" 2>&1 | grep -q 'No errors' && [ "$(sfdisk -l "$D/disk.img" | grep -c '^/.*disk.img[0-9]')" = 3 ] && echo ok || echo "$(sfdisk --verify "$D/disk.img" 2>&1 | tail -1)")"
+        msg "installer-test $ARCH: the disk alone on that NVRAM: through our entry; a login"
+        start_efi alongside-boot "$D/disk.img" ""
+        if wait_text "login:" 120; then send tester; wait_text "Password:" 10; send "$up"; send 'echo IN-$(id -un)'; wait_text "IN-tester" 20; fi
+        send poweroff; wait_text "remounted read-only" 30; stop 15
+        check "alongside: booted through our entry (EFI/autarkeia/grubx64.efi)" "$(grep -aq 'BdsDxe: starting Boot[0-9A-F]* "Autarkeia OS" from .*EFI\\autarkeia\\grubx64.efi' "$S.txt" && grep -aq IN-tester "$S.txt" && echo ok || echo "no (log $S.txt)")"
+        # on SeaBIOS: on OVMF our entry, first in BootOrder, starts the installed system rather
+        # than the CD (as on a real machine, where one picks the CD in the firmware's boot menu)
+        msg "installer-test $ARCH: the ISO's upgrade of the system next to the other one (SeaBIOS boots the CD)"
+        start alongside-upgrade "$D/disk.img" "menu=install tcc.install=upgrade console=ttyS0"
+        wait_text "install: finished with status" 600; stop 10
+        check "alongside: upgrade done" "$(grep -aq '^install: done: upgraded' "$S.txt" && echo ok || echo "no (log $S.txt)")"
+        check "alongside: after the upgrade EFI/BOOT still the other system's, its partition the same" "$(mcopy -n -i "$E" ::/EFI/BOOT/BOOTX64.EFI - 2>/dev/null | cmp -s - "$A/esp/BOOTX64.EFI" && [ "$(oth_sum)" = "$other_before" ] && echo ok || echo changed)"
+        start_efi alongside-after "$D/disk.img" ""
+        if wait_text "login:" 120; then send tester; wait_text "Password:" 10; send "$up"; send 'echo IN-$(id -un)'; wait_text "IN-tester" 20; fi
+        send poweroff; wait_text "remounted read-only" 30; stop 15
+        check "alongside: a login after the upgrade" "$(grep -aq IN-tester "$S.txt" && echo ok || echo "no (log $S.txt)")"
+    fi
 fi
 [ $fails = 0 ] && msg "installer-test $ARCH: all checks passed" || msg "installer-test $ARCH: $fails checks failed"
 exit $fails
