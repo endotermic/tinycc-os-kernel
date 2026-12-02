@@ -13,7 +13,13 @@
 #     not written (its first and last MiB unchanged): an unmarked disk, a marked disk smaller
 #     than 10 GiB, a marker without user_hash, a marker with a published password's hash.
 #
-#   tests/installer/run.sh [--arch x86_64|i386] [--only interactive|refusals]
+#  3. stage 5 (comfort): an automatic install on OVMF with a persistent NVRAM: the installer's
+#     UEFI boot entry, and the disk booted through it ("Autarkeia OS" in OVMF's log); a login,
+#     a file written, autarkeia-install --kernel (the old kernel kept as bzImage.prev); then the
+#     ISO's upgrade (tcc.install=upgrade): /etc/shadow unchanged, the file still there, the
+#     upgrade recorded, a login afterwards.
+#
+#   tests/installer/run.sh [--arch x86_64|i386] [--only interactive|refusals|comfort]
 #
 # Logs and disks in build/<arch>/installer-test/; each QEMU run is capped (TIMEOUT, default
 # 600 s for an install, 120 s for a refusal) and at 2000 MB.  Exit status: failed checks.
@@ -43,10 +49,28 @@ start() {
     S=$D/$1.log; rm -f "$S" "$D/in.fifo"; mkfifo "$D/in.fifo"
     if [ -n "$3" ]; then set -- "$@" -drive file="$ISO",media=cdrom,readonly=on -boot d -smbios "type=11,value=$3"; fi
     disk=$2; shift 3
-    $scope timeout "${TIMEOUT:-600}" qemu-system-x86_64 -machine pc,accel=kvm:tcg -m 1024 -smp 2 \
+    # EFI=1: q35 with OVMF and the persistent NVRAM $D/vars.fd (made fresh by the caller)
+    if [ -n "${EFI:-}" ]; then
+        set -- -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -drive if=pflash,format=raw,file="$D/vars.fd" "$@"
+        mach=q35 cpus=1
+    else mach=pc cpus=2; fi
+    $scope timeout "${TIMEOUT:-600}" qemu-system-x86_64 -machine $mach,accel=kvm:tcg -m 1024 -smp $cpus \
         -display none -monitor none -serial stdio -no-reboot ${NET:--net none} \
         -drive file="$disk",format=raw "$@" < "$D/in.fifo" > "$S" 2>&1 &
     qpid=$!; exec 3>"$D/in.fifo"
+}
+# start_efi NAME DISK OEM: start on OVMF, again (at most 3 times) when OVMF hangs at power-on
+# (no "BdsDxe" line within 45 s: it happens now and then on this host, with any serial backend
+# and CPU count; the NVRAM file is not changed before that point)
+start_efi() {
+    for try in 1 2 3; do
+        EFI=1 start "$@"
+        wait_text "BdsDxe" 45 && { EFI=; return 0; }
+        echo "   (OVMF hung at its start, try $try: again)"
+        stop 0
+    done
+    EFI=
+    return 1
 }
 wait_text() { # TEXT SECONDS
     i=0; while [ $i -lt $(($2 * 2)) ]; do grep -aqF -- "$1" "$S" 2>/dev/null && return 0; kill -0 $qpid 2>/dev/null || break; sleep 0.5; i=$((i + 1)); done
@@ -61,7 +85,7 @@ stop() { # SECONDS to wait for QEMU to end by itself
 ends() { { dd if="$1" bs=1M count=1 status=none; dd if="$1" bs=1M skip=$(( $(stat -c %s "$1") / 1048576 - 1 )) status=none; } | sha256sum | cut -c1-16; }
 
 # ---- 1. interactive ------------------------------------------------------------------------
-if [ "$ONLY" != refusals ]; then
+if [ -z "$ONLY" ] || [ "$ONLY" = interactive ]; then
     msg "installer-test $ARCH: interactive install"
     rp="root-$(head -c 6 /dev/urandom | base64 | tr -dc a-zA-Z0-9)"; up="user-$(head -c 6 /dev/urandom | base64 | tr -dc a-zA-Z0-9)"
     rm -f "$D/disk.img"; truncate -s 12G "$D/disk.img"
@@ -118,7 +142,7 @@ refusal() { # NAME SIZE MARKER-FILE|"" EXPECTED-TEXT
     check "refused: $1: the disk not written" "$([ "$(ends "$D/r.img")" = "$before" ] && echo ok || echo "it changed")"
     rm -f "$D/r.img"
 }
-if [ "$ONLY" != interactive ]; then
+if [ -z "$ONLY" ] || [ "$ONLY" = refusals ]; then
     msg "installer-test $ARCH: refusals of the automatic mode"
     good=$(printf 'good-pass-1' | openssl passwd -6 -stdin)
     printf 'TCC-INSTALL-DISK\nroot_hash=%s\nuser=tester\nuser_hash=%s\n' "$good" "$good" > "$D/m-good"
@@ -129,6 +153,47 @@ if [ "$ONLY" != interactive ]; then
     refusal "a marker without user_hash"  12G "$D/m-nouser"     "lacks root_hash, user or user_hash"
     refusal "a published password's hash" 12G "$D/m-published" "one of the live image's published ones"
     rm -f "$D"/m-*
+fi
+# ---- 3. stage 5: the UEFI boot entry, --kernel, --upgrade -------------------------------------
+if [ -z "$ONLY" ] || [ "$ONLY" = comfort ]; then
+    msg "installer-test $ARCH: install on OVMF (persistent NVRAM): the UEFI boot entry"
+    cp /usr/share/OVMF/OVMF_VARS_4M.fd "$D/vars.fd"
+    up="user-$(head -c 6 /dev/urandom | base64 | tr -dc a-zA-Z0-9)"; rp="root-$(head -c 6 /dev/urandom | base64 | tr -dc a-zA-Z0-9)"
+    rm -f "$D/disk.img"; truncate -s 12G "$D/disk.img"
+    printf 'TCC-INSTALL-DISK\nroot_hash=%s\nuser=tester\nuser_hash=%s\ndefault=3\nswap=0\n' \
+        "$(printf '%s' "$rp" | openssl passwd -6 -stdin)" "$(printf '%s' "$up" | openssl passwd -6 -stdin)" > "$D/marker"
+    dd if="$D/marker" of="$D/disk.img" conv=notrunc status=none; rm -f "$D/marker"
+    start_efi install-efi "$D/disk.img" "menu=install tcc.install=auto console=ttyS0"
+    wait_text "install: finished with status" 600; stop 10
+    check "OVMF install: install: done" "$(grep -aq '^install: done' "$S.txt" && echo ok || echo "no (log $S.txt)")"
+    check "OVMF install: a firmware boot entry, first in BootOrder" "$(grep -aq 'firmware boot entry Boot[0-9A-F]* "Autarkeia OS".*first in BootOrder' "$S.txt" && echo ok || echo "no (log $S.txt)")"
+    off=$(( $(sfdisk -d "$D/disk.img" | awk -F'[=,]' '/name="autarkeia"/ { gsub(/ /, "", $2); print $2 }') * 512 )); I="$D/disk.img?offset=$off"
+    shadow1=$(debugfs -R "cat /etc/shadow" "$I" 2>/dev/null | sha256sum)
+
+    msg "installer-test $ARCH: the disk alone on that NVRAM; a login, a file, autarkeia-install --kernel"
+    start_efi boot-efi "$D/disk.img" ""
+    if wait_text "login:" 120; then
+        send tester; wait_text "Password:" 10; send "$up"; send 'echo kept-$$ > ~/keep; echo IN-$(id -un)'; wait_text "IN-tester" 20
+        send su; wait_text "Password:" 10; send "$rp"
+        send 'cp /boot/efi/boot/bzImage /tmp/new-bzImage && autarkeia-install --kernel /tmp/new-bzImage; echo KERNEL-$?; ls /boot/efi/boot'; wait_text "KERNEL-" 60
+    fi
+    send poweroff; wait_text "remounted read-only" 30; stop 15
+    check "booted through the firmware entry" "$(grep -aq 'BdsDxe: starting Boot[0-9A-F]* "Autarkeia OS"' "$S.txt" && echo ok || echo "no (log $S.txt)")"
+    check "--kernel: the new kernel in place, the old kept" "$(grep -aq 'KERNEL-0' "$S.txt" && grep -aq 'bzImage.prev' "$S.txt" && echo ok || echo "no (log $S.txt)")"
+
+    msg "installer-test $ARCH: the ISO's upgrade (tcc.install=upgrade) of that disk, on SeaBIOS"
+    EFI=
+    start upgrade "$D/disk.img" "menu=install tcc.install=upgrade console=ttyS0"
+    wait_text "install: finished with status" 600; stop 10
+    check "upgrade: done" "$(grep -aq '^install: done: upgraded' "$S.txt" && echo ok || echo "no (log $S.txt)")"
+    check "upgrade: /etc/shadow unchanged" "$([ "$(debugfs -R "cat /etc/shadow" "$I" 2>/dev/null | sha256sum)" = "$shadow1" ] && echo ok || echo "it changed")"
+    check "upgrade: the user's file kept" "$(debugfs -R 'cat /home/tester/keep' "$I" 2>/dev/null | grep -q '^kept-' && echo ok || echo "gone")"
+    check "upgrade: recorded in /etc/autarkeia-installed" "$(debugfs -R 'cat /etc/autarkeia-installed' "$I" 2>/dev/null | grep -q '^upgraded=' && echo ok || echo no)"
+    check "upgrade: no demo account came back" "$(debugfs -R 'stat /home/ada' "$I" 2>&1 | grep -q 'not found' && ! debugfs -R 'cat /etc/passwd' "$I" 2>/dev/null | grep -q '^ada:' && echo ok || echo "ada is there")"
+    start after-upgrade "$D/disk.img" ""
+    if wait_text "login:" 120; then send tester; wait_text "Password:" 10; send "$up"; send 'echo IN-$(id -un)-$(cat ~/keep)'; wait_text "IN-tester-kept-" 20; fi
+    send poweroff; wait_text "remounted read-only" 30; stop 15
+    check "after the upgrade: login, the file there" "$(grep -aq 'IN-tester-kept-' "$S.txt" && echo ok || echo "no (log $S.txt)")"
 fi
 [ $fails = 0 ] && msg "installer-test $ARCH: all checks passed" || msg "installer-test $ARCH: $fails checks failed"
 exit $fails

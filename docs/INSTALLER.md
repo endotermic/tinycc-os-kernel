@@ -295,6 +295,43 @@ alone; extra local commits on `patched` stop it (export them first).  Checked on
 tinycc's `patched` gets the same tree as the host's own src/tinycc (809042db), make's base
 the release; in the installed guest the test above.
 
+Status 2026-12-02, **stage 5 (comfort): done.**
+
+- **The UEFI boot entry.**  Booted on UEFI, the installer writes `Boot####` "Autarkeia OS"
+  through efivarfs (mounted on `/sys/firmware/efi/efivars` when needed): an EFI_LOAD_OPTION
+  with the ESP's hard-drive device path (partition 2, GPT, its PARTUUID, start and size) and
+  the file path of the removable image the firmware's word size calls for
+  (`/sys/firmware/efi/fw_platform_size`: `\EFI\BOOT\BOOTX64.EFI` or `BOOTIA32.EFI`), then
+  `BootOrder` with it first and the firmware's other entries after it (efivarfs' immutable flag
+  cleared first).  An entry of ours for the same partition is reused; `--no-nvram` skips it;
+  on BIOS it says there is nothing to do.  OVMF boots through it ("BdsDxe: starting Boot0005
+  "Autarkeia OS" from HD(2,GPT,...)/\EFI\BOOT\BOOTX64.EFI").
+- **`autarkeia-install --upgrade`** (from the live medium; `tcc.install=upgrade` runs it
+  unattended on the one installed disk and powers off): the installed disk is the one with an
+  "EFI System" partition holding `/autarkeia/installed` and an "autarkeia" partition (found by
+  the GPT names in `/sys/block/*/*/uevent`'s PARTNAME); `e2fsck -p`, then the system image, the
+  self-hosting image and the firmware unpacked over the root while `/etc/passwd`, `shadow`,
+  `group`, `hostname`, `fstab` and `autarkeia-installed` are saved and put back (`/home`,
+  `/root` and `/usr/src/autarkeia` are not in the images and stay; the demo homes the images
+  carry are removed again), `upgraded=DATE version=...` appended to the record, the new kernel
+  on the ESP with the old one as `boot/bzImage.prev`, the EFI images and modules, grub.cfg from
+  the new templates with the same PARTUUIDs and default entry, the MBR boot code and core.img,
+  the UEFI entry again; verified.
+- **`autarkeia-install --kernel FILE`** on the running installed system (a kernel build-kernel
+  made): checked to be a bzImage ("HdrS"), the running kernel kept as `bzImage.prev`, the new
+  one in place.  grub.cfg's last entry boots `bzImage.prev`.
+- **The JWM menu** has "Install Autarkeia OS to a hard disk": mlterm running the installer as
+  root (`su`, no password on the live system) and waiting for Enter at the end.  On an
+  installed system the installer refuses a fresh install and names the upgrade and `--kernel`.
+
+`tests/installer/run.sh --only comfort`: an automatic install on OVMF with a persistent NVRAM
+file (the entry written, first in BootOrder), the disk booted alone through that entry, a
+login, a file written, `--kernel`, then the ISO's upgrade on SeaBIOS: `/etc/shadow` byte for
+byte the same, the file kept, the upgrade recorded, no demo account back, a login afterwards.
+All pass on x86_64.  (OVMF on this host hangs at power-on about one run in three or four, with
+any CPU count or serial backend; the test starts such a run again when no "BdsDxe" line comes
+within 45 s.)
+
 ## The host side: `install.sh --mode disk`
 
 A third mode next to `raw` and `files`, for a drive attached to the host (USB-SATA adapter,

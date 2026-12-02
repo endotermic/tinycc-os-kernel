@@ -926,9 +926,11 @@ int main(void)
      * test): the unattended install onto the disk marked TCC-INSTALL-DISK, then power off */
     if (!installed && (p = strstr(s, "tcc.install")) && (p == s || p[-1] == ' ')) {
         int rc;
-        char *au = strstr(s, "tcc.install=auto");
-        if (au && (au == s || au[-1] == ' ')) {
-            rc = runl("/usr/sbin/autarkeia-install", "--auto", NULL);
+        char *au = strstr(s, "tcc.install=auto"), *up = strstr(s, "tcc.install=upgrade");
+        if ((au && (au == s || au[-1] == ' ')) || (up && (up == s || up[-1] == ' '))) {
+            /* =auto: install onto the marked disk; =upgrade: upgrade the one installed disk */
+            rc = au && (au == s || au[-1] == ' ') ? runl("/usr/sbin/autarkeia-install", "--auto", NULL)
+                                                  : runl("/usr/sbin/autarkeia-install", "--upgrade", "--auto", NULL);
             printf("*** install: finished with status %d, shutting down\n", rc);
             power_off();
         }

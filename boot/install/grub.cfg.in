@@ -21,3 +21,7 @@ menuentry "Autarkeia OS: text console, serial first" {
     echo "Loading Linux ..."
     linux /boot/bzImage root=PARTUUID=@ROOT_PARTUUID@ rootfstype=ext4 ro rootwait init=/init console=tty0 console=ttyS0
 }
+menuentry "Autarkeia OS: the previous kernel (kept by an upgrade or autarkeia-install --kernel), text console" {
+    echo "Loading the previous Linux ..."
+    linux /boot/bzImage.prev root=PARTUUID=@ROOT_PARTUUID@ rootfstype=ext4 ro rootwait init=/init console=ttyS0 console=tty0
+}

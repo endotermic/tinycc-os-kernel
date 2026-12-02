@@ -35,6 +35,10 @@
         <Program icon="web-browser" label="Web browser (NetSurf)">netsurf</Program>
         <Dynamic icon="wallpaper" label="Wallpaper">exec:wallpaper -m</Dynamic>
         <Separator/>
+        <!-- the hard disk installer (docs/INSTALLER.md) in a terminal, as root: su asks no
+             password on the live system; on an installed one the installer says how to upgrade -->
+        <Program icon="terminal" label="Install Autarkeia OS to a hard disk">mlterm -T "Install Autarkeia OS" -e su -c "/usr/sbin/autarkeia-install; echo; echo Press Enter to close this window.; read x" root</Program>
+        <Separator/>
         <Restart label="Restart JWM" icon="restart"/>
         <Exit label="Log out" confirm="true" icon="exit"/>
         <Separator/>

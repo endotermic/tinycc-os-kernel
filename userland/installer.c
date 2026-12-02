@@ -26,7 +26,16 @@
  *  8. read back and compared, e2fsck -fn on the root, "install: done".
  *
  * Usage: autarkeia-install [--disk NAME] [--yes] [--user NAME] [--hostname NAME] [--swap MIB]
- *                          [--no-selfhost] [--no-firmware] [--default N] [--auto] [--list]
+ *                          [--no-selfhost] [--no-firmware] [--no-nvram] [--default N] [--auto] [--list]
+ *        autarkeia-install --upgrade [--disk NAME] [--yes] [--auto]   (from the live medium)
+ *        autarkeia-install --kernel FILE                              (on the installed system)
+ *   --upgrade  a newer system from this medium onto the installed disk: the images, the
+ *            firmware, the kernel (the old one kept as /boot/bzImage.prev), GRUB and grub.cfg;
+ *            /etc/passwd, shadow, group, hostname, fstab, /home, /root, /usr/src/autarkeia stay
+ *   --kernel FILE  a self-built kernel (build-kernel's) onto the running installed system's
+ *            ESP, the running one kept as /boot/bzImage.prev (GRUB's last entry)
+ *   --no-nvram  no UEFI boot entry (by default, booted on UEFI: Boot#### "Autarkeia OS" for the
+ *            ESP's \EFI\BOOT image, first in BootOrder)
  *   --auto   the unattended test mode (tcc.install=auto): the one disk marked TCC-INSTALL-DISK,
  *            its marker's root_hash, user, user_hash and options, no questions; powers off
  *            afterwards when run by /init
@@ -61,7 +70,8 @@
 #define MIB (1024ULL * 1024)
 
 static char medium[256] = MEDIUM;
-static int opt_auto, opt_yes, opt_selfhost = 1, opt_firmware = 1, opt_default = 0, opt_list;
+static int opt_auto, opt_yes, opt_selfhost = 1, opt_firmware = 1, opt_default = 0, opt_list, opt_nvram = 1, opt_upgrade;
+static char opt_kernel[256];
 static long opt_swap = -1;          /* MiB; -1: the default, min(RAM, 2 GiB) */
 static char opt_disk[64], opt_user[40], opt_hostname[64] = "autarkeia";
 static char root_hash[160], user_hash[160];
@@ -570,6 +580,144 @@ static int part_node(const char *disk, int n, char *out, size_t len)
     return -1;
 }
 
+/* ---- the UEFI boot entry ------------------------------------------------------------------- */
+
+/* the ioctls of <linux/fs.h> for efivarfs' immutable files */
+#define FS_IOC_GETFLAGS _IOR('f', 1, long)
+#define FS_IOC_SETFLAGS _IOW('f', 2, long)
+#define FS_IMMUTABLE_FL 0x00000010
+#define EFIVARS "/sys/firmware/efi/efivars"
+#define GLOBAL_GUID "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+
+/* a variable's data (after efivarfs' 4 attribute bytes); its length, -1 if there is none */
+static int efi_read(const char *name, unsigned char *buf, int cap)
+{
+    char p[200];
+    unsigned char tmp[4096];
+    int fd, n;
+    snprintf(p, sizeof p, EFIVARS "/%s-" GLOBAL_GUID, name);
+    if ((fd = open(p, O_RDONLY)) < 0)
+        return -1;
+    n = read(fd, tmp, sizeof tmp);
+    close(fd);
+    if (n < 4)
+        return -1;
+    n -= 4;
+    if (n > cap)
+        n = cap;
+    memcpy(buf, tmp + 4, n);
+    return n;
+}
+
+/* write a variable (non-volatile, boot and runtime access): one write of attributes + data,
+ * after clearing the immutable flag efivarfs puts on existing variables */
+static int efi_write(const char *name, const unsigned char *data, int len)
+{
+    char p[200];
+    unsigned char buf[4096];
+    long flags;
+    int fd, ok;
+    snprintf(p, sizeof p, EFIVARS "/%s-" GLOBAL_GUID, name);
+    if ((fd = open(p, O_RDONLY)) >= 0) {
+        if (ioctl(fd, FS_IOC_GETFLAGS, &flags) == 0 && (flags & FS_IMMUTABLE_FL)) {
+            flags &= ~FS_IMMUTABLE_FL;
+            ioctl(fd, FS_IOC_SETFLAGS, &flags);
+        }
+        close(fd);
+    }
+    put32(buf, 7);      /* EFI_VARIABLE_NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS */
+    memcpy(buf + 4, data, len);
+    if ((fd = open(p, O_WRONLY | O_CREAT, 0644)) < 0)
+        return -1;
+    ok = write(fd, buf, len + 4) == len + 4;
+    close(fd);
+    return ok ? 0 : -1;
+}
+
+/* Boot#### "Autarkeia OS" for the ESP (partition PARTN, at FIRST, SECTORS long, GPT GUID UB),
+ * first in BootOrder; the firmware's other entries stay.  An entry of ours from an earlier
+ * install on this partition is reused. */
+static void efi_boot_entry(int partn, uint64_t first, uint64_t nsect, const unsigned char *ub)
+{
+    static const char desc[] = "Autarkeia OS";
+    unsigned char opt[512], cur[512], order[512];
+    char bits[8], path[40], name[16];
+    int n = 0, fplen, num = -1, olen, i;
+    if (!exists("/sys/firmware/efi")) {
+        step("BIOS boot (no UEFI): no firmware boot entry needed");
+        return;
+    }
+    mkdir(EFIVARS, 0755);
+    if (!exists(EFIVARS "/BootOrder-" GLOBAL_GUID) && mount("efivarfs", EFIVARS, "efivarfs", 0, NULL) != 0 && errno != EBUSY) {
+        step("UEFI: cannot mount efivarfs (%s): no firmware boot entry; the disk boots by the removable path", strerror(errno));
+        return;
+    }
+    /* the firmware's word size picks the image: 32-bit UEFI starts BOOTIA32.EFI */
+    first_line("/sys/firmware/efi/fw_platform_size", bits, sizeof bits);
+    snprintf(path, sizeof path, "\\EFI\\BOOT\\%s", strcmp(bits, "32") ? "BOOTX64.EFI" : "BOOTIA32.EFI");
+    /* EFI_LOAD_OPTION: attributes (active), the device path's length, the description
+     * (UTF-16, NUL), then the device path: hard drive (GPT partition), file path, end */
+    put32(opt, 1);
+    n = 6;
+    for (i = 0; desc[i]; i++, n += 2)
+        put16(opt + n, desc[i]);
+    put16(opt + n, 0), n += 2;
+    fplen = n;
+    opt[n] = 4; opt[n + 1] = 1; put16(opt + n + 2, 42);
+    put32(opt + n + 4, partn);
+    put64(opt + n + 8, first);
+    put64(opt + n + 16, nsect);
+    memcpy(opt + n + 24, ub, 16);
+    opt[n + 40] = 2;        /* GPT */
+    opt[n + 41] = 2;        /* signature: a GUID */
+    n += 42;
+    {
+        int plen = 4 + 2 * (strlen(path) + 1);
+        opt[n] = 4; opt[n + 1] = 4; put16(opt + n + 2, plen);
+        for (i = 0; path[i]; i++)
+            put16(opt + n + 4 + 2 * i, path[i]);
+        put16(opt + n + 4 + 2 * i, 0);
+        n += plen;
+    }
+    opt[n] = 0x7f; opt[n + 1] = 0xff; put16(opt + n + 2, 4);
+    n += 4;
+    put16(opt + 4, n - fplen);
+    /* an entry of ours for this partition already (same description and partition GUID), else
+     * the first free number */
+    for (i = 0; i < 0x100 && num < 0; i++) {
+        int l;
+        snprintf(name, sizeof name, "Boot%04X", i);
+        if ((l = efi_read(name, cur, sizeof cur)) > fplen + 40 && !memcmp(cur + 6, opt + 6, fplen - 6) && !memcmp(cur + fplen + 24, ub, 16))
+            num = i;
+    }
+    for (i = 0; i < 0x100 && num < 0; i++) {
+        snprintf(name, sizeof name, "Boot%04X", i);
+        if (efi_read(name, cur, sizeof cur) < 0)
+            num = i;
+    }
+    if (num < 0) {
+        step("UEFI: no free Boot#### number: no firmware boot entry");
+        return;
+    }
+    snprintf(name, sizeof name, "Boot%04X", num);
+    if (efi_write(name, opt, n)) {
+        step("UEFI: writing %s failed (%s): the disk boots by the removable path", name, strerror(errno));
+        return;
+    }
+    /* BootOrder: ours first, the others after it in their order */
+    olen = efi_read("BootOrder", cur, sizeof cur);
+    put16(order, num);
+    n = 2;
+    for (i = 0; i + 1 < olen; i += 2)
+        if ((cur[i] | cur[i + 1] << 8) != num)
+            memcpy(order + n, cur + i, 2), n += 2;
+    if (efi_write("BootOrder", order, n)) {
+        step("UEFI: writing BootOrder failed (%s)", strerror(errno));
+        return;
+    }
+    step("UEFI: firmware boot entry %s \"%s\" (%s on the ESP), first in BootOrder", name, desc, path);
+}
+
 /* ---- the templates ------------------------------------------------------------------------ */
 
 struct kv { const char *k; char v[256]; };
@@ -844,6 +992,8 @@ static void install(struct disk *k)
             die("writing the boot code failed");
     }
 
+    if (opt_nvram)
+        efi_boot_entry(2, pt[1].first, pt[1].last - pt[1].first + 1, pt[1].ub);
     step("verifying");
     sync();
     {
@@ -866,6 +1016,206 @@ static void install(struct disk *k)
     step("done: Autarkeia OS %s installed on %s for %s (root PARTUUID=%s); remove the medium and reboot", ver, dev, opt_user, pt[np - 1].uuid);
 }
 
+/* ---- --kernel: a new kernel for the running installed system ----------------------------- */
+
+static int kernel_only(void)
+{
+    char head[0x206];
+    int fd = open(opt_kernel, O_RDONLY);
+    if (!exists("/etc/autarkeia-installed") || !exists("/boot/efi/boot/bzImage"))
+        die("--kernel is for an installed system with its ESP on /boot/efi (this is %s)", exists("/etc/autarkeia-installed") ? "one without /boot/efi/boot/bzImage" : "not an installed system");
+    if (fd < 0 || read(fd, head, sizeof head) != sizeof head || memcmp(head + 0x202, "HdrS", 4))
+        die("%s is not a Linux bzImage", opt_kernel);
+    close(fd);
+    step("the kernel %s onto the ESP; the running one kept as /boot/bzImage.prev (GRUB's last entry)", opt_kernel);
+    if (sh("cp /boot/efi/boot/bzImage /boot/efi/boot/bzImage.prev && cp '%s' /boot/efi/boot/bzImage.new && mv /boot/efi/boot/bzImage.new /boot/efi/boot/bzImage && sync", opt_kernel))
+        die("copying the kernel failed");
+    if (!same(opt_kernel, "/boot/efi/boot/bzImage"))
+        die("the kernel on the ESP differs from %s", opt_kernel);
+    step("done: the next boot starts it; GRUB's last entry starts the previous kernel");
+    return 0;
+}
+
+/* ---- --upgrade: a newer system from the medium onto an installed disk ---------------------- */
+
+/* the partition of DISK whose GPT name is NAME ("/dev/sda4"); 0 if found */
+static int part_by_name(const char *disk, const char *pname, char *out, size_t len, int *num)
+{
+    char p[300], v[64];
+    DIR *d;
+    struct dirent *e;
+    snprintf(p, sizeof p, "/sys/block/%s", disk);
+    if (!(d = opendir(p)))
+        return -1;
+    while ((e = readdir(d))) {
+        FILE *f;
+        char line[200];
+        if (strncmp(e->d_name, disk, strlen(disk)))
+            continue;
+        snprintf(p, sizeof p, "/sys/block/%s/%s/uevent", disk, e->d_name);
+        v[0] = 0;
+        if ((f = fopen(p, "r"))) {
+            while (fgets(line, sizeof line, f)) {
+                line[strcspn(line, "\n")] = 0;
+                if (!strncmp(line, "PARTNAME=", 9))
+                    snprintf(v, sizeof v, "%s", line + 9);
+                if (!strncmp(line, "PARTN=", 6) && num)
+                    *num = atoi(line + 6);
+            }
+            fclose(f);
+        }
+        if (!strcmp(v, pname)) {
+            snprintf(out, len, "/dev/%s", e->d_name);
+            closedir(d);
+            return 0;
+        }
+    }
+    closedir(d);
+    return -1;
+}
+
+/* an installed disk: an "EFI System" partition with /autarkeia/installed and an "autarkeia" one */
+static int is_installed_disk(const struct disk *k)
+{
+    char esp[80], root[80];
+    int ok = 0;
+    if (k->medium || k->mounted || part_by_name(k->name, "EFI System", esp, sizeof esp, NULL)
+        || part_by_name(k->name, "autarkeia", root, sizeof root, NULL))
+        return 0;
+    mkdir("/mnt", 0755);
+    mkdir("/mnt/probe", 0755);
+    if (mount(esp, "/mnt/probe", "vfat", MS_RDONLY, NULL) == 0) {
+        ok = exists("/mnt/probe/autarkeia/installed");
+        umount("/mnt/probe");
+    }
+    return ok;
+}
+
+static void kv_from(const char *file, const char *key, char *out, size_t len)
+{
+    char *t = read_file(file, NULL), k[64], *p;
+    out[0] = 0;
+    snprintf(k, sizeof k, "%s", key);
+    for (p = t; p && (p = strstr(p, k)); p++)
+        if (p == t || p[-1] == '\n' || p[-1] == ' ') {
+            p += strlen(k);
+            snprintf(out, len, "%.*s", (int)strcspn(p, " \n"), p);
+            break;
+        }
+    free(t);
+}
+
+static int upgrade(struct disk *k)
+{
+    char dev[80], p_esp[80], p_root[80], keep[] = "/tmp/autarkeia-keep", v[256], ver[128] = "?", commit[64] = "?";
+    int espn = 2, rc;
+    static const char *kept[] = { "etc/passwd", "etc/shadow", "etc/group", "etc/hostname", "etc/fstab", "etc/autarkeia-installed", NULL };
+    snprintf(dev, sizeof dev, "/dev/%s", k->name);
+    if (part_by_name(k->name, "EFI System", p_esp, sizeof p_esp, &espn) || part_by_name(k->name, "autarkeia", p_root, sizeof p_root, NULL))
+        die("%s has no ESP and autarkeia root partition", dev);
+    step("upgrading the system on %s (root %s, ESP %s): the accounts, host name, /home, /root and /usr/src/autarkeia stay", dev, p_root, p_esp);
+    rc = runl("e2fsck", "-p", p_root, NULL);
+    if (rc >= 4)
+        die("e2fsck %s found errors it could not correct: run it by hand first", p_root);
+    mkdir("/mnt", 0755);
+    mkdir(TARGET, 0755);
+    if (mount(p_root, TARGET, "ext4", 0, NULL))
+        die("cannot mount %s: %s", p_root, strerror(errno));
+    if (!exists(TARGET "/etc/autarkeia-installed"))
+        die("%s has no /etc/autarkeia-installed: not an installed Autarkeia OS", p_root);
+    sh("rm -rf %s && mkdir -p %s/etc", keep, keep);
+    for (int i = 0; kept[i]; i++)
+        if (sh("[ ! -e %s/%s ] || cp -a %s/%s %s/%s", TARGET, kept[i], TARGET, kept[i], keep, kept[i]))
+            die("saving /%s failed", kept[i]);
+    kv_from(TARGET "/etc/autarkeia-installed", "root_partuuid=", v, sizeof v);
+    set("ROOT_PARTUUID", "%s", v);
+    {   /* the ESP's PARTUUID and the default entry, from the installed fstab and grub.cfg */
+        char *f = read_file(TARGET "/etc/fstab", NULL), *q = f ? strstr(f, "/boot/efi") : NULL, *b = q;
+        while (b && b > f && b[-1] != '\n')
+            b--;
+        if (b && !strncmp(b, "PARTUUID=", 9))
+            set("ESP_PARTUUID", "%.*s", (int)strcspn(b + 9, " \t"), b + 9);
+        free(f);
+    }
+    step("unpacking the new system%s over it", opt_selfhost ? " and the self-hosting image" : "");
+    if (sh("cd %s && gzip -dc %s/boot/initramfs.cpio.gz | cpio -idmu 2>/dev/null", TARGET, medium) && !exists(TARGET "/bin/busybox"))
+        die("unpacking the system image failed");
+    if (opt_selfhost && sh("cd %s && cpio -idmu < %s/boot/initramfs-selfhost.cpio 2>/dev/null", TARGET, medium))
+        die("unpacking the self-hosting image failed");
+    if (opt_firmware && sh("mkdir -p %s/lib/firmware && cp -a %s/firmware/. %s/lib/firmware/ && rm -f %s/lib/firmware/.id", TARGET, medium, TARGET, TARGET))
+        die("copying the firmware failed");
+    for (int i = 0; kept[i]; i++)
+        sh("[ ! -e %s/%s ] || cp -a %s/%s %s/%s", keep, kept[i], keep, kept[i], TARGET, kept[i]);
+    sh("rm -rf %s/home/ada %s/home/grace %s/home/dennis %s", TARGET, TARGET, TARGET, keep);
+    {
+        char *s2 = read_file(TARGET "/etc/os-release", NULL), *q;
+        if (s2 && (q = strstr(s2, "\nVERSION=\"")))
+            snprintf(ver, sizeof ver, "%.*s", (int)strcspn(q + 10, "\""), q + 10);
+        free(s2);
+    }
+    {   /* the record: when, to what */
+        FILE *f = fopen(TARGET "/etc/autarkeia-installed", "a");
+        time_t now = time(NULL);
+        char d[32];
+        strftime(d, sizeof d, "%Y-%m-%dT%H:%M:%SZ", gmtime(&now));
+        if (f) {
+            fprintf(f, "upgraded=%s version=%s\n", d, ver);
+            fclose(f);
+        }
+    }
+    step("the boot loader: the new kernel (the old one kept as /boot/bzImage.prev), GRUB, grub.cfg");
+    mkdir(ESPMNT, 0755);
+    if (mount(p_esp, ESPMNT, "vfat", 0, NULL))
+        die("cannot mount %s: %s", p_esp, strerror(errno));
+    kv_from(ESPMNT "/boot/grub/grub.cfg", "set default=", v, sizeof v);
+    set("DEFAULT", "%s", *v ? v : "0");
+    if (sh("cp %s/boot/bzImage %s/boot/bzImage.prev && cp %s/boot/bzImage %s/boot/bzImage && cp %s/install/grub/BOOTX64.EFI %s/EFI/BOOT/ && "
+           "{ [ ! -f %s/install/grub/BOOTIA32.EFI ] || cp %s/install/grub/BOOTIA32.EFI %s/EFI/BOOT/; } && cp -r %s/install/grub/modules/. %s/boot/grub/",
+           ESPMNT, ESPMNT, medium, ESPMNT, medium, ESPMNT, medium, medium, ESPMNT, medium, ESPMNT))
+        die("updating the ESP failed");
+    {
+        char *g = fill("grub.cfg.in");
+        write_file(ESPMNT "/boot/grub/grub.cfg", g, 0644);
+        free(g);
+    }
+    if (sh("dd if=%s/install/grub/mbr.bin of=%s bs=440 count=1 conv=notrunc 2>/dev/null && dd if=%s/install/grub/core.img of=%s bs=512 seek=2048 conv=notrunc 2>/dev/null",
+           medium, dev, medium, dev))
+        die("writing the boot code failed");
+    if (opt_nvram) {
+        char p[300], v2[64];
+        unsigned long long first = 0, size = 0;
+        unsigned char ub[16];
+        snprintf(p, sizeof p, "/sys/class/block/%s/start", p_esp + 5);
+        first_line(p, v2, sizeof v2);
+        first = strtoull(v2, NULL, 10);
+        snprintf(p, sizeof p, "/sys/class/block/%s/size", p_esp + 5);
+        first_line(p, v2, sizeof v2);
+        size = strtoull(v2, NULL, 10);
+        for (struct kv *x = vals; x->k; x++)
+            if (!strcmp(x->k, "ESP_PARTUUID") && *x->v) {
+                guid_bytes(x->v, ub);
+                efi_boot_entry(espn, first, size, ub);
+            }
+    }
+    step("verifying");
+    sync();
+    {
+        char a[300];
+        int bad = 0;
+        snprintf(a, sizeof a, "%s/boot/bzImage", medium);
+        if (!same(a, ESPMNT "/boot/bzImage")) { printf("install: the kernel on the ESP differs\n"); bad = 1; }
+        umount(ESPMNT);
+        umount(TARGET);
+        sync();
+        if (runl("e2fsck", "-fn", p_root, NULL)) { printf("install: e2fsck -fn %s reports problems\n", p_root); bad = 1; }
+        if (bad)
+            die("verification failed");
+    }
+    (void)commit;
+    step("done: upgraded %s to Autarkeia OS %s; remove the medium and reboot", dev, ver);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     struct disk *k = NULL;
@@ -878,6 +1228,9 @@ int main(int argc, char **argv)
         else if (!strcmp(o, "--list")) opt_list = 1;
         else if (!strcmp(o, "--no-selfhost")) opt_selfhost = 0;
         else if (!strcmp(o, "--no-firmware")) opt_firmware = 0;
+        else if (!strcmp(o, "--no-nvram")) opt_nvram = 0;
+        else if (!strcmp(o, "--upgrade")) opt_upgrade = 1;
+        else if (!strcmp(o, "--kernel") && v) snprintf(opt_kernel, sizeof opt_kernel, "%s", argv[++i]);
         else if (!strcmp(o, "--disk") && v) snprintf(opt_disk, sizeof opt_disk, "%s", argv[++i]);
         else if (!strcmp(o, "--user") && v) snprintf(opt_user, sizeof opt_user, "%s", argv[++i]);
         else if (!strcmp(o, "--hostname") && v) snprintf(opt_hostname, sizeof opt_hostname, "%s", argv[++i]);
@@ -885,7 +1238,9 @@ int main(int argc, char **argv)
         else if (!strcmp(o, "--default") && v) opt_default = atoi(argv[++i]);
         else {
             printf("usage: autarkeia-install [--disk NAME] [--yes] [--user NAME] [--hostname NAME] [--swap MIB]\n"
-                   "                         [--no-selfhost] [--no-firmware] [--default 0-3] [--auto] [--list]\n"
+                   "                         [--no-selfhost] [--no-firmware] [--no-nvram] [--default 0-3] [--auto] [--list]\n"
+                   "       autarkeia-install --upgrade [--disk NAME] [--yes] [--auto]\n"
+                   "       autarkeia-install --kernel FILE\n"
                    "installs Autarkeia OS from the boot medium onto a whole disk (docs/INSTALLER.md)\n");
             return strcmp(o, "-h") && strcmp(o, "--help") ? 2 : 0;
         }
@@ -893,6 +1248,13 @@ int main(int argc, char **argv)
     if (getuid() != 0)
         die("run it as root (su)");
     setenv("PATH", "/usr/sbin:/usr/bin:/sbin:/bin", 1);
+    if (*opt_kernel)
+        return kernel_only();
+    /* the running system is an installed one: its own disk cannot be installed onto or upgraded
+     * while it runs from it */
+    if (exists("/etc/autarkeia-installed") && !opt_list)
+        die("this is an installed system: to upgrade it, boot a newer ISO and choose \"Install Autarkeia OS to a hard disk\" (then\n"
+            "  autarkeia-install --upgrade), or put a self-built kernel in place with  autarkeia-install --kernel FILE");
     find_medium();
     if (opt_selfhost && !medium_has("boot/initramfs-selfhost.cpio")) {
         if (opt_auto || opt_yes)
@@ -908,6 +1270,29 @@ int main(int argc, char **argv)
         return 0;
     }
 
+    /* --upgrade: an installed disk (with --auto: the only one) */
+    if (opt_upgrade) {
+        if (*opt_disk) {
+            if (!(k = disk_named(opt_disk)) || !is_installed_disk(k))
+                die("%s is not a disk with an installed Autarkeia OS", opt_disk);
+        } else
+            for (int i = 0; i < ndisks; i++)
+                if (is_installed_disk(&disks[i])) {
+                    if (k)
+                        die("more than one disk has an installed system: name one with --disk");
+                    k = &disks[i];
+                }
+        if (!k)
+            die("no disk with an installed Autarkeia OS");
+        if (!opt_auto && !opt_yes) {
+            printf("\nUpgrade the Autarkeia OS on %s (%.1f GiB, %s) from this medium?  The accounts, host name,\n"
+                   "/home, /root and /usr/src/autarkeia stay; the system files are replaced.\n", k->name, k->bytes / 1073741824.0, *k->model ? k->model : "no model");
+            ask("Type the disk's name to go on: ", a, sizeof a, 1);
+            if (strcmp(a, k->name))
+                die("not confirmed, nothing written");
+        }
+        return upgrade(k);
+    }
     /* the disk */
     if (opt_auto) {
         for (int i = 0; i < ndisks; i++)
