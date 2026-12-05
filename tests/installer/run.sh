@@ -124,15 +124,17 @@ if [ -z "$ONLY" ] || [ "$ONLY" = interactive ]; then
         msg "installer-test $ARCH: the installed disk alone on SeaBIOS: a login"
         # GRUB's default entry (the graphical login: the screen is the primary console): the
         # serial port has its own login; with the network, autarkeia-sync as root
-        NET="-nic user,model=e1000" start installed "$D/disk.img" ""
+        # 25 minutes for the session: autarkeia-sync's fetch and 222 git am runs take a while
+        # (on i386 more than the 10 minutes of the other runs)
+        NET="-nic user,model=e1000" TIMEOUT=1500 start installed "$D/disk.img" ""
         npatch=$(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$ROOT/patches/tinycc/series" | wc -l)
         if wait_text "login:" 120; then
             send tester2; wait_text "Password:" 10; send "$up"; send 'echo IN-$(id -un)-$(hostname)'
             wait_text "IN-tester2-box1" 20
             send su; wait_text "Password:" 10; send "$rp"; send 'echo ROOT-$(id -un)'; wait_text "ROOT-root" 10
-            send 'autarkeia-sync --no-pull tinycc; echo SYNC-DONE-$?'; wait_text "SYNC-DONE-" 600
+            send 'autarkeia-sync --no-pull tinycc; echo SYNC-DONE-$?'; wait_text "SYNC-DONE-" 1200
         fi
-        send poweroff; wait_text "remounted read-only" 30; stop 15
+        send poweroff; wait_text "remounted read-only" 30; stop 15; TIMEOUT=
         check "installed disk: a login on the serial port as tester2" "$(grep -aq 'IN-tester2-box1' "$S.txt" && echo ok || echo "no (log $S.txt)")"
         check "installed disk: su with the root password" "$(grep -aq 'ROOT-root' "$S.txt" && echo ok || echo no)"
         check "autarkeia-sync: src/tinycc with the $npatch patches" "$(grep -aq "src/tinycc on branch patched, $npatch patches" "$S.txt" && grep -aq 'SYNC-DONE-0' "$S.txt" && echo ok || echo "no (log $S.txt)")"
