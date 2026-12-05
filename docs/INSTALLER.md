@@ -256,7 +256,11 @@ Status 2026-12-02: **the installer works in its automatic mode** (`userland/inst
 `/usr/sbin/autarkeia-install` in the busybox image).  It finds the payload on
 `/run/boot-medium` (or mounts each CD and disk as iso9660 or vfat), checks the GRUB pieces'
 SHA256SUMS, lists the disks of `/sys/block` (refusing the medium's, one with a mounted
-partition, one too small), writes GPT itself (protective MBR, both headers and tables, CRC32;
+partition, one too small; first it pauses the desktop's automounter, `autarkeia-drives`, by
+writing its own PID to `/run/autarkeia-drives.pause`: the automounter unmounts the drives it
+mounted, mounts nothing while that process lives, and answers with that PID in
+`/run/autarkeia-drives.paused`, which the installer waits for; /init does not start the
+automounter on a tcc.install boot at all, 2026-12-05), writes GPT itself (protective MBR, both headers and tables, CRC32;
 `sfdisk --verify` and `sgdisk -v` find no problems), re-reads the partitions (BLKRRPART, the
 nodes found through `/sys/block/<disk>/<part>/partition`, so `sda4` and `nvme0n1p4` alike),
 formats with busybox's mkfs.vfat and mkswap and e2fsprogs' mke2fs, unpacks the images with

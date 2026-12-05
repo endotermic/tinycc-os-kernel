@@ -17,7 +17,8 @@
 ! document, video, up_dir, apps_dir, code_dir, database_dir, documents_dir, downloads_dir,
 ! games_dir, images_dir, config_dir, home_dir, mail_dir, meme_dir, mount_dir, music_dir,
 ! trash_dir, videos_dir, link_dir, link_broken, dir, autarkeia, file).  The first matching pattern
-! wins; xfiles' own patterns (xfiles' icons.c) apply after these.
+! wins; xfiles' own patterns (xfiles' icons.c) apply after these.  On the desktop, the links
+! to directories other than "images" are the drives autarkeia-drives mounted (drives.c).
 XFiles.faceName:                DejaVu Sans
 XFiles.faceSize:                11
 XFiles.background:              #1e1e1e
@@ -31,6 +32,8 @@ XFiles.geometry:                760x520
 xfiles-desktop.background:      #1e3a52
 XFiles.fileIcons:                       \n\
 	Install*Autarkeia*=autarkeia     \n\
+	~/Desktop/images@/=images_dir  \n\
+	~/Desktop/*@/=mount_dir        \n\
 	~/=home_dir                  \n\
 	~/.cache/=config_dir           \n\
 	~/.local/share/Trash/files/=trash_dir \n\

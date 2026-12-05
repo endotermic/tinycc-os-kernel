@@ -62,6 +62,11 @@
          (_NET_WM_WINDOW_OPACITY); TinyX has Composite through patches/tinyx. -->
     <StartupCommand>xcompmgr -c</StartupCommand>
 
+    <!-- The tray's icons for Wi-Fi, Bluetooth and sound (userland/tray/autarkeia-tray.c), in
+         the <Dock/> below: left click on Wi-Fi opens a terminal with the wifi tool, on sound
+         mutes, the wheel sets the volume, right click shows the details. -->
+    <StartupCommand>autarkeia-tray</StartupCommand>
+
     <!-- The tray along the bottom: the menu button, the pager of the two desktops, the
          task list and a clock. -->
     <Tray x="0" y="-1" height="28" autohide="off">

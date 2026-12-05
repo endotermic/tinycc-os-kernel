@@ -958,6 +958,12 @@ step_jwm() {
     cp "$FCD$XP/bin/fc-list" "$FCD$XP/bin/fc-match" "$STAGE/usr/bin/"
     for f in DejaVuSans.ttf DejaVuSans-Bold.ttf DejaVuSansMono.ttf; do cp "$SRC/dejavu-fonts/ttf/$f" "$STAGE/usr/share/fonts/TTF/"; done
     cp "$SRC/dejavu-fonts/LICENSE" "$STAGE/usr/share/fonts/TTF/LICENSE.DejaVu"
+    # the tray's icons for Wi-Fi, Bluetooth and sound (userland/tray/autarkeia-tray.c, Xlib
+    # only), docked in JWM's <Dock/> (the freedesktop system tray) by system.jwmrc
+    msg "autarkeia-tray: userland/tray/autarkeia-tray.c, static, musl, CC=musl-tcc, Xlib -> $STAGE/usr/bin/autarkeia-tray"
+    "$MUSL_TCC" -std=c99 -O2 -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700 -I"$XP/include" -o "$STAGE/usr/bin/autarkeia-tray" \
+        "$ROOT/userland/tray/autarkeia-tray.c" -L"$XP/lib" -lX11 -lxcb -lXau -lXdmcp >>"$LOGS/jwm.log" 2>&1 \
+        || fail "$LOGS/jwm.log" "autarkeia-tray build failed"
     echo "   jwm: $(file -b src/jwm | cut -d, -f1-2), $(ls -l src/jwm | awk '{print $5}') bytes; fc-list $(ls -l "$STAGE/usr/bin/fc-list" | awk '{print $5}') bytes; fonts: $(ls "$STAGE/usr/share/fonts/TTF" | grep -c ttf) DejaVu faces; /etc/fonts/conf.d: $(ls "$STAGE/etc/fonts/conf.d" | wc -l) files"
 }
 step_mlterm() {
@@ -1820,7 +1826,7 @@ step_selfhost() {
     # 5. the image: the busybox image's manifest + the guest tcc tree + this tree
     TOOLS=$B/tools; mkdir -p "$TOOLS"
     build_gen_init_cpio
-    export BUSYBOX_INIT=$ROOT/userland/busybox-init.c BUSYBOX=$B/busybox/busybox UDHCPC_SCRIPT=$ROOT/userland/udhcpc-script.c DEVICES_TEST=$ROOT/userland/devices-test.c FIRMWARE_MEDIUM=$ROOT/userland/firmware-medium.c INSTALLER=$ROOT/userland/installer.c INSTALL_SHORTCUT=$ROOT/userland/install-shortcut.c VBOX_DISPLAY=$ROOT/userland/vbox-display.c ETC=$ROOT/userland/etc HELLO=$ROOT/userland/hello.c
+    export BUSYBOX_INIT=$ROOT/userland/busybox-init.c BUSYBOX=$B/busybox/busybox UDHCPC_SCRIPT=$ROOT/userland/udhcpc-script.c DEVICES_TEST=$ROOT/userland/devices-test.c FIRMWARE_MEDIUM=$ROOT/userland/firmware-medium.c INSTALLER=$ROOT/userland/installer.c INSTALL_SHORTCUT=$ROOT/userland/install-shortcut.c DRIVES=$ROOT/userland/drives.c VBOX_DISPLAY=$ROOT/userland/vbox-display.c ETC=$ROOT/userland/etc HELLO=$ROOT/userland/hello.c
     { cat "$ROOT/userland/initramfs.list"
       "$ROOT/userland/dir2list.sh" "$STAGE_TCC"
       stage_lists
@@ -1855,7 +1861,7 @@ step_initramfs() {
     TOOLS=$B/tools; mkdir -p "$TOOLS"
     build_gen_init_cpio
     "$TCC_TARGET" -B"$TCCSRC" -I"$TCCSRC/include" -nostdlib -static -o "$B/init" "$ROOT/userland/init.c"
-    export INIT=$B/init BUSYBOX_INIT=$ROOT/userland/busybox-init.c BUSYBOX=$B/busybox/busybox UDHCPC_SCRIPT=$ROOT/userland/udhcpc-script.c DEVICES_TEST=$ROOT/userland/devices-test.c FIRMWARE_MEDIUM=$ROOT/userland/firmware-medium.c INSTALLER=$ROOT/userland/installer.c INSTALL_SHORTCUT=$ROOT/userland/install-shortcut.c VBOX_DISPLAY=$ROOT/userland/vbox-display.c ETC=$ROOT/userland/etc HELLO=$ROOT/userland/hello.c
+    export INIT=$B/init BUSYBOX_INIT=$ROOT/userland/busybox-init.c BUSYBOX=$B/busybox/busybox UDHCPC_SCRIPT=$ROOT/userland/udhcpc-script.c DEVICES_TEST=$ROOT/userland/devices-test.c FIRMWARE_MEDIUM=$ROOT/userland/firmware-medium.c INSTALLER=$ROOT/userland/installer.c INSTALL_SHORTCUT=$ROOT/userland/install-shortcut.c DRIVES=$ROOT/userland/drives.c VBOX_DISPLAY=$ROOT/userland/vbox-display.c ETC=$ROOT/userland/etc HELLO=$ROOT/userland/hello.c
     "$TOOLS/gen_init_cpio" "$ROOT/userland/initramfs-nolibc.list" > "$O/initramfs-nolibc.cpio"
     # the busybox image's /init is a C script that /usr/bin/tcc runs (-run): it needs the guest tcc
     if [ ! -x "$BUSYBOX" ]; then

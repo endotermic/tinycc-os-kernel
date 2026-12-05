@@ -855,6 +855,25 @@ int main(void)
         }
         free(sc);
     }
+    /* the disk drives on the desktop (drives.c): mounted on /media, linked on each account's
+     * ~/Desktop, unmounted when pulled out; and /dev/snd usable by the desktop's tray.  In
+     * the background for as long as the machine runs, live or installed; its log in
+     * /run/autarkeia-drives.log.  Not on a boot that only installs (tcc.install) or checks the
+     * devices (tcc.devtest): those want the disks as they are */
+    char *cl = first_line("/proc/cmdline"), *w1 = strstr(cl, "tcc.install"), *w2 = strstr(cl, "tcc.devtest");
+    int drives = !(w1 && (w1 == cl || w1[-1] == ' ')) && !(w2 && (w2 == cl || w2[-1] == ' '));
+    free(cl);
+    if (drives && is_exec("/usr/sbin/autarkeia-drives")) {
+        pid_t dr = fork();
+        if (dr == 0) {
+            int fd = open("/run/autarkeia-drives.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (fd >= 0) {
+                dup2(fd, 1); dup2(fd, 2);
+            }
+            execl("/usr/sbin/autarkeia-drives", "autarkeia-drives", (char *)NULL);
+            _exit(127);
+        }
+    }
     /* VirtualBox: the screen follows the window (vbox-display.c), in the background for as
      * long as the machine runs; its vboxguest session is what tells VirtualBox that the
      * guest can change its screen size */

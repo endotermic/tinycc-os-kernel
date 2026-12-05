@@ -67,6 +67,7 @@
 #include <sys/wait.h>
 #include <sys/sysinfo.h>
 #include <sys/statvfs.h>
+#include <signal.h>
 /* BLKRRPART of <linux/fs.h>: the guest's tcc has musl's headers, not the kernel's */
 #define BLKRRPART _IO(0x12, 95)
 
@@ -259,6 +260,40 @@ static int medium_has(const char *rel)
 /* ---- the disks --------------------------------------------------------------------------- */
 
 struct disk { char name[48]; unsigned long long bytes; char model[64]; int removable, mounted, medium; };
+/* autarkeia-drives (drives.c) mounts every drive it sees on /media: while the installer runs it
+ * is paused (its pause file names this process), so that it lets go of the disks it mounted
+ * (a mounted disk cannot be installed onto) and does not mount the partitions made here */
+#define DRIVES_PAUSE "/run/autarkeia-drives.pause"
+static void resume_drives(void) { unlink(DRIVES_PAUSE); }
+static void pause_drives(void)
+{
+    FILE *f = fopen(DRIVES_PAUSE, "w");
+    if (!f)
+        return;
+    fprintf(f, "%d\n", (int)getpid());
+    fclose(f);
+    atexit(resume_drives);
+    /* when it runs (its PID file names a live process), wait until it says it let go: it
+     * writes our PID to its .paused file after unmounting (it looks every second or two) */
+    int pid = 0;
+    if (!(f = fopen("/run/autarkeia-drives.pid", "r")))
+        return;
+    if (fscanf(f, "%d", &pid) != 1)
+        pid = 0;
+    fclose(f);
+    for (int i = 0; pid > 0 && kill(pid, 0) == 0 && i < 100; i++) {
+        int ack = 0;
+        if ((f = fopen("/run/autarkeia-drives.paused", "r"))) {
+            if (fscanf(f, "%d", &ack) != 1)
+                ack = 0;
+            fclose(f);
+        }
+        if (ack == (int)getpid())
+            return;
+        usleep(100000);
+    }
+}
+
 static struct disk disks[32];
 static int ndisks;
 
@@ -1645,6 +1680,7 @@ int main(int argc, char **argv)
     if (exists("/etc/autarkeia-installed") && !opt_list)
         die("this is an installed system: to upgrade it, boot a newer ISO and choose \"Install Autarkeia OS to a hard disk\" (then\n"
             "  autarkeia-install --upgrade), or put a self-built kernel in place with  autarkeia-install --kernel FILE");
+    pause_drives();
     find_medium();
     if (opt_selfhost && !medium_has("boot/initramfs-selfhost.cpio")) {
         if (opt_auto || opt_yes)

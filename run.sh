@@ -33,8 +33,8 @@
 #             drivers of kernels/linux/drivers.config handle, which are attached by default:
 #             an e1000 Ethernet card on QEMU's user-mode network (DHCP, NAT to the host;
 #             10.0.2.2 is the host), an Intel HD Audio card with a codec (duplex), an xHCI USB
-#             controller with a USB tablet and a USB stick (USBSTICK below), a 10 GB hard disk
-#             for tests on its own AHCI controller (TESTDISK below), and the standard
+#             controller with a USB tablet and a USB stick (USBSTICK below), the permanent
+#             10 GB hard disk for tests (TESTDISK below), and the standard
 #             VGA with an EDID that names RES as the preferred mode, which the bochs-drm
 #             driver sets (so the direct boot gets a framebuffer console too); the PS/2 mouse
 #             is always there.  The guest's devices-test checks all of them (scripts/devices-test.sh)
@@ -82,13 +82,15 @@
 # tcc.devtest), AUDIO (QEMU audio backend of the sound card: none, the default, plays into
 # the void; pa, pipewire, alsa, sdl play on the host), USBSTICK (disk image attached as the
 # USB stick: out/<arch>/usbstick.img by default, created empty with 16 MB when missing;
-# USBSTICK= attaches none), TESTDISK (disk image attached as a SATA hard disk for tests, model
-# "AUTARKEIA TEST" in the guest's /sys/block/sdX/device/model: disks/testdisk.img by default,
-# one for both architectures, created empty and sparse with TESTDISK_SIZE (default 10G, which
-# autarkeia-install accepts) when missing; permanent: outside build/ and out/, so a build or
-# ./build.sh --clean leaves it, clean.sh removes it only when its item test-disk is chosen (not
-# with "all"), and what the guest writes stays for the next boot; TESTDISK= attaches none), OVMF (firmware path), TIMEOUT (seconds; default none on a terminal, 30 when
-# stdin is not a tty; 0 = none)
+# USBSTICK= attaches none), TESTDISK (the permanent hard disk for tests, attached to every boot
+# except with --no-devices: disks/testdisk.img by default, one for both architectures, a SATA disk
+# on an AHCI controller of its own, model "AUTARKEIA TEST" in the guest's
+# /sys/block/sdX/device/model; created empty and sparse with TESTDISK_SIZE (default 10G, which
+# autarkeia-install accepts) when missing; outside build/ and out/, so a build or ./build.sh
+# --clean leaves it, clean.sh removes it only when its item test-disk is chosen (not with
+# "all"), and what the guest writes stays for the next boot; while another run.sh holds it, a
+# boot gets it with snapshot=on, its writes not kept; TESTDISK= attaches none), OVMF (firmware
+# path), TIMEOUT (seconds; default none on a terminal, 30 when stdin is not a tty; 0 = none)
 ROOT=$(cd "$(dirname "$0")" && pwd)
 . "$ROOT/scripts/lib.sh"
 iso= efi= vga= selfhost= auto= form=shell list= devices=1 startx= xdm= firmware=
@@ -295,12 +297,20 @@ if [ "$KVM" != 0 ] && [ -w /dev/kvm ]; then set -- -accel kvm -cpu host "$@"
 elif [ "$KVM" != 0 ]; then echo "   /dev/kvm is not writable: software emulation (TCG), slow for compiling" >&2; fi
 # the emulated devices (--no-devices leaves them out; see the header)
 if [ -n "$devices" ]; then
-    # the test disk: a SATA disk on an AHCI controller of its own (the machine's IDE slots go to
-    # the CD, the self-hosting build disk, the --install target and devices-test's NTFS disk)
+    # the permanent test disk (TESTDISK= leaves it out): a SATA disk on an AHCI controller of
+    # its own (the machine's IDE slots go to the CD, the self-hosting build disk, the --install
+    # target and devices-test's NTFS disk).  QEMU locks the image while it runs, and a second
+    # QEMU on it would not start at all: when another run.sh holds it, this boot gets it with
+    # snapshot=on and without locking (its contents, the writes in a throwaway overlay)
     if [ -n "${TESTDISK-$ROOT/disks/testdisk.img}" ]; then
         TESTDISK=${TESTDISK-$ROOT/disks/testdisk.img}
         [ -f "$TESTDISK" ] || { mkdir -p "$(dirname "$TESTDISK")"; truncate -s "${TESTDISK_SIZE:-10G}" "$TESTDISK" || die "cannot create $TESTDISK"; }
-        set -- -device ahci,id=testahci -drive if=none,id=testdisk,format=raw,file="$TESTDISK" \
+        snap=
+        if have qemu-io && ! qemu-io -f raw -c quit "$TESTDISK" >/dev/null 2>&1; then
+            snap=,snapshot=on,file.locking=off   # writes to a throwaway overlay, so no lock needed
+            echo "   $TESTDISK is in use by another QEMU: attached with snapshot=on (this boot's writes to it are not kept)" >&2
+        fi
+        set -- -device ahci,id=testahci -drive if=none,id=testdisk,format=raw,file="$TESTDISK"$snap \
                -device ide-hd,drive=testdisk,bus=testahci.0,model="AUTARKEIA TEST",serial=AUTARKEIA-TEST "$@"
     fi
     # (the stick first, so that its usb-storage device follows the xHCI controller on the command line)

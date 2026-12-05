@@ -179,7 +179,19 @@ account's starts with `images`, a link to the wallpapers' photographs, and its o
 2026-11-17), folders
 opening in their own window, files that other programs put there appearing within about
 two seconds, and a right-click menu on the background with the terminal, the file manager,
-the browser, Restart JWM and Log out. JWM's menu (the tray's
+the browser, Restart JWM and Log out. Drives show up there too (`userland/drives.c`,
+2026-12-05: `autarkeia-drives`, which /init starts as root on the live and the installed
+system): a USB stick, a CD or a disk partition that nothing has mounted is mounted on
+`/media/<label>` within two seconds (FAT, exFAT and NTFS owned by the desktop's user, ISO 9660
+read-only, ext2/3/4 as they are; the partitions of the computer's own disks read-only, so that
+another system on them finds them as it left them, only removable drives for writing) and
+appears on every account's desktop with the drive icon; pulled out, it is unmounted and its
+icon goes; the installer pauses it while it runs; the log is `/run/autarkeia-drives.log`. The
+tray carries three icons next to the clock (`userland/tray/autarkeia-tray.c`, Xlib, in
+JWM's system tray): Wi-Fi (signal bars and the network's name; a click opens a terminal
+with the `wifi` tool), Bluetooth (on, off, connected) and sound (the volume of the first sound
+card's Master or PCM control through ALSA's control device; a click mutes, the wheel sets the
+volume); a right click on any of them shows its details. JWM's menu (the tray's
 Menu button, Alt-F1) opens a terminal (mlterm 3.9.5, `userland/mlterm/`, 2026-10-30:
 UTF-8, Xft text in DejaVu Sans Mono, the scrollbar on the right, several ptys per window on
 Control+F2-F4; also on Ctrl-Alt-T, and the terminal links runs programs in), opens the file
@@ -242,7 +254,8 @@ leaves them out): an e1000 on the user-mode network (the host is 10.0.2.2), an H
 16 MB USB stick image (`out/<arch>/usbstick.img`), a 10 GB SATA hard disk for tests on an
 AHCI controller of its own (`disks/testdisk.img`, one for both architectures, sparse and
 permanent: what the guest writes is there at the next boot; `clean.sh` lists it as test-disk
-and removes it only when named, never with "all"; model
+and removes it only when named, never with "all"; a second `run.sh` started while one runs gets it
+as a snapshot, its writes not kept; model
 "AUTARKEIA TEST" in the guest; `TESTDISK_SIZE` sets the size of a new one, `TESTDISK=` attaches
 none; big enough for `autarkeia-install`), the VGA with the `RES` EDID. There is no
 emulated Wi-Fi or Bluetooth hardware in QEMU; the virtual radios and controller exercise the
@@ -385,6 +398,7 @@ seventh menu entries (`./run.sh --iso --selfhost` selects them).
 | `userland/tinyx/` | the Makefile and configuration headers that build TinyX's Xfbdev without autotools |
 | `userland/startx.c`, `userland/etc/` | the graphical mode's launcher (a C script: the X server, then JWM and `links -g`) and the guest's `passwd`/`group` |
 | `userland/jwm/`, `userland/fontconfig/` | JWM's system configuration (`/etc/system.jwmrc`) and the menu's XPM icons; `gperf.sh`, the stand-in for gperf that fontconfig's build needs |
+| `userland/tray/` | `autarkeia-tray.c`, the tray's Wi-Fi, Bluetooth and sound icons (a static Xlib program docked in JWM's system tray: `iw` for Wi-Fi, sysfs and rfkill for Bluetooth, ALSA's control ioctls for the volume; `--once` prints the state) |
 | `userland/wallpaper/` | `wallpaper.c`, the desktop background (a static program: a JPEG or PNG on the root window, scaled by one factor to cover the screen, centred, the overhang cut off, published in `_XROOTPMAP_ID` for xfiles' desktop; `-s` records the user's choice, `-m` prints JWM's Wallpaper menu, `--cover` shrinks the photographs at build time); the credits file of `/usr/share/backgrounds/elementary` |
 | `userland/netsurf/` | `Choices`, NetSurf's system settings (`/usr/share/netsurf/Choices`: JavaScript on with a 120 s limit per script, the DuckDuckGo HTML start page, the CA bundle, the window size) |
 | `userland/mlterm/` | the terminal emulator's system configuration (`/etc/mlterm/main`, `key`, `aafont`: UTF-8, TERM, the Xft engine with DejaVu Sans Mono, the scrollbar on the right, the pty keys) |
@@ -556,7 +570,7 @@ The release is in the image's `/etc/os-release`, and the boot banner prints it.
 | musl-fts | v1.2.7 (only its `fts.h`: nnn includes the header, which musl lacks) | 0bde52df |
 | libressl | 4.4.0 (release tarball, sha256 in `sources.lock`; libcrypto, libssl and libtls, static, musl, built by tcc unpatched without assembly: the TLS library of links; its `cert.pem`, Mozilla's root store, is the guest's `/etc/ssl/cert.pem`) | 7d02522a... |
 | links | 2.30 (release tarball, sha256 in `sources.lock`; the guest's web browser: text mode and graphics mode (its X driver on the TinyX server: `startx`), static, musl, with TLS from that LibreSSL, so http:// and https://; FreeType text in the fonts fontconfig finds; 3 patches: a subset of CSS (stylesheets, simple selectors; widths, alignment, colours, bold/italic/underline, display:none, inline list items, form control widths; no box model), CSS fonts (font-family through fontconfig, font-size), and hidden list items that hid their siblings) | 7f0d54f4... |
-| tinyx | master, 2024 (Tiny Core's kdrive fork of X server 1.2: Xfbdev on the framebuffer, no XKB, no xinput; built by `userland/tinyx/Makefile` without autotools; 5 patches: xorgproto's headers instead of libXext's and libXtst's, the drawable in Damage events, the Composite extension from X server 1.2.0 with its cw wrapper (for xcompmgr), -nocursor (no X-shaped pointer before the greeter or JWM sets one), and opaque alpha in colours of the ARGB visual) | feab72ca |
+| tinyx | master, 2024 (Tiny Core's kdrive fork of X server 1.2: Xfbdev on the framebuffer, no XKB, no xinput; built by `userland/tinyx/Makefile` without autotools; 11 patches: xorgproto's headers instead of libXext's and libXtst's, the drawable in Damage events, the Composite extension from X server 1.2.0 with its cw wrapper (for xcompmgr), -nocursor (no X-shaped pointer before the greeter or JWM sets one), opaque alpha in colours of the ARGB visual, the server kept out of the OOM killer's choice, a shadow framebuffer in RAM, absolute evdev pointers (VM mouse integration) and their wheel (2026-12-05), fbCopyWindow under Composite, and the KMS mode that follows the display's size) | feab72ca |
 | curl | 8.23.0 (release tarball; libcurl for NetSurf's fetcher and the guest's `/usr/bin/curl`: HTTP/1.1, HTTPS with TLS from that LibreSSL, FTP; static, musl, built by tcc unpatched; without eventfd, which the guest kernel lacks) | 8dadd7d2... |
 | xcb-util, xcb-util-image, xcb-util-keysyms, xcb-util-wm | 0.4.1, 0.4.1, 0.4.1, 0.4.2 (release tarballs; what libnsfb's X surface needs: atoms, aux, events, images, keysyms, ICCCM; static, musl, built by tcc unpatched) | 5abe3bbb..., ccad8ee5..., 7c260a52..., 62c34e21... |
 | quickjs | 2026-06-04 (release tarball; Fabrice Bellard's ES2023 JavaScript engine, MIT: NetSurf's JavaScript, compiled into it by the netsurf step from `src/quickjs`; tcc compiles it unpatched with tcc's `<stdatomic.h>`, and its own test suite passes with a tcc-built `qjs`) | b376e839... |
