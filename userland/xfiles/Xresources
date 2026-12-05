@@ -10,16 +10,14 @@
 ! Unifont (/usr/share/fonts/unifont), which fontconfig's 69-unifont.conf offers as the last
 ! fallback and which xfiles and xmenu look up per glyph.
 
-! xfiles, the file manager: font and colours of the icon grid, the status bar and the
-! selection, and which built-in icon a file gets (the patterns are shell globs on the name,
-! "pattern/" matches directories; the icon names are those compiled into xfiles:
-! file-app, file-archive, file-audio, file-code, file-config, file-core, file-gear,
-! file-image, file-info, file-object, file-text, file-video, file, folder-apps,
-! folder-book, folder-code, folder-db, folder-download, folder-game, folder-gear,
-! folder-home, folder-image, folder-link, folder-mail, folder-meme, folder-mount,
-! folder-music, folder-trash, folder-up, folder-video, folder; and autarkeia, the system's logo:
-! the live desktop's installer shortcut).  The first matching
-! pattern wins; xfiles' own patterns (xfiles' icons.c) apply after these.
+! xfiles, the file manager: font and colours of the icon grid, the status bar and the selection,
+! and which built-in icon a file gets (the patterns are shell globs on the name, "pattern/"
+! matches directories; the icon names are those compiled into xfiles (icons.c's TYPES, not the XPM
+! files' names): executable, object, archive, audio, code, core, config, makefile, image, info,
+! document, video, up_dir, apps_dir, code_dir, database_dir, documents_dir, downloads_dir,
+! games_dir, images_dir, config_dir, home_dir, mail_dir, meme_dir, mount_dir, music_dir,
+! trash_dir, videos_dir, link_dir, link_broken, dir, autarkeia, file).  The first matching pattern
+! wins; xfiles' own patterns (xfiles' icons.c) apply after these.
 XFiles.faceName:                DejaVu Sans
 XFiles.faceSize:                11
 XFiles.background:              #1e1e1e
@@ -33,74 +31,74 @@ XFiles.geometry:                760x520
 xfiles-desktop.background:      #1e3a52
 XFiles.fileIcons:                       \n\
 	Install*Autarkeia*=autarkeia     \n\
-	~/=folder-home                  \n\
-	~/.cache/=folder-gear           \n\
-	~/.local/share/Trash/files/=folder-trash \n\
-	*.c=file-code                   \n\
-	*.h=file-code                   \n\
-	*.S=file-code                   \n\
-	*.s=file-code                   \n\
-	*.sh=file-code                  \n\
-	*.py=file-code                  \n\
-	*.pl=file-code                  \n\
-	*.awk=file-code                 \n\
-	*.mk=file-config                \n\
-	Makefile=file-config            \n\
-	Kconfig=file-config             \n\
-	*.config=file-config            \n\
-	*.conf=file-config              \n\
-	*.cfg=file-config               \n\
-	*.ini=file-config               \n\
-	*.jwmrc=file-config             \n\
-	*.Xresources=file-config        \n\
-	*.txt=file-text                 \n\
-	*.md=file-text                  \n\
-	*.html=file-text                \n\
-	*.htm=file-text                 \n\
-	*.xml=file-text                 \n\
-	*.log=file-text                 \n\
-	README*=file-info               \n\
-	LICENSE*=file-info              \n\
-	COPYING*=file-info              \n\
-	*.1=file-info                   \n\
-	*.png=file-image                \n\
-	*.jpg=file-image                \n\
-	*.jpeg=file-image               \n\
-	*.gif=file-image                \n\
-	*.xpm=file-image                \n\
-	*.xbm=file-image                \n\
-	*.ppm=file-image                \n\
-	*.pgm=file-image                \n\
-	*.pbm=file-image                \n\
-	*.pnm=file-image                \n\
-	*.bmp=file-image                \n\
-	*.tar=file-archive              \n\
-	*.tar.gz=file-archive           \n\
-	*.tgz=file-archive              \n\
-	*.tar.xz=file-archive           \n\
-	*.tar.bz2=file-archive          \n\
-	*.zip=file-archive              \n\
-	*.gz=file-archive               \n\
-	*.xz=file-archive               \n\
-	*.bz2=file-archive              \n\
-	*.cpio=file-archive             \n\
-	*.iso=file-archive              \n\
-	*.wav=file-audio                \n\
-	*.mp3=file-audio                \n\
-	*.ogg=file-audio                \n\
-	*.flac=file-audio               \n\
-	*.mp4=file-video                \n\
-	*.mkv=file-video                \n\
-	*.webm=file-video               \n\
-	*.o=file-object                 \n\
-	*.a=file-object                 \n\
-	*.so=file-object                \n\
-	*.ko=file-object                \n\
-	core=file-core                  \n\
-	*.core=file-core                \n\
-	bzImage=file-gear               \n\
-	vmlinux=file-gear               \n\
-	*.img=file-gear
+	~/=home_dir                  \n\
+	~/.cache/=config_dir           \n\
+	~/.local/share/Trash/files/=trash_dir \n\
+	*.c=code                   \n\
+	*.h=code                   \n\
+	*.S=code                   \n\
+	*.s=code                   \n\
+	*.sh=code                  \n\
+	*.py=code                  \n\
+	*.pl=code                  \n\
+	*.awk=code                 \n\
+	*.mk=config                \n\
+	Makefile=config            \n\
+	Kconfig=config             \n\
+	*.config=config            \n\
+	*.conf=config              \n\
+	*.cfg=config               \n\
+	*.ini=config               \n\
+	*.jwmrc=config             \n\
+	*.Xresources=config        \n\
+	*.txt=document                 \n\
+	*.md=document                  \n\
+	*.html=document                \n\
+	*.htm=document                 \n\
+	*.xml=document                 \n\
+	*.log=document                 \n\
+	README*=info               \n\
+	LICENSE*=info              \n\
+	COPYING*=info              \n\
+	*.1=info                   \n\
+	*.png=image                \n\
+	*.jpg=image                \n\
+	*.jpeg=image               \n\
+	*.gif=image                \n\
+	*.xpm=image                \n\
+	*.xbm=image                \n\
+	*.ppm=image                \n\
+	*.pgm=image                \n\
+	*.pbm=image                \n\
+	*.pnm=image                \n\
+	*.bmp=image                \n\
+	*.tar=archive              \n\
+	*.tar.gz=archive           \n\
+	*.tgz=archive              \n\
+	*.tar.xz=archive           \n\
+	*.tar.bz2=archive          \n\
+	*.zip=archive              \n\
+	*.gz=archive               \n\
+	*.xz=archive               \n\
+	*.bz2=archive              \n\
+	*.cpio=archive             \n\
+	*.iso=archive              \n\
+	*.wav=audio                \n\
+	*.mp3=audio                \n\
+	*.ogg=audio                \n\
+	*.flac=audio               \n\
+	*.mp4=video                \n\
+	*.mkv=video                \n\
+	*.webm=video               \n\
+	*.o=object                 \n\
+	*.a=object                 \n\
+	*.so=object                \n\
+	*.ko=object                \n\
+	core=core                  \n\
+	*.core=core                \n\
+	bzImage=makefile               \n\
+	vmlinux=makefile               \n\
+	*.img=makefile
 
 ! xmenu, the pop-up menu of xfiles' right click (xfilesctl): the same font and colours as
 ! JWM's menus (/etc/system.jwmrc).
