@@ -327,8 +327,10 @@ Status 2026-12-02, **stage 5 (comfort): done.**
   `~/Desktop` at boot (gen_init_cpio's lists cannot carry a name with spaces; an installed
   system never gets it, as the installer copies the image's desktop skeleton, which lacks it);
   xfiles shows it with its built-in icon "autarkeia" (patches/xfiles/features/0007, a 64x64 XPM
-  made by `docs/logo/icon.py` from the logo: only the viper and "tcc", a 1-pixel dark edge for
-  light wallpapers; the fileIcons resource maps `Install*Autarkeia*` to it), xfilesthumb leaves
+  made by `docs/logo/icon.py`, which draws the logo's viper solid from logo.py's geometry --
+  a shaded body, belly scales, blotches, the head with its eye, a dark outline -- with "tcc"
+  drawn at icon size in the ring, 251 colours, on a transparent background; the fileIcons
+  resource maps `Install*Autarkeia*` to it), xfilesthumb leaves
   executable `#!` scripts their icon instead of drawing a text page, and a double click runs it
   through xdg-open in a terminal window.  Checked on the i386 desktop (QMP screendumps): the
   icon on the wallpaper, the double click, the installer as root.  On an
