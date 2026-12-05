@@ -21,15 +21,18 @@
 #                  tcc with them); scripts/fetch.sh + scripts/patch.sh recreate them, which
 #                  ./build.sh does by itself: a download of several GB
 #     tld-binaries the binaries "make -C tools/tld" leaves in tools/tld
-#     all          everything above
+#     test-disk    disks/testdisk.img, run.sh's permanent test disk with what the guests wrote
+#                  on it; run.sh makes an empty one at the next boot.  Only when named or
+#                  picked by its number: it is meant to be reused
+#     all          everything above except the test disk
 #   --dry-run  show what would be removed and how much that frees; remove nothing
 #   --yes      do not ask before removing (needed when stdin is not a terminal)
 #   -h, --help this text
 # The sources are refused, removing nothing, while a tree in src/ holds work that exists
 # nowhere else: uncommitted changes, a stash, commits on 'patched' that patches/NAME/series
 # does not list yet (scripts/export-patches.sh NAME), or another branch with its own commits.
-# Nothing is removed while a build (scripts/build.sh) is running.  Only build/, out/, src/ and
-# tools/tld's binaries are ever touched: the repository's own files stay.
+# Nothing is removed while a build (scripts/build.sh) is running.  Only build/, out/, src/,
+# tools/tld's binaries and the test disk are ever touched: the repository's own files stay.
 set -e
 ROOT=$(cd "$(dirname "$0")" && pwd)
 . "$ROOT/scripts/lib.sh"
@@ -50,8 +53,9 @@ need_reset; need_tool du:coreutils numfmt:coreutils git; need_done
 human() { numfmt --to=iec --suffix=B --format=%.1f "$1"; }
 # count N WORD [PLURAL]: "1 file", "3 files"
 count() { if [ "$1" = 1 ]; then echo "1 $2"; else echo "$1 ${3:-$2s}"; fi; }
-# bytes PATH...: the disk space the paths take together (each inode once)
-bytes() { [ $# -gt 0 ] || { echo 0; return; }; du -sbc "$@" 2>/dev/null | tail -n 1 | cut -f1; }
+# bytes PATH...: the disk space the paths take together (each inode once; allocated blocks, so a
+# sparse file such as the test disk counts what is written in it, not its apparent size)
+bytes() { [ $# -gt 0 ] || { echo 0; return; }; du -sc -B1 "$@" 2>/dev/null | tail -n 1 | cut -f1; }
 
 # ---- what there is ---------------------------------------------------------------------
 # Each item: its name, its paths (ITEM_PATHS_<name>), a description, how it comes back.
@@ -102,7 +106,16 @@ collect() {
     set --
     for t in $TLD_INTREE; do [ ! -e "$ROOT/tools/tld/$t" ] && [ ! -L "$ROOT/tools/tld/$t" ] || set -- "$@" "$ROOT/tools/tld/$t"; done
     add_item tld-binaries "tools/tld: the binaries of a make there ($*)" "make -C tools/tld (seconds)" "$@"
+    # last: the test disk, which "all" leaves alone (sparse: its size on the host is what the
+    # guests wrote, its apparent size what run.sh made)
+    if [ -f "$ROOT/disks/testdisk.img" ]; then
+        add_item test-disk "disks/testdisk.img: run.sh's permanent test disk, $(human "$(stat -c %s "$ROOT/disks/testdisk.img")") sparse, with what the guests wrote on it (not in \"all\")" \
+            "run.sh makes an empty one at the next boot (TESTDISK_SIZE, default 10G); its files are gone" "$ROOT/disks/testdisk.img"
+    fi
 }
+
+# the items "all" stands for: every one but the test disk
+all_items() { for it in $ITEMS; do [ "$it" = test-disk ] || printf '%s ' "$it"; done; }
 
 # has NAME ITEM...: NAME is one of the ITEMs
 has() { _n=$1; shift; case " $* " in *" $_n "*) return 0;; esac; return 1; }
@@ -121,10 +134,11 @@ show_item() { # show_item N NAME
 }
 
 print_list() {
-    if [ -z "$ITEMS" ]; then echo "Nothing to clean: no build/, out/ or src/ contents, no tld binaries."; return; fi
+    if [ -z "$ITEMS" ]; then echo "Nothing to clean: no build/, out/ or src/ contents, no tld binaries, no test disk."; return; fi
     echo "What there is to clean in $ROOT:"
     i=0; for it in $ITEMS; do i=$((i + 1)); show_item "$i" "$it"; done
-    printf '  %2s) %-13s %8s  everything above\n' a all "$(human "$(bytes $(selection_paths $ITEMS))")"
+    printf '  %2s) %-13s %8s  everything above%s\n' a all "$(human "$(bytes $(selection_paths $(all_items)))")" \
+        "$(has test-disk $ITEMS && echo ' except the test disk')"
     echo "Free on this file system: $(df -h --output=avail "$ROOT" | tail -n 1 | tr -d ' ')"
 }
 
@@ -137,6 +151,7 @@ remove_selection() {
     total=$(bytes $(selection_paths "$@"))
     echo "Selected:"
     for it in "$@"; do printf '   %8s  %s\n' "$(human "$(item_get "$it" SIZE)")" "$it"; done
+    ! has test-disk "$@" || echo "   (test-disk: the files the guests wrote on disks/testdisk.img are lost)"
     echo "   $(human "$total") in all"
     if [ -n "$dry" ]; then echo "Dry run: nothing was removed."; return 0; fi
     if [ -z "$yes" ]; then
@@ -152,7 +167,7 @@ remove_selection() {
         esac
         echo "   removed $it"
     done
-    rmdir "$BUILD" "$OUT" "$SRC" 2>/dev/null || true             # the parents, when emptied
+    rmdir "$BUILD" "$OUT" "$SRC" "$ROOT/disks" 2>/dev/null || true   # the parents, when emptied
     echo "$(human "$total") freed; free now: $(df -h --output=avail "$ROOT" | tail -n 1 | tr -d ' ')"
 }
 
@@ -160,7 +175,7 @@ remove_selection() {
 resolve() {
     out=
     for w; do
-        if [ "$w" = all ]; then out="$out $ITEMS"; continue; fi
+        if [ "$w" = all ]; then out="$out $(all_items)"; continue; fi
         case " $ITEMS " in *" $w "*) out="$out $w";; *) die "nothing to clean under the name '$w' (./clean.sh --list shows what there is)";; esac
     done
     # each once, in menu order
@@ -183,7 +198,7 @@ while :; do
     n=$(echo $ITEMS | wc -w)
     for w in $ans; do
         case $w in
-            a|all) sel="$ITEMS";;
+            a|all) sel="$(all_items)";;
             q|quit) echo "Nothing was removed."; exit 0;;
             *-*) lo=${w%-*}; hi=${w#*-}
                  case $lo$hi in *[!0-9]*|'') bad="$bad $w"; continue;; esac

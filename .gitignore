@@ -2,6 +2,8 @@
 /src/
 /build/
 /out/
+# run.sh's permanent test disk (disks/testdisk.img): never committed; clean.sh removes it only by name
+/disks/
 *.log
 # AI-session notes, kept locally only
 /CLAUDE.md

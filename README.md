@@ -239,7 +239,12 @@ brings the network up with DHCP (busybox udhcpc, its event script a C program) a
 banner lists what was found. `run.sh` attaches QEMU's counterparts by default (`--no-devices`
 leaves them out): an e1000 on the user-mode network (the host is 10.0.2.2), an HD Audio card
 (`AUDIO=pa` or `pipewire` plays on the host), an xHCI controller with a USB tablet and a
-16 MB USB stick image (`out/<arch>/usbstick.img`), the VGA with the `RES` EDID. There is no
+16 MB USB stick image (`out/<arch>/usbstick.img`), a 10 GB SATA hard disk for tests on an
+AHCI controller of its own (`disks/testdisk.img`, one for both architectures, sparse and
+permanent: what the guest writes is there at the next boot; `clean.sh` lists it as test-disk
+and removes it only when named, never with "all"; model
+"AUTARKEIA TEST" in the guest; `TESTDISK_SIZE` sets the size of a new one, `TESTDISK=` attaches
+none; big enough for `autarkeia-install`), the VGA with the `RES` EDID. There is no
 emulated Wi-Fi or Bluetooth hardware in QEMU; the virtual radios and controller exercise the
 stacks. `scripts/devices-test.sh` boots the image and checks every device class unattended
 (`devices-test` in the guest: DHCP, ICMP and HTTP to the host, IPv6, a second port on
