@@ -17,7 +17,8 @@
 ! file-image, file-info, file-object, file-text, file-video, file, folder-apps,
 ! folder-book, folder-code, folder-db, folder-download, folder-game, folder-gear,
 ! folder-home, folder-image, folder-link, folder-mail, folder-meme, folder-mount,
-! folder-music, folder-trash, folder-up, folder-video, folder).  The first matching
+! folder-music, folder-trash, folder-up, folder-video, folder; and autarkeia, the system's logo:
+! the live desktop's installer shortcut).  The first matching
 ! pattern wins; xfiles' own patterns (xfiles' icons.c) apply after these.
 XFiles.faceName:                DejaVu Sans
 XFiles.faceSize:                11
@@ -31,6 +32,7 @@ XFiles.geometry:                760x520
 ! colour shows only while there is none
 xfiles-desktop.background:      #1e3a52
 XFiles.fileIcons:                       \n\
+	Install*Autarkeia*=autarkeia     \n\
 	~/=folder-home                  \n\
 	~/.cache/=folder-gear           \n\
 	~/.local/share/Trash/files/=folder-trash \n\

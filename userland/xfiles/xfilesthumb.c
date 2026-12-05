@@ -19,6 +19,7 @@
  *   PPM, PGM, PBM  P1-P6, ASCII or binary, maxval up to 65535 (own reader)
  *   text           the first 10 lines, 15 columns, in a 3x5 font on a light page; a file
  *                  is text when its first 4 KB have no NUL byte and few control characters
+ *                  (not an executable #! script: a program keeps its icon)
  * Env: XFILES_THUMB_BG (the background colour, "#rrggbb", default #1e1e1e: XFiles.background
  *   in /etc/X11/Xresources).
  */
@@ -482,6 +483,10 @@ int main(int argc, char **argv)
     else if (n >= 3 && head[0] == 'P' && head[1] >= '1' && head[1] <= '6'
              && (head[2] == ' ' || head[2] == '\n' || head[2] == '\r' || head[2] == '\t' || head[2] == '#'))
         im = read_pnm(argv[1]);
+    /* a script with the execute bit is a program, like a binary: its icon stays (the live
+     * desktop's "Install Autarkeia OS" shortcut shows the system's logo) */
+    else if (n >= 2 && head[0] == '#' && head[1] == '!' && access(argv[1], X_OK) == 0)
+        return 1;
     else if (is_text(head, n)) {
         out = render_text(head, n);
         return out && write_ppm(argv[2], out) == 0 ? 0 : 1;

@@ -830,6 +830,31 @@ int main(void)
      * before the network comes up (r8169 loads its files when the interface goes up) */
     if (!installed && is_exec("/usr/sbin/firmware-medium"))
         runl("/usr/sbin/firmware-medium", NULL);
+    /* the live system: the installer's shortcut on each account's desktop, as "Install
+     * Autarkeia OS" (a name with spaces, which the image's cpio list cannot carry), owned by
+     * the account; xfiles shows it with the system's logo */
+    if (!installed && exists("/usr/share/autarkeia/install-shortcut")) {
+        static const char *homes[] = { "/home/ada", "/home/grace", "/home/dennis", NULL };
+        size_t len;
+        char *sc = read_file("/usr/share/autarkeia/install-shortcut", &len);
+        for (int i = 0; sc && homes[i]; i++) {
+            char d[96], f[128];
+            struct stat st;
+            int fd;
+            snprintf(d, sizeof d, "%s/Desktop", homes[i]);
+            if (stat(d, &st) != 0 || !S_ISDIR(st.st_mode))
+                continue;
+            snprintf(f, sizeof f, "%s/Install Autarkeia OS", d);
+            if ((fd = open(f, O_WRONLY | O_CREAT | O_TRUNC, 0755)) < 0)
+                continue;
+            if (write(fd, sc, len) != (ssize_t)len)
+                ;
+            fchown(fd, st.st_uid, st.st_gid);
+            fchmod(fd, 0755);
+            close(fd);
+        }
+        free(sc);
+    }
     /* VirtualBox: the screen follows the window (vbox-display.c), in the background for as
      * long as the machine runs; its vboxguest session is what tells VirtualBox that the
      * guest can change its screen size */

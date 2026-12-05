@@ -321,7 +321,17 @@ Status 2026-12-02, **stage 5 (comfort): done.**
   made): checked to be a bzImage ("HdrS"), the running kernel kept as `bzImage.prev`, the new
   one in place.  grub.cfg's last entry boots `bzImage.prev`.
 - **The JWM menu** has "Install Autarkeia OS to a hard disk": mlterm running the installer as
-  root (`su`, no password on the live system) and waiting for Enter at the end.  On an
+  root (`su`, no password on the live system) and waiting for Enter at the end.  The live desktop has the same as an icon (2026-12-05): "Install Autarkeia OS", with the
+  system's logo on a transparent background.  /init copies `userland/install-shortcut.c`
+  (in the image as `/usr/share/autarkeia/install-shortcut`) into each live account's
+  `~/Desktop` at boot (gen_init_cpio's lists cannot carry a name with spaces; an installed
+  system never gets it, as the installer copies the image's desktop skeleton, which lacks it);
+  xfiles shows it with its built-in icon "autarkeia" (patches/xfiles/features/0007, a 64x64 XPM
+  made by `docs/logo/icon.py` from the logo: only the viper and "tcc", a 1-pixel dark edge for
+  light wallpapers; the fileIcons resource maps `Install*Autarkeia*` to it), xfilesthumb leaves
+  executable `#!` scripts their icon instead of drawing a text page, and a double click runs it
+  through xdg-open in a terminal window.  Checked on the i386 desktop (QMP screendumps): the
+  icon on the wallpaper, the double click, the installer as root.  On an
   installed system the installer refuses a fresh install and names the upgrade and `--kernel`.
 
 `tests/installer/run.sh --only comfort`: an automatic install on OVMF with a persistent NVRAM

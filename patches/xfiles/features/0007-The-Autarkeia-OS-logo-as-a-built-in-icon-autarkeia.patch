@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Sat, 5 Dec 2026 15:16:14 +0200
+Subject: [PATCH] The Autarkeia OS logo as a built-in icon ("autarkeia")
+
+A 64x64 XPM of the system's logo (the viper and "tcc" on a transparent
+background, a 1-pixel dark edge for light wallpapers; made by the
+project's docs/logo/icon.py), selectable by name in the fileIcons
+resource like the other built-in icons: the desktop's shortcut to the
+hard disk installer shows it.
+---
+ Makefile            |  1 +
+ icons.c             |  2 ++
+ icons/autarkeia.xpm | 71 +++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 74 insertions(+)
+ create mode 100644 icons/autarkeia.xpm
+
+diff --git a/Makefile b/Makefile
+index d66c47f..89c1909 100644
+--- a/Makefile
++++ b/Makefile
+@@ -31,6 +31,7 @@ WINICONS = \
+ 	icons/winicon48x48.abgr \
+ 	icons/winicon64x64.abgr
+ ICONS = \
++	icons/autarkeia.xpm \
+ 	icons/file-app.xpm \
+ 	icons/file-archive.xpm \
+ 	icons/file-audio.xpm \
+diff --git a/icons.c b/icons.c
+index b521204..224d126 100644
+--- a/icons.c
++++ b/icons.c
+@@ -19,6 +19,7 @@
+ #include "icons/file-text.xpm"
+ #include "icons/file-video.xpm"
+ #include "icons/file.xpm"
++#include "icons/autarkeia.xpm"
+ 
+ /* icons for directories */
+ #include "icons/folder-apps.xpm"
+@@ -78,6 +79,7 @@
+ 	X(link_dir,             folder_link_xpm     )\
+ 	X(link_broken,          file_broken_xpm     )\
+ 	X(dir,                  folder_xpm          )\
++	X(autarkeia,            autarkeia_xpm       )\
+ 	X(file,                 file_xpm            )
+ 
+ #define PATTERNS                                                 \
+diff --git a/icons/autarkeia.xpm b/icons/autarkeia.xpm
+new file mode 100644
+index 0000000..3c1ae4c
+--- /dev/null
++++ b/icons/autarkeia.xpm
+@@ -0,0 +1,71 @@
++/* XPM */
++/* the Autarkeia OS logo (docs/logo/icon.py), BSD-2-Clause */
++static char * autarkeia_xpm[] = {
++"64 64 3 1",
++" 	c None",
++".	c #00E5FF",
++"#	c #04141E",
++"                                                                ",
++"                                                                ",
++"                            ##########                          ",
++"                        #####........#####                      ",
++"                     ####.......#........###                    ",
++"                   ###....##############...###                  ",
++"                 ###...####            ###...##                 ",
++"                ##...###    ###          ###..###               ",
++"              ###..###  ### #.###########  ###..##              ",
++"             ##..###  ###.###........##.#### ##..##             ",
++"            ##..##  ###.##.................#####..##            ",
++"           ##..##  ##.##....##########.......####..#            ",
++"          ##..## ###.#...####        ####......###.##           ",
++"          #..## ##..#..###              ####...# ##.##          ",
++"         ##.## ##.#...##                   ##..####..##         ",
++"        ##.## ##.#..###                     ###..###..###       ",
++"        #..#  #.#..##                         ##..###...####    ",
++"       ##.## ##...##                           ##.#####....##   ",
++"       #.## ##.#.##                             #..#####....#   ",
++"      ##.#  #.#..#                              ##.#..##...##   ",
++"      #..# ###..##                               #.#.......#    ",
++"     ##.## #.#.##                                #.#.......#    ",
++"     #.## ###..#                                 #.#.#.....#    ",
++"    ##.#  #.#.##                                 #...#..##.#    ",
++"    #..#  ##..#                                  #.........#    ",
++"    #..# ###..#                                  ##...##..##    ",
++"    #.## #.#.##        ###                        #..######     ",
++"    #.#  #...#        ##.##                       ####          ",
++"   ##.#  ##..#       ##...### ######  #####                     ",
++"   #..#   #.##       #......###....####...##                    ",
++"   #..#   #.#        #......##.....##......#                    ",
++"   #..# ###.#        ##...####..#####...####                    ",
++"   #.## #.#.#         #...# #...#   #..##              ####     ",
++"   #.#  #.#.#         #...# #...#####..####            #..#     ",
++"   #.## ##..#         #...####...#.##...#.##           #.##     ",
++"   #..#  #..#         ##....##.....###.....#          ##.#      ",
++"   #..#  ##.##         ###.#####..## ##..###          #..#      ",
++"   #..#   #..#           ###   ####   ####            #..#      ",
++"   ##.#  ##..#                                       ##..#      ",
++"    #.#  #...#                                      ##...#      ",
++"    #.## ###.##                                     #...##      ",
++"    #..#  ##..#                                    ##...#       ",
++"    ##.#  #.#.##                                  ##....#       ",
++"     #.## ###..#                                  #....##       ",
++"     #..#  #.#.##                                ##....#        ",
++"     ##.## ###..##                             ###..#.##        ",
++"      #..#  #.#..##                           ##...#..#         ",
++"      ##.## ##.#..##                         ##...##.##         ",
++"       #..## ##.#..##                      ###...##..#          ",
++"       ##..#  ##.#..##                  ####....###.##          ",
++"        ##.##  ##.#..###              ###.....####.##           ",
++"         ##.##  ##.#...####        ####......####..#            ",
++"          ##.##  ##.##....##########.....#.#####..##            ",
++"           ##.### ###.##...............#.### ##..##             ",
++"            ##..##  ###..###.......##..###  ##..##              ",
++"             ##..###  #### #############  ###..##               ",
++"              ##...###                  ###..###                ",
++"               ###...####            ####...##                  ",
++"                 ###....######  ######....###                   ",
++"                   ####......####......####                     ",
++"                      ####.........#####                        ",
++"                         ###########                            ",
++"                                                                ",
++"                                                                "};
