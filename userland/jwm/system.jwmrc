@@ -49,6 +49,14 @@
     <!-- The desktop: xfiles on ~/Desktop (made when missing); started once, not again on
          Restart. -->
     <StartupCommand>xfiles -d</StartupCommand>
+    <!-- ... and always opaque: JWM gives a window that is not the active one 75% opacity by
+         default (settings.c: inactiveClientOpacity), which xcompmgr carries out, and the
+         desktop is never the active window, so its icons showed at three quarters of their
+         colour over the wallpaper.  xfiles -d is a _NET_WM_WINDOW_TYPE_DESKTOP window. -->
+    <Group>
+        <Type>desktop</Type>
+        <Option>opacity:1.0</Option>
+    </Group>
 
     <!-- The compositing manager: drop shadows (-c) and window opacity
          (_NET_WM_WINDOW_OPACITY); TinyX has Composite through patches/tinyx. -->
