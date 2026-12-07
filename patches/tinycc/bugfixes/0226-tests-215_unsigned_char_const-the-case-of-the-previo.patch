@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Mon, 7 Dec 2026 14:34:35 +0200
+Subject: [PATCH] tests: 215_unsigned_char_const, the case of the previous
+ commit
+
+---
+ tests/tests2/215_unsigned_char_const.c      | 36 +++++++++++++++++++++
+ tests/tests2/215_unsigned_char_const.expect |  5 +++
+ tests/tests2/Makefile                       |  1 +
+ 3 files changed, 42 insertions(+)
+ create mode 100644 tests/tests2/215_unsigned_char_const.c
+ create mode 100644 tests/tests2/215_unsigned_char_const.expect
+
+diff --git a/tests/tests2/215_unsigned_char_const.c b/tests/tests2/215_unsigned_char_const.c
+new file mode 100644
+index 0000000..4e6ca11
+--- /dev/null
++++ b/tests/tests2/215_unsigned_char_const.c
+@@ -0,0 +1,36 @@
++/* With -funsigned-char a one-character constant has the value of an
++   unsigned char holding it, as with GCC: '\201' is 129, so a char that
++   holds 0x81 compares equal to it; it was -127, the host's signed char
++   (busybox ash's CTLVAR markers: "x=5; echo x=$x" printed "x=x=",
++   "$((2+3))" garbage) */
++#include <stdio.h>
++
++#define CTLVAR '\201'
++
++static int count(const char *p)
++{
++    int n = 0;
++    char c;
++    while ((c = *p++))
++        if (c == CTLVAR)
++            n++;
++    return n;
++}
++
++int main(void)
++{
++    char c = (char)0x81;
++    printf("'\\201' = %d, '\\377' = %d, 'a' = %d\n", '\201', '\377', 'a');
++    printf("c == '\\201': %d\n", c == '\201');
++    printf("markers: %d\n", count("x\201y\201z"));
++    switch (c) {
++    case '\201': printf("switch: CTLVAR\n"); break;
++    default: printf("switch: default\n");
++    }
++#if '\201' > 0
++    printf("#if: positive\n");
++#else
++    printf("#if: negative\n");
++#endif
++    return 0;
++}
+diff --git a/tests/tests2/215_unsigned_char_const.expect b/tests/tests2/215_unsigned_char_const.expect
+new file mode 100644
+index 0000000..32d97fb
+--- /dev/null
++++ b/tests/tests2/215_unsigned_char_const.expect
+@@ -0,0 +1,5 @@
++'\201' = 129, '\377' = 255, 'a' = 97
++c == '\201': 1
++markers: 2
++switch: CTLVAR
++#if: positive
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 95aa8e4..804bb8b 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -115,6 +115,7 @@ NORUN =
+ # Some tests might need different flags
+ FLAGS =
+ 76_dollars_in_identifiers.test : FLAGS += -fdollars-in-identifiers
++215_unsigned_char_const.test : FLAGS += -funsigned-char
+ ifneq (-$(CONFIG_WIN32)-,-yes-)
+ 22_floating_point.test: FLAGS += -lm
+ 24_math_library.test: FLAGS += -lm

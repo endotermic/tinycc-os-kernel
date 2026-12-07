@@ -221,3 +221,7 @@ bugfixes/0219-tccdefs-__builtin_-add-sub-mul-_overflow-take-bit-fi.patch
 bugfixes/0220-tests-212_overflow_bitfield-the-case-of-the-previous.patch
 compatibility/0221-tccelf-Wl-allow-multiple-definition-and-Wl-z-muldefs.patch
 compatibility/0222-tests-213_link_allow_multidef-the-case-of-the-previo.patch
+bugfixes/0223-tccgen-a-typedef-name-gives-the-declaration-only-its.patch
+bugfixes/0224-tests-214_local_typedef_fnptr-the-case-of-the-previo.patch
+bugfixes/0225-tccpp-a-one-character-constant-has-the-value-of-a-ch.patch
+bugfixes/0226-tests-215_unsigned_char_const-the-case-of-the-previo.patch

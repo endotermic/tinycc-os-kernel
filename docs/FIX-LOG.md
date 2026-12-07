@@ -4372,3 +4372,42 @@ instead of its position (a dropped patch shifted every category after it).
     in three objects and an archive member pulled in for another symbol; the first definition in
     each of two link orders; the old tcc: "unsupported linker option", and "defined twice" without
     it); `make test` ALL TESTS PASSED; git 2.56.1 `make all` links.
+
+178. 2026-12-07, COMMITTED (patches/tinycc/bugfixes/0223, test 0224 =
+    tests2/214_local_typedef_fnptr), `tccgen.c` (parse_btype(), the typedef name). Found by
+    Michael Ackermann's second acceptance test on tinycc-devel: with the series, linux-tcc (the
+    2.4 kernel built by Kbuild.sh) oopsed as soon as busybox 1.2.2.1 ran as init ("NULL pointer
+    dereference at virtual address 00000008", "Attempted to kill init"). Reproduced here with
+    musl 1.1.24 + busybox 1.2.2.1 built by i386-tcc (build/bb24): any musl program crashed the
+    kernel built by our tcc on its first printf, a gcc-built one too, and ran on the kernel built
+    by mob; the oops was in tty_write()+0x11 from sys_writev() (musl writes stdout with writev;
+    the earlier test init used write). sys_writev() has do_readv_writev() inlined (fix 120: a
+    constant argument its body tests), whose `typedef ssize_t (*io_fn_t)(...)` of block scope
+    declares `io_fn_t fn`: the call through fn passed file, buf and len in %eax/%edx/%ecx, and
+    tty_write() read them from the stack. Problem: a typedef name gave the declaration its
+    symbol's attributes with sym_to_attr(), the function attributes f included; a typedef keeps
+    its function attributes on its function type (decl()), and the f of its own symbol shares the
+    storage of sym_scope, so a typedef of block scope gave its scope level as a calling
+    convention (265: stdcall; deeper in an inlined body: regparm). Mob ignores ad.f for a pointer
+    declarator; type_decl() of fixes 146 and 154 (a convention after a function pointer's declarator goes
+    to the pointed function type) moved it there, and the same type gave "assignment from
+    incompatible pointer type" and "pointer type mismatch in conditional expression". Fix: a
+    typedef name merges only the symbol attributes (merge_symattr()). Verification: test 214 (the
+    inlined body with the conditional of two function pointers, and a typedef two blocks deep;
+    the old tcc: wrong result and a segfault on i386, the warnings on x86_64); `make test` ALL
+    TESTS PASSED; linux-tcc rebuilt: no "pointer type mismatch" warnings left in its build log,
+    musl programs (gcc- and tcc-built) and busybox as init run, no oops.
+
+179. 2026-12-07, COMMITTED (patches/tinycc/bugfixes/0225, test 0226 =
+    tests2/215_unsigned_char_const), `tccpp.c` (parse_string()). Found while reproducing 178: the
+    busybox 1.2.2.1 built by i386-tcc ran, but its ash expanded no variable ("x=5; echo x=$x"
+    printed "x=x=", "$((2+3))" garbage), on the host kernel too; the same busybox built by gcc was
+    right, and ash.o alone made the difference. A mob bug, not of the series (mob 79ba990 gives the
+    same ash). Problem: busybox builds with -funsigned-char, and tcc gave a one-character constant
+    the value of the host's signed char: '\201' (ash's CTLVAR) was -127, so a char holding 0x81
+    (129) never compared equal to it; GCC gives 129 with -funsigned-char (and on the targets whose
+    char is unsigned). Fix: a one-character constant is masked to 0-255 when char is unsigned (in
+    #if too; multi-character and wide constants unchanged). Verification: test 215 (the constant,
+    '\377', a compare, a marker count, a case label, #if: the same output as gcc
+    -funsigned-char; mob: -127, -1, 0, 0, default, negative); `make test` ALL TESTS PASSED; that
+    ash prints "x=5" and 5.
