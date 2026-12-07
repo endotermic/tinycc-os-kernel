@@ -108,13 +108,27 @@ for name; do
             continue
         fi
         # 1. the commit itself (GitHub, repo.or.cz and cgit >= 1.2 allow this),
-        # 2. the tag/branch it came from, accepted only if it still is that commit
+        # 2. the tag/branch it came from, accepted only if it still is that commit,
+        # 3. the branch with more and more history, until the commit is in it: servers that
+        #    refuse a fetch by sha (git.busybox.net, git.musl-libc.org) still serve the pin
+        #    after the branch has moved on
         if git_progress "$name" git -C "$dir" fetch --depth 1 "$url" "$commit"; then
             got=$url; break
         fi
         for r in "refs/tags/$ref" "$ref"; do
             if git_progress "$name" git -C "$dir" fetch --depth 1 "$url" "$r" \
                && [ "$(git -C "$dir" rev-parse FETCH_HEAD^{commit})" = "$commit" ]; then
+                got=$url; break 2
+            fi
+        done
+        for depth in 100 1000 10000 full; do
+            case $depth in
+                full) deep=; [ -f "$dir/.git/shallow" ] && deep=--unshallow;;
+                *) deep="--depth $depth";;
+            esac
+            echo "   $url: $ref has moved on, looking for $commit in its last $depth commits" >&2
+            git_progress "$name" git -C "$dir" fetch $deep "$url" "$ref" || break
+            if git -C "$dir" cat-file -e "$commit^{commit}" 2>/dev/null; then
                 got=$url; break 2
             fi
         done
