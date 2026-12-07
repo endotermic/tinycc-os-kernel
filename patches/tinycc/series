@@ -225,3 +225,9 @@ bugfixes/0223-tccgen-a-typedef-name-gives-the-declaration-only-its.patch
 bugfixes/0224-tests-214_local_typedef_fnptr-the-case-of-the-previo.patch
 bugfixes/0225-tccpp-a-one-character-constant-has-the-value-of-a-ch.patch
 bugfixes/0226-tests-215_unsigned_char_const-the-case-of-the-previo.patch
+bugfixes/0227-i386-asm-x87-operands-an-input-not-tied-to-an-output.patch
+bugfixes/0228-tccasm-a-floating-constant-given-as-an-asm-input-is-.patch
+bugfixes/0229-tests-216_asm_x87_pops-the-cases-of-the-two-previous.patch
+bugfixes/0230-tccgen-the-result-of-an-inlined-function-is-loaded-f.patch
+bugfixes/0231-x86_64-gen-a-long-double-argument-passed-on-the-stac.patch
+bugfixes/0232-tests-217_ldouble_call-the-cases-of-the-two-previous.patch

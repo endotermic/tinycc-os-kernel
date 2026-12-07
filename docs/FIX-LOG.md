@@ -4411,3 +4411,51 @@ instead of its position (a dropped patch shifted every category after it).
     '\377', a compare, a marker count, a case label, #if: the same output as gcc
     -funsigned-char; mob: -127, -1, 0, 0, default, negative); `make test` ALL TESTS PASSED; that
     ash prints "x=5" and 5.
+
+180. 2026-12-07, COMMITTED (patches/tinycc/bugfixes/0227, test 0229 =
+    tests2/216_asm_x87_pops), `i386-asm.c` (asm_gen_code()). Found checking Michael Ackermann's
+    libcaca report (I a) after fix 169: libcaca 0.99.beta20 built by i386-tcc (configure finds
+    fldln2, HAVE_FLDLN2) dithered every picture to the same blank canvas, for any gamma; gcc's
+    build and tcc's with the x87 asm turned off were right. A bug of the series (fixes 52 and 90;
+    mob has no "t"/"u"). Problem: after an asm statement every clobbered x87 register cancelled
+    one pop, also one with no input in it: gammapow()'s `"fldln2; fxch; fyl2x" : "=t"(logx) :
+    "0"(x) : "st(1)"` (st(1) is the asm's scratch space) left logx on the stack, one level per
+    call, so the gamma table (4097 calls) was NaN after 6. Fix: GCC's rule: an x87 input not tied
+    to an output is popped unless its own register is clobbered; a clobber pops nothing else.
+    Verification: test 216 (that statement 20 times, GCC's manual "fyl2xp1" with a clobbered "u"
+    input, fscale with a "u" input kept, musl's fistpl with "st", constant inputs: values and an
+    empty x87 stack after each, as with gcc, i386 and x86_64); gammapow() equals powf() over
+    libcaca's table loop; libcaca's dithering with gamma 0.45 and 2.2 gives byte-identical
+    canvases to gcc's build (gamma 1.0 differs by rounding: tcc, like mob, returns a float result
+    unrounded in st(0), C11 6.8.6.4 allows it); musl's 39 x86 math C files compile to identical
+    code; `make test` ALL TESTS PASSED.
+
+181. 2026-12-07, COMMITTED (patches/tinycc/bugfixes/0228, test 0229), `tccasm.c`
+    (parse_asm_operands()), `tccgen.c` (vfloat_const_to_mem(), from gv()), `tcc.h`. Found with
+    180's test. A bug of the series (fixes 52 and 90). Problem: a floating constant as an asm
+    input reached the asm's register load as an integer constant: `"0"(-0.5L)` for "=t" gave
+    `xor %esp,%esp` on i386 (the code generator number of st(0) is that of %esp), and a known
+    local made a constant by kval() did the same. Fix: a floating constant input is put in the
+    data segment first, as gv() does it (the code of gv() moved into vfloat_const_to_mem()).
+    Verification: test 216 (a literal and a known local, i386 and x86_64); `make test`.
+
+182. 2026-12-07, COMMITTED (patches/tinycc/bugfixes/0230, test 0232 = tests2/217_ldouble_call),
+    `tccgen.c` (inline_call()). Found reducing 180's test on x86_64. A bug of the series (fix 120,
+    bisected to it). Problem: the result of an inlined function was loaded with RC_FLOAT for any
+    floating type; a long double on x86-64 is st(0) (RC_ST0), so gv() moved it to %xmm0: `static
+    long double one(long double x) { return x + 1; }` gave garbage (-nan) and left a level on the
+    x87 stack per call. Fix: the register class of the type, RC_TYPE(). Verification: test 217
+    (the old series: "one(9) 0" and depth errors; now gcc's output); `make test`.
+
+183. 2026-12-07, COMMITTED (patches/tinycc/bugfixes/0231, test 0232), `x86_64-gen.c`
+    (gfunc_call()). Found with 182. A mob bug (mob 79ba990 has it). Problem: a long double
+    argument passed on the stack was stored with fstpt, which pops st(0), and the vpop() after it
+    popped again: an x87 stack underflow per long double argument (the values stayed right, the
+    stack wrapped). Fix: the value is marked as no longer in st(0) after the fstpt. Verification:
+    test 217 (mob: depth errors 5); `make test` ALL TESTS PASSED.
+    Also found, not fixed: the inliner of fix 120 ignores __attribute__((noinline)) (tcc parses
+    __noinline__ and drops it; "noinline" is not a known attribute at all).
+    Michael's I b (strace 4.5.15) is not a tcc bug: util.c includes <linux/ptrace.h> under `#if
+    defined(linux) && __GLIBC__ < 2`, true with musl once the series predefines linux=1 in GNU
+    mode as gcc does; the 2.4 kernel's header pulls in linux/sched.h, and gcc -m32 gives the same
+    "field 'sem' has incomplete type"; -Ulinux (or -std=c99, as with gcc) avoids it.

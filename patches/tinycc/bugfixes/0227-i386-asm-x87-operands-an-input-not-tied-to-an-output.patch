@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Mon, 7 Dec 2026 16:57:59 +0200
+Subject: [PATCH] i386-asm: x87 operands: an input not tied to an output is
+ left to pop unless its own register is clobbered (GCC's rule); a clobber
+ without an input in that register is scratch space and cancels nothing:
+ "fldln2; fxch; fyl2x" : "=t"(r) : "0"(x) : "st(1)" left r on the stack, one
+ level per statement (libcaca's gammapow(): its gamma table was NaN after 6
+ calls, the dithered canvas blank)
+
+---
+ i386-asm.c | 17 ++++++++---------
+ 1 file changed, 8 insertions(+), 9 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 6afcff5..b563a36 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -2986,20 +2986,19 @@ ST_FUNC void asm_gen_code(ASMOperand *operands, int nb_operands,
+             }
+         }
+         /* x87 inputs not tied to an output stay on the stack unless the
+-           asm clobbers the register (then it popped them itself) */
++           asm clobbers their register (then it popped them itself, GCC's
++           rule).  A clobber without such an input is scratch space and
++           pops nothing: "fldln2; fxch; fyl2x" : "=t"(r) : "0"(x) : "st(1)"
++           (libcaca's gammapow()) still leaves r to pop */
+         for(i = nb_outputs; i < nb_operands; i++) {
+             op = &operands[i];
+-            if (is_x87_reg(op->reg) && op->ref_index < 0)
++            if (is_x87_reg(op->reg) && op->ref_index < 0
++                && !clobber_regs[op->reg])
+                 x87_pops++;
+         }
+         x87_pops -= st0_popped; /* the fstp before the "=u" stores */
+-        if (x87_pops) {
+-            for(i = 0; i < NB_ASM_REGS; i++)
+-                if (is_x87_reg(i) && clobber_regs[i])
+-                    x87_pops--;
+-            while (x87_pops-- > 0)
+-                o(0xd8dd); /* fstp %st(0) */
+-        }
++        while (x87_pops-- > 0)
++            o(0xd8dd); /* fstp %st(0) */
+         /* generate reg restore code */
+         for(i = sizeof(reg_saved)/sizeof(reg_saved[0]) - 1; i >= 0; i--) {
+             reg = reg_saved[i];

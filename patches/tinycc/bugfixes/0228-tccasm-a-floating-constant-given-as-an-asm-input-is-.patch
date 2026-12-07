@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Mon, 7 Dec 2026 16:57:59 +0200
+Subject: [PATCH] tccasm: a floating constant given as an asm input is read
+ from the data segment, as gv() does it (vfloat_const_to_mem(), shared with
+ gv()): the register loads of the asm do not take one, and "0"(-0.5L) for "=t"
+ gave "xor %esp,%esp" on i386, whose st(0) has the code generator number of
+ %esp (also a known local made a constant by kval())
+
+---
+ tcc.h    |  1 +
+ tccasm.c |  5 +++++
+ tccgen.c | 38 +++++++++++++++++++++++---------------
+ 3 files changed, 29 insertions(+), 15 deletions(-)
+
+diff --git a/tcc.h b/tcc.h
+index d270f12..276195c 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -1585,6 +1585,7 @@ ST_FUNC int get_reg(int rc);
+ ST_FUNC int reg_in_use(int r);
+ ST_FUNC void save_regs(int n);
+ ST_FUNC void gaddrof(void);
++ST_FUNC void vfloat_const_to_mem(void);
+ ST_FUNC int gv(int rc);
+ ST_FUNC void gv2(int rc1, int rc2);
+ ST_FUNC void gen_op(int op);
+diff --git a/tccasm.c b/tccasm.c
+index d389659..333b0ac 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -3043,6 +3043,11 @@ static void parse_asm_operands(ASMOperand *operands, int *nb_operands_ptr,
+                    constraint but a memory one */
+                 if (!strpbrk(op->constraint, "moVQ"))
+                     kval(vtop);
++                /* a floating constant is read from memory, as gv() does
++                   it: the register loads of the asm do not take one
++                   ("0"(-0.5L) for "=t" gave "xor %esp,%esp" on i386, whose
++                   st(0) has the code generator number of %esp) */
++                vfloat_const_to_mem();
+                 /* we want to avoid LLOCAL case, except when the 'm'
+                    constraint is used. Note that it may come from
+                    register storage, so we need to convert (reg)
+diff --git a/tccgen.c b/tccgen.c
+index 4a2c027..0c2f06b 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -2081,6 +2081,28 @@ static int adjust_bf(SValue *sv, int bit_pos, int bit_size)
+ /* store vtop a register belonging to class 'rc'. lvalues are
+    converted to values. Cannot be used if cannot be converted to
+    register value (such as structures). */
++/* a floating constant on vtop goes to the data segment and becomes an
++   lvalue there: CPUs usually cannot use float constants (gv(), and asm
++   inputs, whose loads do not handle them either) */
++ST_FUNC void vfloat_const_to_mem(void)
++{
++    init_params p = { rodata_section };
++    unsigned long offset;
++    int size, align;
++
++    if (!is_float(vtop->type.t)
++        || (vtop->r & (VT_VALMASK | VT_LVAL)) != VT_CONST)
++        return;
++    size = type_size(&vtop->type, &align);
++    if (NODATA_WANTED)
++        size = 0, align = 1;
++    offset = section_add(p.sec, size, align);
++    vpush_ref(&vtop->type, p.sec, offset, size);
++    vswap();
++    init_putv(&p, &vtop->type, offset);
++    vtop->r |= VT_LVAL;
++}
++
+ ST_FUNC int gv(int rc)
+ {
+     int r, r2, r_ok, r2_ok, rc2, bt;
+@@ -2125,21 +2147,7 @@ ST_FUNC int gv(int rc)
+         }
+         r = gv(rc);
+     } else {
+-        if (is_float(vtop->type.t) && 
+-            (vtop->r & (VT_VALMASK | VT_LVAL)) == VT_CONST) {
+-            /* CPUs usually cannot use float constants, so we store them
+-               generically in data segment */
+-            init_params p = { rodata_section };
+-            unsigned long offset;
+-            size = type_size(&vtop->type, &align);
+-            if (NODATA_WANTED)
+-                size = 0, align = 1;
+-            offset = section_add(p.sec, size, align);
+-            vpush_ref(&vtop->type, p.sec, offset, size);
+-	    vswap();
+-	    init_putv(&p, &vtop->type, offset);
+-	    vtop->r |= VT_LVAL;
+-        }
++        vfloat_const_to_mem();
+ #ifdef CONFIG_TCC_BCHECK
+         if (vtop->r & VT_MUSTBOUND) 
+             gbound();

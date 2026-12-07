@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Mon, 7 Dec 2026 16:57:59 +0200
+Subject: [PATCH] tccgen: the result of an inlined function is loaded for the
+ register class of its type (RC_TYPE()): a long double on x86-64 is st(0), and
+ RC_FLOAT moved it to %xmm0, so "r = one(i)" with "static long double one(long
+ double x) { return x + 1; }" gave garbage and left a level on the x87 stack
+
+---
+ tccgen.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/tccgen.c b/tccgen.c
+index 0c2f06b..e63ec74 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -9163,8 +9163,11 @@ static int inline_call(Sym *fs, int nb_args)
+         vtop->sym = ctx.ret_sym;
+         if ((ctx.ret_type.t & VT_BTYPE) != VT_STRUCT) {
+             kval(vtop);
++            /* the register class of the type: a long double on x86-64 is
++               st(0), not an SSE register (RC_FLOAT moved it to %xmm0:
++               garbage, and a level left on the x87 stack) */
+             if (vtop->r & VT_LVAL)
+-                gv(is_float(ctx.ret_type.t) ? RC_FLOAT : RC_INT);
++                gv(RC_TYPE(ctx.ret_type.t));
+         }
+     } else {
+         vpushi(0);

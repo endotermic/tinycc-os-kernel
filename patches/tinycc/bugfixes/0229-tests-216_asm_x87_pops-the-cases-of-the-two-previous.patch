@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Mon, 7 Dec 2026 16:57:59 +0200
+Subject: [PATCH] tests: 216_asm_x87_pops, the cases of the two previous
+ commits
+
+---
+ tests/tests2/216_asm_x87_pops.c      | 76 ++++++++++++++++++++++++++++
+ tests/tests2/216_asm_x87_pops.expect |  6 +++
+ 2 files changed, 82 insertions(+)
+ create mode 100644 tests/tests2/216_asm_x87_pops.c
+ create mode 100644 tests/tests2/216_asm_x87_pops.expect
+
+diff --git a/tests/tests2/216_asm_x87_pops.c b/tests/tests2/216_asm_x87_pops.c
+new file mode 100644
+index 0000000..7ee36cf
+--- /dev/null
++++ b/tests/tests2/216_asm_x87_pops.c
+@@ -0,0 +1,76 @@
++/* x87 asm operands and the stack: after each statement the stack is as
++   before it (GCC's rules), and floating constants work as inputs.
++   libcaca's gammapow(): "fldln2; fxch; fyl2x" : "=t"(r) : "0"(x) : "st(1)"
++   left one level per call, so its gamma table was NaN after 6 calls */
++#include <stdio.h>
++
++#if defined __i386__ || defined __x86_64__
++typedef long double ld;
++
++static int depth(void)  /* x87 levels in use: 8 - TOP, TOP 0 = empty */
++{
++    unsigned short sw;
++    __asm__ volatile("fnstsw %0" : "=m"(sw));
++    return (8 - ((sw >> 11) & 7)) & 7;
++}
++
++/* st(1) clobbered as scratch: no input there, the output is popped */
++static ld ln(ld x)
++{
++    ld r;
++    __asm__ volatile("fldln2; fxch; fyl2x" : "=t"(r) : "0"(x) : "st(1)");
++    return r;
++}
++
++/* GCC's manual: the asm pops the "u" input itself, st(1) clobbered */
++static ld log2p1(ld x, ld y)
++{
++    ld r;
++    __asm__("fyl2xp1" : "=t"(r) : "0"(x), "u"(y) : "st(1)");
++    return r;
++}
++
++/* a "u" input not clobbered stays on the stack: popped after the asm */
++static ld scale(ld v, ld e)
++{
++    __asm__("fscale" : "=t"(v) : "0"(v), "u"(e));
++    return v;
++}
++
++/* a "t" input popped by the asm ("st" clobbered), musl's lrintl */
++static void store_int(ld x, int *p)
++{
++    __asm__("fistpl %0" : "=m"(*p) : "t"(x) : "st");
++}
++
++int main(void)
++{
++    ld x = 0.5L, r = 0;
++    int i, n, bad = 0;
++
++    for (i = 0; i < 20; i++) {  /* a leftover level shows after 8 */
++        r = ln(2.0L);
++        bad += depth() != 0;
++    }
++    printf("ln(2) %.6f, depth errors %d\n", (double)r, bad);
++    printf("log2p1(1, 3) %.6f, depth %d\n", (double)log2p1(1.0L, 3.0L), depth());
++    printf("scale(1.5, 2) %g, depth %d\n", (double)scale(1.5L, 2.0L), depth());
++    store_int(41.0L, &n);
++    printf("store_int %d, depth %d\n", n, depth());
++
++    /* constants as x87 inputs, literal and a known local */
++    __asm__("fadd %%st(1), %%st" : "=t"(r) : "0"(0.25L), "u"(x));
++    printf("const inputs %g, depth %d\n", (double)r, depth());
++    __asm__("fchs" : "=t"(r) : "0"(x));
++    printf("known local %g, depth %d\n", (double)r, depth());
++    return 0;
++}
++#else
++int main(void)
++{
++    printf("ln(2) 0.693147, depth errors 0\nlog2p1(1, 3) 3.000000, depth 0\n"
++           "scale(1.5, 2) 6, depth 0\nstore_int 41, depth 0\n"
++           "const inputs 0.75, depth 0\nknown local -0.5, depth 0\n");
++    return 0;
++}
++#endif
+diff --git a/tests/tests2/216_asm_x87_pops.expect b/tests/tests2/216_asm_x87_pops.expect
+new file mode 100644
+index 0000000..c9dfc4a
+--- /dev/null
++++ b/tests/tests2/216_asm_x87_pops.expect
+@@ -0,0 +1,6 @@
++ln(2) 0.693147, depth errors 0
++log2p1(1, 3) 3.000000, depth 0
++scale(1.5, 2) 6, depth 0
++store_int 41, depth 0
++const inputs 0.75, depth 0
++known local -0.5, depth 0
