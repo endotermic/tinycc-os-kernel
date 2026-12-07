@@ -76,17 +76,47 @@ static int probe(const char *dev, char *type, size_t tl, char *label, size_t ll)
     return *type ? 0 : -1;
 }
 
-/* is DEV (or, for a whole disk, one of its partitions) mounted by someone else? */
+/* is DEV (/dev/NAME), or one of its partitions, mounted by someone else?  By device number
+ * (/proc/self/mountinfo's major:minor): the root mounted by the kernel is listed in
+ * /proc/mounts as /dev/root, not by its name */
 static int mounted(const char *dev)
 {
-    FILE *f = fopen("/proc/mounts", "r");
-    char line[512], src[256];
-    int r = 0;
-    if (!f)
+    const char *name = dev + 5;
+    char p[300], line[1024], devs[64][16];
+    int n = 0, r = 0;
+    FILE *f;
+    DIR *d;
+    struct dirent *e;
+    snprintf(p, sizeof p, "/sys/class/block/%s/dev", name);   /* the device itself */
+    if ((f = fopen(p, "r"))) {
+        if (fgets(devs[n], sizeof devs[n], f))
+            devs[n][strcspn(devs[n], "\n")] = 0, n++;
+        fclose(f);
+    }
+    snprintf(p, sizeof p, "/sys/class/block/%s", name);        /* its partitions */
+    if ((d = opendir(p))) {
+        while ((e = readdir(d)) && n < 64) {
+            if (strncmp(e->d_name, name, strlen(name)) || !e->d_name[strlen(name)])
+                continue;
+            snprintf(p, sizeof p, "/sys/class/block/%s/%s/dev", name, e->d_name);
+            if ((f = fopen(p, "r"))) {
+                if (fgets(devs[n], sizeof devs[n], f))
+                    devs[n][strcspn(devs[n], "\n")] = 0, n++;
+                fclose(f);
+            }
+        }
+        closedir(d);
+    }
+    if (!(f = fopen("/proc/self/mountinfo", "r")))
         return 0;
-    while (fgets(line, sizeof line, f))
-        if (sscanf(line, "%255s", src) == 1 && !strncmp(src, dev, strlen(dev)))
-            r = 1;
+    while (fgets(line, sizeof line, f) && !r) {
+        char mm[16];
+        if (sscanf(line, "%*s %*s %15s", mm) != 1)
+            continue;
+        for (int i = 0; i < n; i++)
+            if (!strcmp(mm, devs[i]))
+                r = 1;
+    }
     fclose(f);
     return r;
 }

@@ -96,6 +96,22 @@ check "no /home/ada"                      "$(debugfs -R 'stat /home/ada' "$I" 2>
 check "fstab: root by PARTUUID"           "$(cat_ /etc/fstab | grep -qE '^PARTUUID=[0-9a-f-]+ +/ +ext4' && echo ok || echo "no root line")"
 check "fstab: swap"                       "$(cat_ /etc/fstab | grep -qE '^PARTUUID=[0-9a-f-]+ +none +swap' && echo ok || echo "no swap line")"
 check "self-hosting tree: git repository" "$(debugfs -R 'stat /usr/src/autarkeia/.git/HEAD' "$I" 2>/dev/null | grep -q 'Type: regular' && echo ok || echo "no /usr/src/autarkeia/.git")"
+# the tree is the working copy the ISO was built from (boot/mkiso.sh: refs/autarkeia/working
+# when it had changes not committed): the marker names that commit, and every file it changed
+# against HEAD (up to 20) has its content in the installed tree
+xorriso -osirrox on -indev "$ISO" -extract /install/repo.bundle "$D/repo.bundle" >/dev/null 2>&1
+w=$(git bundle list-heads "$D/repo.bundle" refs/autarkeia/working 2>/dev/null | cut -d' ' -f1)
+check "installed marker: the working copy" "$([ "$(cat_ /etc/autarkeia-installed | sed -n 's/^working=//p')" = "$w" ] && echo ok || echo "working=$(cat_ /etc/autarkeia-installed | sed -n 's/^working=//p'), the ISO's ${w:-none}")"
+if [ -n "$w" ]; then
+    rm -rf "$D/repo"; git init -q --bare "$D/repo"
+    git -C "$D/repo" fetch -q "$D/repo.bundle" HEAD:refs/h refs/autarkeia/working:refs/w
+    bad=; n=0
+    for f in $(git -C "$D/repo" diff --name-only --diff-filter=AM refs/h refs/w | head -20); do
+        n=$((n + 1))
+        [ "$(cat_ "/usr/src/autarkeia/$f" | sha1sum)" = "$(git -C "$D/repo" show "refs/w:$f" | sha1sum)" ] || bad="$bad $f"
+    done
+    check "self-hosting tree: the working copy's $n changed files" "$([ -z "$bad" ] && echo ok || echo "differ:$bad")"
+fi
 check "git and tig installed"             "$(debugfs -R 'stat /usr/bin/git' "$I" 2>/dev/null | grep -q 'Type: regular' && debugfs -R 'stat /usr/bin/tig' "$I" 2>/dev/null | grep -q 'Type: regular' && echo ok || echo missing)"
 check "mkfs.ext4 and e2fsck installed"    "$(debugfs -R 'stat /usr/sbin/mke2fs' "$I" 2>/dev/null | grep -q 'Type: regular' && echo ok || echo missing)"
 fw=$(debugfs -R 'ls -p /lib/firmware' "$I" 2>/dev/null | grep -c .)
@@ -115,7 +131,14 @@ for fw in bios efi; do
         set -- -machine pc,accel=kvm:tcg "$@"
     fi
     scope=; ! systemd-run --user --scope -q true 2>/dev/null || scope="systemd-run --user --scope -q -E TMPDIR=$TMPDIR -p MemoryMax=1500M --"
-    $scope timeout "${TIMEOUT:-90}" qemu-system-x86_64 "$@" >/dev/null 2>&1
+    # OVMF hangs at power-on now and then (no BdsDxe line at all): up to three tries, as
+    # tests/installer/run.sh's start_efi does
+    for try in 1 2 3; do
+        rm -f "$LOG"; [ $fw != efi ] || cp /usr/share/OVMF/OVMF_VARS_4M.fd "$D/vars.fd"
+        $scope timeout "${TIMEOUT:-90}" qemu-system-x86_64 "$@" >/dev/null 2>&1
+        [ $fw = efi ] && ! grep -aq BdsDxe "$LOG" 2>/dev/null || break
+        echo "   (OVMF hung at its start, try $try: again)"
+    done
     tr -d '\r' < "$LOG" | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' | head -c 300000 > "$LOG.txt"
     check "$fw: root mounted from the disk"  "$(grep -aqE 'VFS: Mounted root \(ext4 filesystem\) readonly' "$LOG.txt" && echo ok || echo "no (log $LOG.txt)")"
     check "$fw: banner"                     "$(grep -aq '^\*\*\* Autarkeia OS:' "$LOG.txt" && echo ok || echo "no (log $LOG.txt)")"

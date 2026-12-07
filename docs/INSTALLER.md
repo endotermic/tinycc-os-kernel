@@ -284,7 +284,18 @@ left untouched (an unmarked disk, a marked disk under 10 GiB, a marker without `
 marker with the hash of a published password: both writers check a hash against the published
 passwords and the empty one with its own salt).  `./run.sh --install` boots the ISO's installer
 entry with `out/<arch>/install/disk.img` (16 GiB, sparse) attached, the installer on the serial
-console.
+console.  An install onto `run.sh`'s permanent test disk (`disks/testdisk.img`, from the live
+system's desktop shortcut or menu) is booted by `./run.sh --disk`, also the last entry of
+`./run.sh`'s menu when the disk holds one: the disk is the boot disk then (its GRUB, the
+graphical login; 2026-12-07).
+
+The self-hosting tree is the working copy the ISO was built from: `boot/mkiso.sh` adds, when
+the tree has changes not committed, `refs/autarkeia/working` to `install/repo.bundle` (a
+commit of the working tree on top of HEAD, made with a temporary index); both writers check out
+HEAD and restore that commit's files over it (`git restore --worktree`), so the installed tree
+has the same uncommitted changes, and `/etc/autarkeia-installed` names it (`working=`;
+`tests/installer/disk-image.sh` compares the changed files).  An ISO built without
+`--selfhost` has no self-hosting image, and its installs no tree (2026-12-07).
 
 Step 9 is done differently from the plan above: the self-hosting image's pruned sources stay
 in `/usr/src` (build-kernel's, so self-hosting works offline), and the components become real

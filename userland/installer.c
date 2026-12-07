@@ -772,7 +772,7 @@ struct kv { const char *k; char v[256]; };
 static struct kv vals[] = {
     { "ROOT_PARTUUID" }, { "ESP_PARTUUID" }, { "SWAP_LINE" }, { "DEFAULT" }, { "HOSTNAME" }, { "USER" },
     { "USER_UID" }, { "ROOT_HASH" }, { "USER_HASH" }, { "DAYS" }, { "DATE" }, { "VERSION" }, { "DISK_GUID" },
-    { "COMMIT" }, { "WRITER" }, { "KERNEL" }, { "LAYOUT" }, { NULL }
+    { "COMMIT" }, { "WORKING" }, { "WRITER" }, { "KERNEL" }, { "LAYOUT" }, { NULL }
 };
 
 static void set(const char *k, const char *fmt, ...)
@@ -850,7 +850,7 @@ static int same(const char *a, const char *b)
 static void populate_root(const char *p_root, const char *root_uuid, const char *esp_uuid, const char *swap_uuid,
                           const char *disk_guid, const char *kernel, const char *layout, char *ver, size_t verlen)
 {
-    char cmd[600], commit[64] = "?";
+    char cmd[600], commit[64] = "?", working[64] = "";
     char *s;
     int i;
     mkdir("/mnt", 0755);
@@ -935,6 +935,19 @@ static void populate_root(const char *p_root, const char *root_uuid, const char 
             || runl("chroot", TARGET, "/usr/bin/git", "-C", "/usr/src/autarkeia", "remote", "set-url", "origin",
                     "https://github.com/endotermic/tinycc-os-kernel", NULL))
             die("git clone of the repository bundle failed");
+        /* the working copy the ISO was built from (boot/mkiso.sh: refs/autarkeia/working when
+         * it had changes not committed): its files restored over the checkout, so that the
+         * tree is the one the system was built from, the changes uncommitted as they were */
+        if (sh("chroot %s /usr/bin/git -C /usr/src/autarkeia fetch -q /tmp/repo.bundle refs/autarkeia/working 2>/dev/null", TARGET) == 0) {
+            FILE *f = popen("chroot " TARGET " /usr/bin/git -C /usr/src/autarkeia rev-parse FETCH_HEAD", "r");
+            if (f) {
+                if (fgets(working, sizeof working, f))
+                    working[strcspn(working, "\n")] = 0;
+                pclose(f);
+            }
+            if (!*working || sh("chroot %s /usr/bin/git -C /usr/src/autarkeia restore --source=%s --worktree -- .", TARGET, working))
+                die("restoring the working copy's changes in /usr/src/autarkeia failed");
+        }
         unlink(TARGET "/tmp/repo.bundle");
         {
             FILE *f = popen("chroot " TARGET " /usr/bin/git -C /usr/src/autarkeia rev-parse HEAD", "r");
@@ -948,6 +961,7 @@ static void populate_root(const char *p_root, const char *root_uuid, const char 
         umount(TARGET "/dev");
     }
     set("COMMIT", "%s", commit);
+    set("WORKING", "%s", working);
     {
         static const struct { const char *tmpl, *path; int mode; } files[] = {
             { "passwd.in", TARGET "/etc/passwd", 0644 }, { "group.in", TARGET "/etc/group", 0644 },

@@ -75,6 +75,7 @@ About 2 GB of disk (the kernel checkout is the bulk) and 10 minutes.
 ./clean.sh                                                      # a menu of what there is to clean (build/<arch>, out/<arch>, the rest of build/, the host tcc, the tarball cache, the sources, tld's binaries), each with its size
 ./clean.sh --list                                               # the same as a list; ./clean.sh --dry-run build-i386 out-i386 shows what a choice frees
 ./run.sh                          # boots out/x86_64 in QEMU to a busybox shell; 'exit' ends QEMU
+./run.sh --disk                   # the system installed on the test disk (the menu's last entry when there is one), into its graphical login
 ./run.sh --arch i386              # the 32-bit system; without --arch, a menu of what is built (on a terminal)
 ./run.sh --list                   # what out/ holds per architecture and boot form, with the missing files
 ./run.sh --nolibc                 # the libc-free smoke test: banner, reboot, QEMU exits
@@ -257,7 +258,10 @@ permanent: what the guest writes is there at the next boot; `clean.sh` lists it 
 and removes it only when named, never with "all"; a second `run.sh` started while one runs gets it
 as a snapshot, its writes not kept; model
 "AUTARKEIA TEST" in the guest; `TESTDISK_SIZE` sets the size of a new one, `TESTDISK=` attaches
-none; big enough for `autarkeia-install`), the VGA with the `RES` EDID. There is no
+none; big enough for `autarkeia-install`; once the installer has put a system on it,
+`./run.sh`'s menu has "the installed system on the test disk" as its last entry, and
+`./run.sh --disk` boots it directly, like a PC after the installation: its GRUB, its graphical
+login), the VGA with the `RES` EDID. There is no
 emulated Wi-Fi or Bluetooth hardware in QEMU; the virtual radios and controller exercise the
 stacks. `scripts/devices-test.sh` boots the image and checks every device class unattended
 (`devices-test` in the guest: DHCP, ICMP and HTTP to the host, IPv6, a second port on

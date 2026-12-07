@@ -146,13 +146,27 @@ sed -i -E 's#^(    linux /boot/bzImage .*)$#    echo "Loading Linux and the syst
 # /install: what the installer writes onto a disk (docs/INSTALLER.md): the GRUB pieces of an
 # installed system (boot/install-grub.sh: mbr.bin, core.img, BOOTX64.EFI, BOOTIA32.EFI, the
 # modules, SHA256SUMS) and the project repository as a git bundle (HEAD, every branch and tag), the
-# self-hosting tree's /usr/src/autarkeia
+# self-hosting tree's /usr/src/autarkeia.  The ISO is built from the working copy, so when it has
+# changes not committed yet, the bundle carries them too: refs/autarkeia/working, a commit on top
+# of HEAD of the working tree as it is (the tracked files, and the new ones .gitignore does not
+# exclude), which the installers restore into the installed checkout as uncommitted changes
 mkdir -p "$R/install/templates"
 sh "$ROOT/boot/install-grub.sh" "$R/install/grub"
 # the system files' templates, the same for the guest installer and install.sh --mode disk
 cp "$ROOT"/boot/install/*.in "$ROOT/boot/install/README" "$R/install/templates/"
-git -C "$ROOT" bundle create -q "$R/install/repo.bundle" HEAD --branches --tags >/dev/null 2>&1 \
-    || die "git bundle of $ROOT failed"
+wref=
+if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+    widx=$(mktemp); cp "$ROOT/$(git -C "$ROOT" rev-parse --git-path index)" "$widx"
+    GIT_INDEX_FILE=$widx git -C "$ROOT" add -A || die "git add of the working copy failed"
+    wtree=$(GIT_INDEX_FILE=$widx git -C "$ROOT" write-tree) || die "git write-tree of the working copy failed"
+    rm -f "$widx"
+    wcommit=$(git -C "$ROOT" commit-tree "$wtree" -p HEAD -m "The working copy this ISO was built from (changes not committed)") \
+        || die "git commit-tree of the working copy failed"
+    git -C "$ROOT" update-ref refs/autarkeia/working "$wcommit"; wref=refs/autarkeia/working
+fi
+git -C "$ROOT" bundle create -q "$R/install/repo.bundle" HEAD --branches --tags $wref >/dev/null 2>&1 \
+    || { [ -z "$wref" ] || git -C "$ROOT" update-ref -d $wref; die "git bundle of $ROOT failed"; }
+[ -z "$wref" ] || { git -C "$ROOT" update-ref -d $wref; echo "   install: repo.bundle carries the working copy's changes (refs/autarkeia/working $(echo $wcommit | cut -c1-12))"; }
 echo "   install: GRUB pieces, repo.bundle $(ls -l "$R/install/repo.bundle" | awk '{print $5}') bytes ($(git -C "$ROOT" describe --always --dirty))"
 # every GRUB platform installed under /usr/lib/grub is included: i386-pc (BIOS), x86_64-efi,
 # and i386-efi when grub-efi-ia32-bin is installed (32-bit UEFI: Bay Trail tablets and 2-in-1s)

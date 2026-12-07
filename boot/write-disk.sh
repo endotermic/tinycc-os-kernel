@@ -102,6 +102,8 @@ G=$P/install/grub
 (cd "$G" && sha256sum -c --quiet SHA256SUMS) || die "the ISO's GRUB pieces do not match their SHA256SUMS"
 commit=$(git bundle list-heads "$P/install/repo.bundle" HEAD 2>/dev/null | cut -d' ' -f1)
 [ -n "$commit" ] || die "the ISO's repo.bundle has no HEAD"
+# the working copy's changes the ISO was built from (boot/mkiso.sh), when there were any
+working=$(git bundle list-heads "$P/install/repo.bundle" refs/autarkeia/working 2>/dev/null | cut -d' ' -f1)
 
 # ---- sizes and layout (sectors of 512 bytes) ------------------------------------------
 if [ -n "$image" ]; then
@@ -165,7 +167,7 @@ fill() { # fill TEMPLATE: the template with every @NAME@ replaced; lines that we
         -e "s|@ROOT_PARTUUID@|$root_uuid|g; s|@ESP_PARTUUID@|$esp_uuid|g; s|@DEFAULT@|$default|g" \
         -e "s|@HOSTNAME@|$hostname|g; s|@USER@|$user|g; s|@USER_UID@|1000|g; s|@DAYS@|$(( $(date +%s) / 86400 ))|g" \
         -e "s|@ROOT_HASH@|$root_hash|g; s|@USER_HASH@|$user_hash|g; s|@DATE@|$(date -u +%Y-%m-%dT%H:%M:%SZ)|g" \
-        -e "s|@VERSION@|$version|g; s|@DISK_GUID@|$disk_guid|g; s|@COMMIT@|$commit|g; s|@WRITER@|$writer|g" \
+        -e "s|@VERSION@|$version|g; s|@DISK_GUID@|$disk_guid|g; s|@COMMIT@|$commit|g; s|@WORKING@|$working|g; s|@WRITER@|$writer|g" \
         -e "s|@KERNEL@|/boot/bzImage|g; s|@LAYOUT@|whole-disk|g" \
         "$ROOT/boot/install/$1"
 }
@@ -225,6 +227,10 @@ if [ -n "$selfhost" ]; then
     git clone -q --no-hardlinks "$P/install/repo.bundle" usr/src/autarkeia
     git -C usr/src/autarkeia remote set-url origin https://github.com/endotermic/tinycc-os-kernel
     git -C usr/src/autarkeia -c advice.detachedHead=false checkout -q "$commit"
+    if [ -n "$working" ]; then
+        git -C usr/src/autarkeia fetch -q "$P/install/repo.bundle" refs/autarkeia/working
+        git -C usr/src/autarkeia restore --source="$working" --worktree -- .
+    fi
     chown -R 0:0 usr/src/autarkeia
 fi
 need=\$(du -s -B1M . | cut -f1)

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # run.sh - boot out/<arch> in QEMU on the serial console.  Extra arguments go to QEMU.
 # QEMU exits when the guest reboots (-no-reboot): 'exit' in the shell, or Ctrl-A X.
-# Usage: ./run.sh [--arch ARCH] [--iso] [--efi] [--vga|--no-vga] [--xdm] [--startx[=URL]] [--no-devices] [--firmware] [--nolibc] [--selfhost [--auto]] [--install] [qemu args...]
+# Usage: ./run.sh [--arch ARCH] [--iso] [--efi] [--vga|--no-vga] [--xdm] [--startx[=URL]] [--no-devices] [--disk] [--firmware] [--nolibc] [--selfhost [--auto]] [--install] [qemu args...]
 #        ./run.sh --list
 #   --arch    x86_64 or i386 (also ARCH in the environment).  Without it, run.sh looks at what
 #             is in place in out/<arch>/ (the ISO, or the kernel and the initramfs image a
@@ -12,6 +12,13 @@
 #             Whatever is chosen, a missing file is named, with the command that builds it,
 #             before QEMU starts.
 #   --list    print that table (ok / missing files) and exit
+#   --disk    boot the permanent test disk (TESTDISK below) when it holds an installed
+#             Autarkeia OS (a GPT partition named "autarkeia", from the installer run on it), as
+#             a PC does after the installation: its GRUB, its default entry (the graphical
+#             login), the window open when there is a display, the other devices as usual, on
+#             qemu-system-x86_64 whatever its architecture.  The menu above offers it as its
+#             last entry when the disk holds one (not with --no-devices or another form);
+#             --list says whether it does
 #   --iso     boot the ISO from boot/mkiso.sh instead of -kernel/-initrd; implies --vga when a
 #             display is available ($DISPLAY or $WAYLAND_DISPLAY), since the ISO's default menu
 #             entry boots into the graphical mode on the screen (the X server and links)
@@ -93,7 +100,7 @@
 # path), TIMEOUT (seconds; default none on a terminal, 30 when stdin is not a tty; 0 = none)
 ROOT=$(cd "$(dirname "$0")" && pwd)
 . "$ROOT/scripts/lib.sh"
-iso= efi= vga= selfhost= auto= form=shell list= devices=1 startx= xdm= firmware=
+iso= efi= vga= selfhost= auto= form=shell list= devices=1 startx= xdm= firmware= disk= diskboot=
 while [ $# -gt 0 ]; do
     case $1 in
         --arch) ARCH=$2; shift 2;; --arch=*) ARCH=${1#--arch=}; shift;;
@@ -101,6 +108,7 @@ while [ $# -gt 0 ]; do
         --list) list=1; shift;;
         --iso) iso=1; form=iso; shift;; --efi) efi=1; shift;; --vga) vga=1; shift;; --no-vga) vga=0; shift;;
         --no-devices) devices=; shift;;
+        --disk) disk=1; shift;;
         --firmware) firmware=1; shift;;
         --startx) startx=tcc.startx; shift;; --startx=*) startx=tcc.startx=${1#--startx=}; shift;;
         --xdm) xdm=tcc.xdm; shift;;
@@ -118,6 +126,19 @@ done
 [ "$startx" != tcc.startx ] || [ -z "$iso" ] || startx=
 [ -z "$startx" ] || [ -z "$iso" ] || die "--startx=URL goes with the direct boot only; the ISO's menu has the graphical login and startx (without a page)"
 [ -z "$xdm" ] || [ -z "$startx" ] || die "--xdm and --startx exclude each other"
+# the installed system on the test disk (--disk; the menu's last entry)
+disk_ok() {
+    [ -n "$devices" ] && [ "$form" = shell ] && [ -z "$iso$selfhost$startx$xdm$firmware" ] && [ -z "$KERNEL$APPEND" ] \
+        && [ -n "${TESTDISK-$ROOT/disks/testdisk.img}" ] && [ -f "${TESTDISK-$ROOT/disks/testdisk.img}" ] \
+        && have sfdisk && sfdisk -d "${TESTDISK-$ROOT/disks/testdisk.img}" 2>/dev/null | grep -q 'name="autarkeia"'
+}
+DISKDESC="the installed system on the test disk (--disk)"
+if [ -n "$disk" ]; then
+    [ -n "$devices" ] || die "--disk boots the test disk, which --no-devices leaves out"
+    [ "$form" = shell ] && [ -z "$iso$selfhost$startx$xdm$firmware" ] || die "--disk boots the installed system; it goes with no other form or mode"
+    disk_ok || die "${TESTDISK-$ROOT/disks/testdisk.img} holds no installed Autarkeia OS (install onto it from the live system's desktop or menu first)"
+    diskboot=1; ARCH=${ARCH:-x86_64}
+fi
 # What a boot needs from out/<arch>/: the ISO, or the kernel (KERNEL overrides) and the
 # initramfs image of the form.  The table of what is in place drives --list, the menu and
 # the final check, so a missing file is named before QEMU starts.
@@ -153,6 +174,8 @@ if [ -n "$list" ]; then
         else printf '  %-50s missing: %s
 ' "$(describe $a $f)" "$(echo "$m" | sed "s|^$OUT/||" | tr '\n' ' ')"; fi
     done; done
+    if disk_ok; then printf '  %-50s ok\n' "$DISKDESC"
+    else printf '  %-50s none (no installed system on %s)\n' "$DISKDESC" "${TESTDISK-$ROOT/disks/testdisk.img}"; fi
     exit 0
 fi
 # The architecture: --arch or ARCH; else, on a terminal, a menu of every form that is in place
@@ -162,18 +185,29 @@ if [ -z "$ARCH" ]; then
     case $form in shell) forms=$FORMS;; *) forms=$form;; esac
     n=0; targets=        # "arch:form" entries; "$@" stays what goes to QEMU
     for a in $ARCHES; do for f in $forms; do [ -n "$(missing $a $f)" ] || { n=$((n + 1)); targets="$targets $a:$f"; }; done; done
-    [ $n -gt 0 ] || die "nothing of that kind is built in $OUT: $(howto x86_64 $form); ./run.sh --list shows what is there"
-    if [ -t 0 ] && [ -t 1 ] && [ $n -gt 1 ]; then
+    # the installed system on the test disk: the menu's last entry
+    dn=0; ! disk_ok || dn=1
+    [ $n -gt 0 ] || [ $dn = 1 ] || die "nothing of that kind is built in $OUT: $(howto x86_64 $form); ./run.sh --list shows what is there"
+    if [ -t 0 ] && [ -t 1 ] && [ $((n + dn)) -gt 1 ]; then
+        [ $dn = 0 ] || targets="$targets disk:disk"
+        n=$((n + dn))
         while :; do
             echo "What to boot (in place in $OUT):"; i=0
-            for t in $targets; do i=$((i + 1)); echo "  $i) $(describe "${t%%:*}" "${t#*:}")"; done
+            for t in $targets; do i=$((i + 1))
+                if [ "$t" = disk:disk ]; then echo "  $i) $DISKDESC"; else echo "  $i) $(describe "${t%%:*}" "${t#*:}")"; fi
+            done
             printf '  1-%s [1]: ' $n; read -r r; [ -n "$r" ] || r=1
             case $r in *[!0-9]*|'') ;; *) [ "$r" -lt 1 ] || [ "$r" -gt $n ] || break;; esac
             echo "  '$r' is not one of the choices" >&2
         done
         i=0; for t in $targets; do i=$((i + 1)); [ "$i" != "$r" ] || break; done
-        ARCH=${t%%:*}; form=${t#*:}
-        case $form in iso) iso=1;; selfhost) selfhost=1;; esac
+        if [ "$t" = disk:disk ]; then diskboot=1; ARCH=x86_64
+        else
+            ARCH=${t%%:*}; form=${t#*:}
+            case $form in iso) iso=1;; selfhost) selfhost=1;; esac
+        fi
+    elif [ $n = 0 ]; then
+        diskboot=1; ARCH=x86_64          # nothing built: the test disk's system is all there is
     else
         t=${targets# }; t=${t%% *}; ARCH=${t%%:*}
         case " $targets " in *" x86_64:"*) ARCH=x86_64;; esac
@@ -181,12 +215,14 @@ if [ -z "$ARCH" ]; then
     fi
 fi
 case $ARCH in x86_64|i386) ;; *) die "--arch $ARCH: x86_64 or i386";; esac
-m=$(missing "$ARCH" "$form")
+m=; [ -n "$diskboot" ] || m=$(missing "$ARCH" "$form")
 [ -z "$m" ] || die "not in place for '$(describe "$ARCH" "$form")': $(echo "$m" | tr '\n' ' ')-- build it with $(howto "$ARCH" "$form"); ./run.sh --list shows what is there"
 O=$OUT/$ARCH
 case $form in nolibc) initrd=$O/initramfs-nolibc.cpio;; selfhost) initrd=$O/initramfs-selfhost.cpio;; *) initrd=$O/initramfs.cpio.gz;; esac
 case $ARCH in x86_64) QEMU=qemu-system-x86_64;; i386) QEMU=qemu-system-i386;; *) die "ARCH=$ARCH: no QEMU setup";; esac
-need_reset; need_qemu "$ARCH"; need_done
+# an installed system of either architecture runs on the 64-bit machine
+[ -z "$diskboot" ] || QEMU=qemu-system-x86_64
+need_reset; need_qemu "$( [ -n "$diskboot" ] && echo x86_64 || echo "$ARCH")"; need_done
 if [ -z "$TIMEOUT" ]; then if [ -t 0 ]; then TIMEOUT=0; else TIMEOUT=30; fi; fi
 [ "$TIMEOUT" = 0 ] && TIMEOUT= || TIMEOUT="timeout $TIMEOUT"
 # the graphical system (the ISO's default entry is the graphical login): 512 MB.  The image's
@@ -200,7 +236,7 @@ if [ -z "$TIMEOUT" ]; then if [ -t 0 ]; then TIMEOUT=0; else TIMEOUT=30; fi; fi
 # first: the 640 MB of the graphical mode would otherwise win
 if [ -z "$MEM" ] && [ -n "${install:-}" ]; then MEM=1G; fi   # --install: the live system and the unpacking
 if [ -z "$MEM" ] && [ -n "$firmware" ]; then MEM=1G; fi
-if [ -z "$MEM" ] && { [ -n "$xdm" ] || [ -n "$startx" ] || [ -n "$iso" ]; }; then MEM=640M; fi
+if [ -z "$MEM" ] && { [ -n "$xdm" ] || [ -n "$startx" ] || [ -n "$iso" ] || [ -n "$diskboot" ]; }; then MEM=640M; fi
 if [ -n "$efi" ]; then
     # a combined image works with -bios; a split CODE image needs pflash with a VARS copy
     fw=$OVMF
@@ -256,7 +292,9 @@ if [ -n "$selfhost" ]; then
     [ -z "$auto" ] || cmdline="$cmdline tcc.selfhost=$auto"
 fi
 KERNEL=${KERNEL:-$O/bzImage}
-if [ -n "$iso" ]; then
+if [ -n "$diskboot" ]; then
+    :                           # the test disk is the boot disk (bootindex below)
+elif [ -n "$iso" ]; then
     set -- -cdrom "$O/autarkeia-$ARCH.iso" -boot d "$@"
     # one OEM string, space-separated words that grub.cfg parses: the gfxpayload, and with
     # --selfhost the menu entry to boot plus the extra kernel parameters (",," is a literal
@@ -311,7 +349,7 @@ if [ -n "$devices" ]; then
             echo "   $TESTDISK is in use by another QEMU: attached with snapshot=on (this boot's writes to it are not kept)" >&2
         fi
         set -- -device ahci,id=testahci -drive if=none,id=testdisk,format=raw,file="$TESTDISK"$snap \
-               -device ide-hd,drive=testdisk,bus=testahci.0,model="AUTARKEIA TEST",serial=AUTARKEIA-TEST "$@"
+               -device ide-hd,drive=testdisk,bus=testahci.0,model="AUTARKEIA TEST",serial=AUTARKEIA-TEST${diskboot:+,bootindex=0} "$@"
     fi
     # (the stick first, so that its usb-storage device follows the xHCI controller on the command line)
     if [ -n "${USBSTICK-$O/usbstick.img}" ]; then
@@ -327,7 +365,7 @@ if [ -n "$devices" ]; then
 else
     set -- -nic none "$@"
 fi
-if { [ -n "$iso" ] || [ -n "$startx" ] || [ -n "$xdm" ]; } && [ -z "$vga" ]; then
+if { [ -n "$iso" ] || [ -n "$startx" ] || [ -n "$xdm" ] || [ -n "$diskboot" ]; } && [ -z "$vga" ]; then
     # the ISO boots to the screen by default, and the graphical mode is on the screen: open
     # the window when there is a display
     if [ -n "$DISPLAY" ] || [ -n "$WAYLAND_DISPLAY" ]; then vga=1; else echo "   no display: headless (--vga to force)" >&2; fi
