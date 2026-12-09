@@ -373,6 +373,12 @@ without the fix).
 | batch18 | 0051 part, 0099 part, 0214 | x86_64-asm: pinsrd, pextrd, movntdqa, pblendvb, blendvps, blendvpd | 159 | 2026-12-09 ok | no |
 | batch18 | 0051 part | x86_64-asm: the SHA instructions | 159 | 2026-12-09 ok | no |
 | batch18 | 0099 | x86_64-asm: AES-NI and pclmulqdq | 159 | 2026-12-09 ok | no |
+| batch19 | 0060 part, 0097 part | i386-gen: regparm(n) passes the arguments as gcc | 229 | 2026-12-09 ok | no |
+| batch19 | 0097 part | i386-gen: no regparm for a variadic function | 229 | 2026-12-09 ok | no |
+| batch19 | 0058 part, 0107 | i386: -mregparm=N | 230 | 2026-12-09 ok | no |
+| batch19 | 0165, 0166 | tccgen: a calling convention for a typedef'd function type | 230 | 2026-12-09 ok | no |
+| batch19 | 0181 part | tccgen: cdecl keeps the registers of regparm(n) | 229 | 2026-12-09 ok | no |
+| batch19 | 0181, 0182 | i386: -mrtd | 231 | 2026-12-09 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -521,6 +527,37 @@ batch8 findings (first batch from group B):
   prefix at all, alone on a line either; the old patch only added the same-line
   form on top of something else in the series. Bytes compared with GNU as on
   i386 (GNU as rejects a bare `es` in 64-bit mode).
+
+batch19 findings (group C, i386 calling conventions):
+
+- **batch19 is based on batch18.** upstream-check.sh: all six ok. With batch2
+  and batch3 merged (the same two conflicts), `make test` and the i386 runs of
+  99, 179, 186, 187 and 229-231 pass (2026-12-09).
+- **One rewrite instead of 0058/0060/0097/0107/0110/0165/0181.** The default of
+  -mregparm and -mrtd is applied in the backend (func_conv() in i386-gen.c),
+  not in post_type, so an attribute after the declarator still counts and
+  merge_funcattr needs no norm_funcall. New FuncAttr bits func_noregparm
+  (regparm(0)) and func_cdecl (explicit cdecl).
+- **Mob bugs found**: regparm(n) put a float, long long or struct in
+  registers, did not stop at the first argument that does not fit, and
+  ignored the sret pointer (229 segfaults on mob); a typedef'd function
+  type lost its convention, and regparm(0) after the declarator was dropped;
+  cdecl reset regparm(n) (gcc keeps the registers).
+- **gcc differs from the series on redeclarations**: under -mregparm a
+  regparm(0) and a plain declaration conflict, as do cdecl and plain under
+  -mrtd (gcc errors "conflicting types"); the series made them compatible.
+  tcc now rejects them as gcc. gcc accepts plain vs stdcall under -mrtd; tcc
+  still rejects it (left open).
+- **gcc -mrtd also expects the libgcc helpers and implicitly declared
+  functions to pop**; tcc keeps them cdecl since libtcc1 is built without
+  -mrtd (func_old_type gets func_noregparm and func_cdecl).
+- **Possible tcc bug, not fixed**: an asm label defined in a top-level asm
+  block before a C declaration that names it with `__asm__("label")` gives
+  "unresolved reference" unless the asm has `.globl`; a declaration before
+  the asm block works. 229 and 231 use `.globl`.
+- The series' gen_reg_args optimization is left out (group D or later).
+- Next in group C: -m16 and .code16/32/64, VEX/EVEX after Matz's table
+  merge; 0193 after that.
 
 batch18 findings (group B, new instructions, last part):
 
