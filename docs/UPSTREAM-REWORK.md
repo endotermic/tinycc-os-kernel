@@ -1,0 +1,715 @@
+# Reworking patches/tinycc for upstream
+
+Plan written 2026-12-07 after Michael Matz's reply on tinycc-devel (2026-11-25).
+Numbers like 0128 are the current patch numbers in `patches/tinycc/series`
+(232 patches on mob 79ba990, the `base..patched` commits of `src/tinycc`).
+
+## 1. The rules
+
+Every patch sent upstream must meet all four:
+
+1. **Self-contained.** One commit holds the description, the regression test and
+   the fix. It builds and `make test` passes at that commit, on x86_64 and for
+   i386-tcc. The test fails without the fix.
+2. **One problem per patch.** One bug or one feature. No "and also" in the
+   subject. Corrections to earlier patches of this series are squashed into the
+   patch they correct; they are never sent as patches of their own.
+3. **Upstream style.** Written like the code around it (see section 4).
+4. **Correct category.** A bug of mob is a bug fix even if the kernel found it.
+   A bug in code this series added is a correction (squash it), not a bug fix.
+
+## 2. Where the series stands now
+
+| Measure | Count |
+|---|---|
+| Patches | 232 |
+| Test-only commits ("tests: ..., the case of the previous commit") | 70 |
+| Code patches without a test in the same commit | 148 |
+| Code patches with their test in the same commit | 14 |
+| Patches that change lines added by an earlier patch of the series | 57 (list in 3.F) |
+| Commits with a `Co-Authored-By:` line | 5 (0053, 0054, 0057, 0066, 0067), remove |
+| Commits referring to "Fix N of the tinycc-os-kernel project" | many, remove |
+| Subjects over 72 characters (one-sentence subjects, 0136 onwards) | most of 0136-0231 |
+| Stale files in `patches/tinycc/*/` that `series` does not list | 74, delete |
+
+Comments: 14% of the added C lines are comments (upstream tccgen.c has 11%), so
+the problem is less the amount than the kind: comments that tell the story of
+the bug ("the kernel's ... failed"), cite kernel files, or restate the code.
+
+Bisect build check (each commit built alone, x86_64 `make tcc`): see section 7.
+
+### Patches that change code from earlier patches (from `git blame`)
+
+These are mostly corrections. Patches marked * also change mob code and may hold
+a real mob bug as well; check them on clean mob.
+
+```
+0055<-0026,0010   0057<-0054   0059*<-0051,0025,0055,0032   0062<-0059,0009,0053
+0065<-0009   0067<-0056   0068*<-0045   0071<-0060,0046   0072*<-0059,0047
+0073<-0008   0074<-0038   0076<-0060,0062   0077<-0059,0025   0079<-0057
+0080<-0028   0090<-0059,0053   0092<-0047   0093<-0006   0096<-0032   0097<-0060
+0107*<-0036,0060   0110*<-0060,0107   0113<-0034,0075   0115*<-0113
+0117<-0008,0073,0036,0115   0119*<-0059,0023   0124*<-0113,0117   0125<-0124
+0127<-0113   0128<-0113   0130<-0113,0115   0132*<-0071,0060,0124,0106
+0134<-0059,0132,0060   0138<-0079,0057   0143<-0094,0041   0155<-0117,0115
+0157<-0155,0115   0165<-0111   0167<-0115   0175<-0059,0161   0177<-0059,0055,0009
+0179<-0059,0071,0054,0055   0181<-0110,0165,0111,0107   0185<-0020   0189<-0063
+0191<-0059,0177,0134   0201<-0175,0195,0119,0065   0203<-0159   0211<-0072,0047
+0214<-0051   0216<-0177   0218<-0059,0119   0219<-0008   0227<-0047   0230<-0115
+```
+
+## 3. What happens to each patch
+
+The groups are in sending order. A test-only commit always goes with the fix it
+tests: 0137->0136, 0140->0139, ... 0232->0230/0231. The bulk test commits
+0081-0089, 0098, 0103 and 0114/0116/0118/0121/0123/0126/0129/0131/0133/0135 are
+split by case, and each case goes to its fix.
+
+### A. Real bug fixes in mob: send first (question 4 answered here)
+
+Already in `bugfixes/` and really mob bugs:
+
+| Patch | Bug | Notes |
+|---|---|---|
+| 0001 | tests/Makefile VPATH picks up generated files | |
+| 0017 | swapgs table entry | |
+| 0019 | plain gotos to a label also reached from cleanup scopes unpatched | |
+| 0029 | function in a named section declared earlier lands in a data section | |
+| 0044 | constant asm operands printed with %d (truncated) | together with the printing part of 0092 |
+| 0045 | `mov $imm,%r64` with imm in 2^31..2^32-1 sign-extended | |
+| 0050 | register forms of movaps/movups rejected | |
+| ~~0052~~ | `$` glued into identifiers in #define bodies of .S files | already fixed in mob 79ba990: drop |
+| 0064a | 64-bit addend on an immediate truncated through int | split from the .eh_frame part |
+| 0075a | LABEL_GONE taken as LABEL_FORWARD: crash | split |
+| 0075b | cleanup variable registered before its initializer | split |
+| 0078 | static musl tcc: -run image gets a second libc | |
+| 0091a | REX.W on lar/lsl and segment-register moves | movabs part goes to 0053 |
+| 0095 | x86_64 linker: R_X86_64_8/16/PC8/PC16 | |
+| 0104 | enumerator type inside its list | |
+| 0106 | label symbol not defined when its address is taken after it | |
+| 0108 | 64-bit register variable in an asm operand is a register pair | |
+| 0109 | scalar braced initializer ending in a comma | |
+| 0110 | regparm(n) together with stdcall | rewrite without 0060/0107 code |
+| 0111 | calling-convention attribute after a function-pointer declarator | Matz wants this kind |
+| 0120 | `##` outside a macro body in a .S file | |
+| 0209 | output section flags from all input sections | |
+| ~~0223~~ | block-scope typedef gives its scope as calling convention | not a mob bug (2026-12-09): correction of 0111 |
+| 0225 | char constants with -funsigned-char | |
+| 0228 | floating constant as asm input loaded into a wrong register | |
+| 0231 | x86_64 long double stack argument popped twice | |
+| 0213 | test only, for upstream's own NOBITS->PROGBITS fix | offer the test alone |
+
+**To move from `compatibility/` or `features/` to bug fixes** (existing features
+that give wrong results or reject valid code on clean mob):
+
+| Patch | Now in | Bug |
+|---|---|---|
+| 0002 | compatibility | `-Wp,-MD,<file>` makes `<file>` an input file |
+| 0014 | compatibility | register variable used as two operands of one asm: spurious error |
+| 0016 | compatibility | array given to an "m" constraint substituted as `$arr` |
+| 0070 | compatibility | `0b1010` in asm parsed by strtoull: right with glibc, wrong with musl |
+| 0073a | features | symbol addends outside signed 32 bits refused on 32-bit targets |
+| 0100b | compatibility | attribute before the second declarator of a declaration list |
+| 0147 | compatibility | `, ## args` pastes the macro-expanded argument |
+| 0153 | compatibility | `__builtin_constant_p(&obj)` / of a string literal gives the wrong value |
+| 0163 | compatibility | "could not find free output register" where a clobbered register can be used |
+| 0165b | compatibility | an attribute on a typedef'd function type changes the shared typedef |
+| 0199 | compatibility | `N(%rip)` encoded as N-4-imm (wrong code) |
+| 0207 | compatibility | `.set a, b` with b undefined: a becomes an absolute symbol (wrong output) |
+| 0005 | compatibility | `packed` on an enum silently ignored (borderline: attribute ignored) |
+| 0159 | compatibility | `.p2align 4,,7` rejected (borderline: documented argument form) |
+
+Every item in group A must first be reproduced on clean mob with its test. If the
+test passes on clean mob, the item is not a mob bug: it goes back to its group.
+
+**Not mob bugs, although in `bugfixes/`** (corrections of this series, to be
+squashed): 0032 (partly), 0065, 0067, 0076, 0077, 0080, 0090, 0096, 0097, 0107,
+0216, 0219, 0227, 0230. 0128 is held (see D).
+
+### B. Small features and GCC/GNU as compatibility: second
+
+One patch each, with its test, fixes from later patches squashed in:
+
+- Driver: 0002 (if not a bug), 0049 `--start-group`, 0105 `#!` files, 0136+0137 -MT,
+  0221+0222 `--allow-multiple-definition`, 0205+0206 -fshort-wchar.
+- Preprocessor: 0020+0185a `_Pragma`, 0101 include depth, 0112 unix/linux/i386,
+  0139+0140 system-header redefinition, 0145+0146 `__VA_OPT__`, 0185b GCC
+  integer-type predefines.
+- C front end: 0004 builtins (bswap/object_size/...), 0006+0093 `__auto_type`,
+  0007 `__typeof_unqual`, 0008+0073c+0219+0102 overflow builtins, 0012
+  cast-to-union, 0015+0094 forward alias, 0021 strlen fold, 0024+0100a
+  transparent_union, 0028+0080 bit-scan builtins, 0037 strcmp fold, 0043
+  visibility pragma, 0069 section alignment, 0141+0142 `("str")` initializer.
+- Headers: 0057+0079+0138 limits.h (one patch).
+- Code generation: 0003 REX_GOTPCRELX, 0039 inline va_arg, 0038+0074b inline
+  bit scans, 0064b no .eh_frame for asm-only files.
+- Assembler directives: 0010 section flags M/S, 0011 .2byte/.4byte/.8byte, 0215 `!`.
+- Assembler syntax: 0013 `%a`, 0022 segment prefix on a line, 0046 `@PLT`, 0161a
+  `(%dx)`, 0173 `(%base,scale)`, 0187 default segment dropped, 0193 string
+  instruction operands, 0195a shift by 1 = d1 and `sal`.
+- Asm constraints: 0047+0211+0227 x/t/u/X and x87 rules, 0048 `=@cc`.
+- New instructions, one patch per ISA group, with asmtest.S lines: 0018 (0F 01
+  group, rdrand...), 0023 (three-byte maps; infrastructure, separate from the
+  instructions), 0027 xsave, 0030 fsgsbase, 0051 (split: %xmm8-15 / .octa / SSSE3+
+  SSE4.1 / SHA-NI), 0053+0090a+0091b lretq/movabs/ud1/sysretl, 0099 AES-NI, 0161b
+  vmmcall, 0214 pblendv*.
+
+### C. Larger features Matz said he likes: third, as small series
+
+- **Merge of i386-asm.h and x86_64-asm.h.** Taken out of 0059 as a refactoring
+  with no change in output. Ask Matz for his branch first: reuse it rather than
+  compete with it.
+- **-m16 and runtime .code16/32/64.** 0058, rest of 0059, 0060, 0062 (squashed),
+  0175 16-bit addressing, 0076/0097 squashed in, 0171 if the passes stay.
+- **Calling conventions on i386.** -mregparm (0058 part), 0107, 0110, 0165a, 0181
+  -mrtd: one consistent rewrite; today four patches rework the same lines.
+- **Attributes in the right place**: 0111, 0100b, 0165b (already in A).
+- **VEX/EVEX.** Split 0119+0218: (1) encoding infrastructure and %ymm/%zmm/%k
+  registers, (2) instruction tables. For (2), propose fewer strings (for example
+  mnemonics built from the SSE name plus a `v` prefix) before sending the tables.
+- **asm goto.** It is already in mob (tests2/127_asm_goto.c). Matz may mean
+  something else (flag outputs 0048?): ask in the reply.
+
+Matz did not comment on these; ask before sending: 0026+0055 GNU as macros
+(0055 must be split: macro text, arguments, .irpc/.rept, register aliases...),
+0071 i386 -fPIC, 0124+0125 `__int128`, 0167 ms_abi, 0183+0197 -mcmodel=large,
+0054+0179 -S output.
+
+### D. Redesign or hold: not sent as they are
+
+**Reworked too** (user, 2026-12-09): Matz's objections are about taking these
+into mob, which this rework does not do. Every patch of group D is rewritten
+like groups B and C, one fix or feature per patch with its test; the "Plan"
+column below says what to look at while doing it, not that it stays local.
+
+| Patches | Why | Plan |
+|---|---|---|
+| 0009, 0032 (pass part), 0062a, 0065, 0169, 0171, 0177, 0191, 0201, 0203, 0216 | multi-pass assembler: Matz rejects it | keep local. Look for a one-pass form (patch forward differences at end of statement when the field size is fixed); send only what works without passes |
+| 0132, 0134, 0195b (codegen part) | code-size relaxation: Matz doubtful | measure tcc-by-new-tcc size and compile time against old. Send only if not larger and not much slower, split by trick (xor zero, test, short jumps...) |
+| 0113, 0115, 0127, 0130, 0155, 0157, 0230, 0149 | constant propagation and inliner: Matz "meeh" | keep local. Offer 0036 (fold calls to `return <const>;` functions, close to Matz's own hack) + 0040 as the small version |
+| 0031, 0034, 0035, 0036, 0040, 0041, 0042, 0143 | gcc -O2 dead-code behaviour the kernel relies on | keep local except 0036/0040 above; 0031 may be acceptable alone |
+| 0056, 0117, 0151, 0073b, 0074a, 0122 | inline memcpy/division/u64-double/shifts, string index fold | ask: freestanding code needs them, but they grow tcc |
+| 0128 | Matz: work-around; save_regs must not need to save lvalues | find the root cause in mob first, then send a new fix with test 169 |
+| 0061, 0066 | m16-check.sh needs a kernel build tree and GCC | keep local; move its cases into asmtest.S / tests2 for upstream |
+
+### E. Dropped
+
+All test-only commits (folded into their fix), the corrections listed in 3.A
+("Not mob bugs"), and 0062 (rebase fixups) once squashed.
+
+## 4. Style rules for the rewritten patches
+
+From mob's own code and commits:
+
+- **Subject:** `area: short imperative`, at most about 60 characters
+  (`tccgen: fix label symbol when address is taken late`). Today's subjects from
+  0136 on are full sentences of 300+ characters: shorten all of them.
+- **Body:** what failed (a minimal C or asm reproducer, not the kernel file), the
+  cause, the fix, in a few lines. The kernel is at most one line of motivation.
+  No "Fix N of the tinycc-os-kernel project", no docs/FIX-LOG.md, no
+  Co-Authored-By.
+- **Comments:** only what the code cannot say. No bug history, no kernel file
+  names, no "as GCC does" paragraphs, no comment on every branch. Target: the
+  comment density of the function you edit.
+- **Code:** change the existing function instead of adding a near-copy (Matz's
+  example). No new global when a field or parameter does it. Short local names,
+  tcc's brace and 4-space style, no new helper used once.
+- **Tests:** `tests/tests2/NNN_name.c` + `.expect` with the next free number of
+  current mob (renumber when sending), expected output from gcc; assembler
+  encodings as lines in `tests/asmtest.S` (compared with GNU as by `make test`).
+  The test is minimal: the cases that failed, not hundreds of variations
+  (0133 has 1081 lines: too big).
+
+## 5. Work method
+
+1. **Prepare.** Fetch current mob. Create `upstream/<topic>` branches in
+   `src/tinycc` from mob, separate from `patched`. Delete the 74 stale patch
+   files. Write `scripts/upstream-check.sh`: for each commit of a branch, build
+   tcc and i386-tcc, run `make test`, and check that the commit's new test fails
+   with the code change reverted.
+2. **Rewrite one patch at a time** from group A: start from the old diff, write the
+   fix again in upstream style, cut the test down, write the message. Run
+   upstream-check.sh.
+3. **Send in batches of 3-5 patches**, hand-written mails, smallest and clearest
+   first. Suggested first batch: 0017, 0050, 0045, 0109, 0120 (small, obvious,
+   assembler and parser). Second: 0019, 0075a/b, 0106, 0223 (gotos, labels,
+   typedefs). Answer the discussion before sending the next batch.
+4. **Bring the local series along.** When a patch is accepted in mob, update
+   `sources.lock` to the new mob, drop the patch from `patched`, rebase. Squash
+   test commits and corrections in `patched` too, so that the series has the
+   same form as what is sent (removes about 100 commits).
+5. **Track status** in a table here (patch, upstream branch, sent date, mail
+   thread, result).
+
+## 6. Questions for the reply to Matz
+
+- His branch merging i386-asm.h and x86_64-asm.h: can we build on it?
+- "asm-gotos": asm goto is in mob already; which patch did he mean?
+- The project's rule is a vanilla kernel. Say so openly: the features he does not
+  want (multi-pass assembler, inliner, constant propagation) stay in the
+  project's own series and are not proposed.
+- Are __int128, GNU as macros, i386 -fPIC, ms_abi, -mcmodel=large, -S wanted?
+
+## 7. Status
+
+Rewritten patches live on branches `upstream/<batch>` of `src/tinycc`, in the
+worktree `build/tinycc-upstream`; `out/upstream/<batch>/` holds the exported
+patches and the mail draft. `scripts/upstream-check.sh build/tinycc-upstream`
+checks every commit (build, no new warnings, i386-tcc, `make test`, test fails
+without the fix).
+
+| Batch | Old patch | Upstream commit | Test | Checked | Sent |
+|---|---|---|---|---|---|
+| batch1 | 0017 | x86_64-asm: fix swapgs | new 159_x86_64_asm | 2026-12-09 ok | no |
+| batch1 | 0050 | x86-asm: register forms of movaps and movups | 159 + asmtest.S | 2026-12-09 ok | no |
+| batch1 | 0045 | x86_64-asm: mov $imm, %r64 with imm in 2^31..2^32-1 | 159 | 2026-12-09 ok | no |
+| batch1 | 0109 | tccgen: allow a trailing comma in a scalar's braced initializer | new 160_scalar_init_comma | 2026-12-09 ok | no |
+| batch1 | 0120 | tccpp: "##" outside a macro body is a comment in an assembler file | new 161_asm_hash_comment (+ .S) | 2026-12-09 ok | no |
+| batch1 | 0199 | x86_64-asm: a number before (%rip) is the displacement | 159 | 2026-12-09 ok | no |
+
+| batch2 | 0019 | tccgen: patch plain gotos to a label also reached from a cleanup scope | new 162_goto_cleanup_label | 2026-12-09 ok | no |
+| batch2 | 0075a | tccgen: fix crash on a goto out of a cleanup scope to a gone label | new 163_goto_gone_label | 2026-12-09 ok | no |
+| batch2 | 0075b | tccgen: register a cleanup variable after its initializer | new 164_cleanup_init_goto | 2026-12-09 ok | no |
+| batch2 | 0106 | tccgen: define a label's symbol when its address is taken | new 165_label_addr_gone | 2026-12-09 ok | no |
+
+| batch3 | 0147 | tccpp: don't macro-expand the variable argument of ", ## args" | new pp/24 | 2026-12-09 ok | no |
+| batch3 | 0225 | tccpp: a character constant has the value of a char holding it | new 166_unsigned_char_const | 2026-12-09 ok | no |
+| batch3 | 0029 | tccgen: make a named section executable when a function is defined in it | new 167_section_func_decl | 2026-12-09 ok | no |
+| batch3 | 0231 | x86_64-gen: pop a long double stack argument only once | new 168_ldouble_stack_arg | 2026-12-09 ok | no |
+
+| batch4 | 0044 (+ printing part of 0092) | i386-asm: print constant asm operands as gcc does | new 169_asm_const_operand | 2026-12-09 ok | no |
+| batch4 | 0014 | i386-asm: allow a register variable as several operands of one asm | new 170_asm_regvar_twice | 2026-12-09 ok | no |
+| batch4 | 0016 | tccasm: an array given to an "m" constraint is the array object | new 171_asm_array_mem | 2026-12-09 ok | no |
+| batch4 | 0153 | tccgen: __builtin_constant_p of an address is 1 only for a string literal | new 172_constant_p_address | 2026-12-09 ok | no |
+| batch4 | 0002 | libtcc: accept -Wp,-MD,<file> and -Wp,-MMD,<file> | new 173_wp_md | 2026-12-09 ok | no |
+
+| batch5 | 0104 | tccgen: an enumerator keeps the type of its expression inside the list | new 174_enum_list_type | 2026-12-09 ok | no |
+| batch5 | 0100b | tccgen: allow an attribute before a declarator of a list | new 175_attr_declarator | 2026-12-09 ok | no |
+| batch5 | 0091a | x86_64-asm: no REX.W on lar, lsl and segment register moves | 159 | 2026-12-09 ok | no |
+| batch5 | 0095 | x86_64-link: support the 8- and 16-bit relocations | new 176_x86_64_reloc8 (+ .s) | 2026-12-09 ok | no |
+| batch5 | 0209 | tccelf: an output section has the flags of all its input sections | new 177_section_flags (+ .s) | 2026-12-09 ok | no |
+
+| batch6 | 0163 | i386-asm: reload an output pointer into a clobbered register | new 178_asm_out_reload | 2026-12-09 ok | no |
+| batch6 | 0111 | tccgen: a calling convention after a function pointer declarator | new 179_fnptr_callconv | 2026-12-09 ok | no |
+| batch6 | 0064a | x86_64-asm: keep the 64-bit addend of an immediate | new 180_asm_imm_addend | 2026-12-09 ok | no |
+| batch6 | 0005 | tccgen: honour __attribute__((packed)) on an enum | new 181_packed_enum | 2026-12-09 ok | no |
+| batch6 | 0159 | tccasm: the maximum skip of .p2align and .balign | new 182_asm_align_max | 2026-12-09 ok | no |
+| batch6 | 0001 | tests: look up only sources in the source tree | none (in-tree then out-of-tree make test) | 2026-12-09 ok | no |
+
+| batch7 | 0073a | tccgen: a symbol's addend wraps on a 32-bit target | new 183_i386_addend_wrap | 2026-12-09 ok | no |
+| batch7 | 0070 | tccasm: parse binary constants without strtoull() | new 184_asm_binary_const | 2026-12-09 ok | no |
+| batch7 | 0108 | i386-asm: a 64-bit register variable is a register pair | new 185_i386_asm_regvar_pair | 2026-12-09 ok | no |
+| batch7 | 0110 | i386: regparm(n) together with stdcall | new 186_i386_regparm_stdcall | 2026-12-09 ok | no |
+| batch7 | (new) | i386-gen: calls through a pointer to a regparm function | new 187_i386_regparm_ptr_call | 2026-12-09 ok | no |
+| batch7 | 0213 | tests2: link uninitialized data into an initialized section | new 188_link_nobits_progbits (test only) | 2026-12-09 ok | no |
+
+| batch8 | 0011 | tccasm: .2byte, .4byte and .8byte | new 189_asm_data | 2026-12-09 ok | no |
+| batch8 | 0215 | tccasm: "!" in expressions | 189 | 2026-12-09 ok | no |
+| batch8 | 0010 | tccasm: section flags M and S, and the entry size | 189 | 2026-12-09 ok | no |
+| batch8 | 0046 | tccasm: accept "sym@PLT" | new 190_asm_plt | 2026-12-09 ok | no |
+| batch8 | 0022 | i386-asm: a segment register name as a prefix | 189 | 2026-12-09 ok | no |
+| batch9 | 0013 | i386-asm: operand modifier %a | new 191_asm_modifier_a | 2026-12-09 ok | no |
+| batch9 | 0161 | i386-asm: "(%dx)" as the port operand of in and out | 189 | 2026-12-09 ok | no |
+| batch9 | 0173 | x86-asm: a scale without an index register | 159 | 2026-12-09 ok | no |
+| batch9 | 0187 | x86-asm: leave out an override of the default segment | 159 | 2026-12-09 ok | no |
+| batch9 | 0195 | x86-asm: a shift or rotate by 1 is d0/d1 | 189, 159 | 2026-12-09 ok | no |
+| batch9 | new | Makefile: x86_64 objects depend on i386-tok.h | none (by hand) | 2026-12-09 ok | no |
+| batch9 | 0195 | x86-asm: sal | 189 | 2026-12-09 ok | no |
+| batch9 | 0195 | i386-gen, x86_64-gen: a shift by 1 is d1 /n | new 192_shift_by_one | 2026-12-09 ok | no |
+| batch9 | 0161 | x86_64-asm: vmmcall | 159 | 2026-12-09 ok | no |
+| batch10 | 0049 | libtcc: -Wl,--start-group and --end-group | new 193_link_group | 2026-12-09 ok | no |
+| batch10 | 0105 | libtcc: a file that starts with "#!" is C | new 194_run_script | 2026-12-09 ok | no |
+| batch10 | 0136+0137 | libtcc: -MT | 173 | 2026-12-09 ok | no |
+| batch10 | 0221+0222 | tccelf: -Wl,--allow-multiple-definition and -z muldefs | new 195_link_muldefs | 2026-12-09 ok | no |
+| batch10 | 0205 (part) | tccgen: a narrow string literal after a wide one | new 196_wide_narrow_concat | 2026-12-09 ok | no |
+| batch10 | 0205+0206 | tccgen: -fshort-wchar | new 197_short_wchar | 2026-12-09 ok | no |
+| batch11 | 0020+0185a | tccpp: the _Pragma operator | new 198_pragma_operator, pp/25 | 2026-12-09 ok | no |
+| batch11 | 0101 | tccpp: allow 200 nested #includes, as gcc | new 199_include_depth | 2026-12-09 ok | no |
+| batch11 | 0112 | tccpp: unix, linux and i386, as gcc without -std=cNN | new 200_gnu_macros | 2026-12-09 ok | no |
+| batch11 | 0139+0140 | tccpp: no "redefined" warning in a system header | new 201_sysheader_redef | 2026-12-09 ok | no |
+| batch11 | 0145+0146 | tccpp: __VA_OPT__ | new 202_va_opt | 2026-12-09 ok | no |
+| batch11 | 0185b | tccdefs.h: gcc's integer type macros on Linux | new 203_int_type_macros | 2026-12-09 ok | no |
+| batch12 | 0006+0093 | tccgen: __auto_type | new 204_auto_type | 2026-12-09 ok | no |
+| batch12 | 0012 | tccgen: a cast to a union type | new 205_cast_to_union | 2026-12-09 ok | no |
+| batch12 | 0024+0100a | tccgen: __attribute__((transparent_union)) | new 206_transparent_union | 2026-12-09 ok | no |
+| batch12 | 0141+0142 | tccgen: an array initialized from a parenthesized string literal | new 207_paren_string_init | 2026-12-09 ok | no |
+| batch12 | 0015 | tccgen: an alias to a target defined later in the unit | new 208_forward_alias | 2026-12-09 ok | no |
+| batch13 | 0004a | tccdefs: __builtin_object_size | new 209_builtin_object_size | 2026-12-09 ok | no |
+| batch13 | 0004b | tccdefs: __builtin_prefetch and __builtin_expect_with_probability | new 210_builtin_hints | 2026-12-09 ok | no |
+| batch13 | 0004c | tccgen: __builtin_bswap16, __builtin_bswap32 and __builtin_bswap64 | new 211_builtin_bswap | 2026-12-09 ok | no |
+| batch13 | 0004d | tccdefs: __builtin_trap on x86 | new 212_builtin_trap | 2026-12-09 ok | no |
+| batch13 | 0008+0073c+0219 | tccdefs: __builtin_add_overflow, __builtin_sub_overflow, __builtin_mul_overflow | new 213_builtin_overflow | 2026-12-09 ok | no |
+| batch13 | 0102 | tccdefs: the typed overflow builtins | new 214_builtin_overflow_typed | 2026-12-09 ok | no |
+| batch13 | 0007 | tccgen: __typeof_unqual | added to 156_typeof_unqual | 2026-12-09 ok | no |
+| batch13 | 0069 | tccgen: a new section from a section attribute is aligned like its contents | new 215_section_align | 2026-12-09 ok | no |
+| batch14 | 0021 | tccgen: __builtin_strlen of a string literal is a constant | new 216_builtin_strlen | 2026-12-09 ok | no |
+| batch14 | 0037 | tccgen: __builtin_strcmp of two string literals is a constant | new 217_builtin_strcmp | 2026-12-09 ok | no |
+| batch14 | 0028+0080 | tccgen: fold __builtin_clz, ctz, popcount and ffs of a constant | new 218_builtin_bitscan | 2026-12-09 ok | no |
+| batch14 | 0043a | x86_64-gen: address hidden and internal symbols directly | new 219_hidden_direct | 2026-12-09 ok | no |
+| batch14 | 0043b | tccpp: #pragma GCC visibility push(...) and pop | new 220_pragma_visibility | 2026-12-09 ok | no |
+| batch15 | 0057+0079+0138 | include: a limits.h | new 221_limits_h | 2026-12-09 ok | no |
+| batch15 | 0003 | x86_64-gen: R_X86_64_REX_GOTPCRELX for the GOT loads | 219/220 expects | 2026-12-09 ok | no |
+| batch15 | 0039 | tccdefs: fetch integer va_arg arguments inline on x86_64 | new 222_va_arg_inline | 2026-12-09 ok | no |
+| batch15 | 0038 | x86_64-gen: inline __builtin_clz, ctz and ffs | new 223_bitscan_inline | 2026-12-09 ok | no |
+| batch15 | 0074b | i386-gen: inline __builtin_clz, ctz and ffs | 223 on i386 | 2026-12-09 ok | no |
+| batch15 | 0064b | tccdbg: no .eh_frame in a unit without functions | new 224_eh_frame_asm | 2026-12-09 ok | no |
+| batch16 | 0048 | i386-asm: flag output constraints "=@cc<cond>" | new 225_asm_flag_output | 2026-12-09 ok | no |
+| batch16 | 0047 part, 0228 | x86_64-asm: the constraint "x" and xmm clobbers | new 226_asm_xmm | 2026-12-09 ok | no |
+| batch16 | 0047 part+0211+0227 | i386-asm: the x87 constraints "t" and "u" | new 227_asm_x87 | 2026-12-09 ok | no |
+| batch16 | 0047 part | i386-asm: the constraint "X" | new 228_asm_constraint_X | 2026-12-09 ok | no |
+
+batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
+cleanly. Findings while doing it:
+
+- **0223 is not a mob bug.** Its test (214_local_typedef_fnptr) passes on clean
+  mob on x86_64, and on i386 the calls are plain cdecl. The wrong calling
+  convention only appears together with 0111, which copies the calling-convention
+  bits of trailing attributes onto the pointed function type. 0223 is a
+  correction of 0111: squash it there (group C, attributes).
+- **0128 shows up in ordinary tests.** `r = ({ ... a cleanup variable ... })`
+  inside a cleanup scope gives r = 0 on mob. The 0075a test passes the value as
+  an argument to avoid it. 0128 stays held until the cause in save_regs is found.
+
+batch3 findings:
+
+- **0052 is already fixed in mob.** Current mob takes `$` out of the identifier
+  characters for every assembler file (`set_idnum('$', !is_asm && ...)` in
+  tccpp.c); the case of 0052 (`#define IMM $0x50`, also the function-like form)
+  assembles right on clean mob. Drop 0052 from the local series at the next
+  rebase.
+- **0199 went into batch1** (it extends the encoding test 159 from there).
+- **0029 has a sister bug, not fixed:** when only the declaration has the section
+  attribute and the definition has none, mob puts the function in .text (gcc
+  uses the declared section) and leaves an empty section behind.
+- tests/pp failures do not stop `make test` (the rule is `-@...`); the check
+  script now looks for the `N.output` file that a failing pp test leaves.
+- All three batches merged together pass `make test` (2026-12-09).
+
+batch4 findings:
+
+- **batch4 is based on batch1**, not on mob: both add lines to the x86 SKIP lists
+  of tests2/Makefile, and the two conflicted. It merges cleanly with batch2 and
+  batch3; all four together pass `make test` (2026-12-09).
+- **0044 now includes the printing rule of 0092** (the width of the operand's
+  type, sign-extended, as gcc), checked against gcc on x86_64 and -m32. The rest
+  of 0092 (the "X" constraint on i386) stays for later.
+- **0014's first rewrite was wrong code**: jumping over the constraint switch with
+  `continue` left `is_llong` unset, and the second operand was loaded as a
+  register pair. The committed version goes through `reg_found`. The local
+  series (built tcc of `patched`) gives the right result.
+- **i386-only fixes need an i386 test setup.** 0228 (a floating constant as an
+  asm input) fails only on i386, since mob has no "t" constraint on x86_64; 0108
+  and 0110 are i386 too. tests2 runs on the host only, so they wait for a batch
+  that can run i386 binaries (e.g. statically linked against the project's i386
+  musl).
+- **0070 cannot fail on this host**: glibc 2.38+ strtoull() accepts `0b1010`,
+  musl's does not. It waits for the same musl or i386 setup.
+
+batch5 findings:
+
+- **batch5 is based on batch4** (so on batch1): 0091a adds its cases to test 159.
+  It merges cleanly with batch2 and batch3; all five together pass `make test`
+  (2026-12-09).
+- **0095 and 0209 need an object from GNU as.** mob's own assembler never emits
+  the 8- and 16-bit relocations on x86_64, and it gives every `.section` the
+  SHF_ALLOC flag whatever its flag string. Tests 176 and 177 assemble a second
+  file `N+_name.s` with `$(CC) -c`, as 146_tls_extern links with `$(CC)`; both
+  are skipped on Windows and macOS, 176 also off x86_64.
+- **0209 has a sister bug, not fixed:** `tcc gas.o file.c` in one invocation
+  still loses the data. The compiler reuses the flagless section the loader
+  created for gas.o (`find_section()` returns it as it is). Only separate
+  objects (`tcc -c file.c; tcc gas.o file.o`) are fixed.
+- **0091a's encodings are not wrong code**, only longer than GNU as's (REX.W is
+  ignored there). The cases with r9/r11 check that REX.B stays.
+- **0104**: the implicit value after an enumerator that does not fit int
+  (`A = -1U, B`) gets long long inside the list, the simplest choice that keeps
+  the value; the final member types are unchanged.
+- Also seen, not fixed: `mov %fs,(%rax)` is "cannot infer opcode suffix" on mob
+  (GNU as takes it, a segment register has no size ambiguity).
+
+batch6 findings:
+
+- **batch6 is based on batch5.** All its tests are new (178-182); the SKIP lines
+  go into the x86 and x86_64 blocks. It merges cleanly with batch2 and batch3;
+  all six together pass `make test` (2026-12-09).
+- **0001 has no test case**: checked by hand. After an in-tree `make test`, an
+  out-of-tree `make test` of the same checkout fails on mob (`./libtcc_test: No
+  such file or directory`) and passes with the fix; in-tree still passes.
+- **0163 also fails on x86_64**, when every register but the outputs is
+  clobbered; the test uses that form on x86_64 and esi/edi on i386. The new
+  search skips sp/bp and every output register (edx too for an "A" pair).
+- **0111 is narrower than the old patch**: only a declarator that is a pointer
+  to a function (gcc gives `int (*a[2])(int) __attribute__((stdcall))` the
+  warning "only applies to function types", and so does the rewrite). On x86_64
+  the bug shows as a type mismatch, so the test runs with -Werror.
+- **0165b (regparm(0) on a typedef'd function type) and 0207 (`.set a, b` with b
+  undefined) are not in this batch.** 0165b is i386-only (-mregparm), for the
+  i386 batch. 0207's simple case (`.set a, b+4` then `.long a`) already gives
+  `b + 4` on mob; the bug needs a use of a before the .set, and the old fix is
+  a relocation-retargeting pass at the end of the file: a design question to
+  ask first.
+- **0005**: a signed packed enum that fits a byte gets `signed char`
+  (VT_DEFSIGN), otherwise -funsigned-char made it unsigned.
+- **0159**: the test uses data, since tcc's NOP padding (single-byte NOPs) is
+  not GNU as's (fix 165 of the local series, not sent).
+
+batch7 findings:
+
+- **i386 test runs**: `scripts/i386-musl-cc.sh` (uncommitted) runs the i386-tcc of
+  a tree against the project's i386 musl (build/i386/musl/install), static, so
+  i386 binaries run on this x86_64 host. tests2 runs with
+  `make -C tests/tests2 TCC=scripts/i386-musl-cc.sh ARCH=i386 'T2=$1 -o $*.exe && ./$*.exe'`
+  (TCCDIR=<tree>); upstream-check.sh does it for tests named `*i386*` when
+  I386CC is set. Baseline on batch6: 24 of 152 cases fail with this setup
+  (bound checking, -dt, -run, host gcc), none of them from the batches.
+- **batch7 is based on batch6.** It merges cleanly with batch2 and batch3; all
+  seven together pass `make test`, and the i386 tests pass in the merged tree
+  (2026-12-09).
+- **0228 is not a mob bug**: mob has no "t" constraint at all, on i386 either. It
+  goes with the x87 constraint feature (group B/C).
+- **0165b is not a mob bug**: mob has no -mregparm, so a typedef'd function type
+  never gets a default register convention to override.
+- **0073a**: only the addend part of 0073; the 64-bit division and mul_overflow
+  parts stay features. On x86_64 tcc refuses the same initializer for another
+  reason (its 64-bit addend limit), so the test is i386-only.
+- **0070 cannot fail here** with the host tcc (glibc's strtoull takes 0b); the
+  failure was checked with an i386 tcc built by i386-musl-cc.sh
+  (`-DONE_SOURCE -DTCC_TARGET_I386`) from both trees. upstream-check.sh reports
+  184 as "passes-without-fix" for that reason.
+- **0108**: the operand now records its second register (`reg2`), also for "A",
+  instead of the hard-coded edx; `is_llong` is initialised with the other fields
+  (it was left unset for memory operands).
+- **New mob bug found: calls through a pointer to a regparm function** passed a
+  wrong first argument on i386: the arguments were popped into eax, edx, ecx and
+  the pointer was then loaded into eax for `call *%eax` (crash or wrong result,
+  no warning). Fixed with `call *c(%ebp)`, the pointer saved to a temporary if
+  needed. The local series (src/tinycc i386-tcc) gets this case right already,
+  through a patch not identified yet, so no new entry in FIX-LOG.
+- **0213** is a test only: mob already links NOBITS input into a PROGBITS
+  section. The mob checkout here is one squashed commit, so the message cannot
+  name the upstream commit that fixed it.
+- **0078 (static musl tcc -run with a second libc) and 0207 (.set aliases)** stay
+  out: both are designs to discuss first.
+
+batch8 findings (first batch from group B):
+
+- **batch8 is based on batch7**; it merges cleanly with batch2 and batch3, all
+  eight pass `make test` together (2026-12-09). 189_asm_data prints the bytes of assembler
+  items, like 159, but for x86_64 and i386 both; 0215, 0010 and 0022 add cases.
+- **0215**: mob has no `.if` (it comes with the GNU as macros, 0026+0055), so the
+  test has only expressions; the kernel's `.if !\final` needs both.
+- **0010**: section flags and entry size as GNU as (readelf -S compared);
+  tcc's own linker ignores SHF_MERGE. The test can only check that the
+  directive is accepted.
+- **0022 is wider than the old patch**: on mob a segment register name was not a
+  prefix at all, alone on a line either; the old patch only added the same-line
+  form on top of something else in the series. Bytes compared with GNU as on
+  i386 (GNU as rejects a bare `es` in 64-bit mode).
+
+batch16 findings (group B, asm constraints):
+
+- **batch16 is based on batch15.** upstream-check.sh: all four ok. With batch2
+  and batch3 merged (the same two conflicts), `make test` and the i386 runs
+  of 225, 227, 228 and 168 pass (2026-12-09).
+- **0048 needs no register in the asm**: the old patch gave the flag output a
+  byte register during the asm, so on i386 five flag outputs and two "r"
+  inputs ran out of al..dl. As in GCC it is now set after the asm: the other
+  outputs are stored first, then setcc/movzbl into %eax (or %ecx when that
+  is out_reg) and a store; the moves leave the flags alone.
+- **0047 is split** in "x", "t"/"u" and "X". "t"/"u" work on i386 from the
+  start (the old series added that later): the x87 pair gets the asm
+  register numbers after the general ones (on i386 TREG_ST0 is 4, the asm
+  number of %esp); NB_ASM_GREGS is the count of general registers.
+- **0211 ("=u") and 0227 (pop an untied input unless clobbered) are folded
+  into "t"/"u"**: GCC's rules from the start. A clobbered st(N) without an
+  input is scratch space and pops nothing (libcaca's gammapow()).
+- **xmm clobbers are not ignored**: the old patch dropped them, so "x" could
+  get a clobbered xmm0-7. A clobber of xmm0-7 now keeps it from the
+  operands; others are accepted and ignored (tcc keeps nothing there).
+- **0228 is folded into "x"**: a float constant input is put in .rodata
+  first, as gv() does (vfloat_const_to_mem(), taken out of gv()); without it
+  "x"(2.25) loaded 0 and "0"(-0.5L) for "=t" gave a NaN on x86_64.
+- **227 checks the x87 stack depth** with fnstsw before and after the asm
+  calls: a leaked st(N) does not show in printed results (libc code resets
+  the tags). It passes no long double by value: on batch16 alone the double
+  pop of a stack argument (0231, batch3) would show as stack depth 2.
+- **"X" is like "g"**. GCC rejects "+X" on a double, so 228 uses inputs only.
+
+batch15 findings (group B, headers and code generation):
+
+- **batch15 is based on batch14.** With batch2 and batch3 merged (the same two
+  conflicts), `make test` and the i386 runs of 221 and 223 pass (2026-12-09).
+- **upstream-check.sh limits seen here**: it cannot stash a file the commit
+  adds (include/limits.h: "passes without fix"), it has no test to run for a
+  commit that only enables one on i386 (c054695: "no-test"), and it takes the
+  first changed test (219, whose reader changed) instead of the new 224. All
+  three were checked by hand: 221 fails without limits.h, 223 aborts on i386
+  without the i386 code, 224 shows an .eh_frame without the tccdbg change.
+- **batch10's 194 commit got a fixup** (2026-12-09): its `cp $1 $*.script` left
+  `194_run_script.script` after `make test`; the tests2 clean rule now removes
+  `*.script`. batch10-14 were rebased with `--update-refs` and re-exported
+  (only that commit's content changed).
+- **limits.h is one new file**: no guard of its own, `#define _GCC_LIMITS_H_`,
+  `__has_include_next(<limits.h>)` (the cross win32 install copies include/*.h
+  over win32/include), then each limit under its own `#ifndef`, from
+  `__INT_MAX__`/`__LONG_MAX__`/`__LONG_LONG_MAX__`. 0057's tcc.c hunk (-MD with
+  -S) belongs to 0054 (-S is not in mob).
+- **0003 is one line** on mob: every GOT load is a REX.W mov, so
+  gen_gotpcrel() always emits REX_GOTPCRELX (not for Mach-O, whose writer looks
+  for R_X86_64_GOTPCREL). Checked: GNU ld relaxes it in a non-PIE link.
+- **0039 is a statement expression** so `ap` is evaluated once (the old macro
+  evaluated it up to five times).
+- **0038/0074b**: backend hook gen_bitscan_op(kind, bits); no -m16 parts (not
+  in mob). The test defines the libtcc1 functions with abort(), also usable on
+  i386 (musl's abort() needs a `return 0` against "might return no value").
+- **0064b is reworked**: the old lazy section broke the object loader (it kept
+  input .eh_frame only if eh_frame_section existed) and .eh_frame_hdr for
+  object-only links. Now the loader asks unwind_tables and sets
+  eh_frame_section for a loaded .eh_frame; the CIE uses find_section(). An
+  empty .eh_frame is no answer: GNU ld still warns about it as an orphan
+  unless it has alignment 1 and no `.balign` (tested). The 219 reader got a
+  READER=2 mode (has .eh_frame or not).
+- Next in group B: asm 0193 (after group C), constraints (batch16), new
+  instructions.
+
+batch14 findings (group B, C front end, last part):
+
+- **batch14 is based on batch13.** With batch2 and batch3 merged (the same two
+  conflicts as batch13), `make test` and the i386 runs of 216-218 pass
+  (2026-12-09).
+- **0021/0037 share fold_str_builtin()**: the call's tokens are collected; when
+  not all arguments are string literals they are put back and the identifier
+  path calls the function declared in tccdefs.h, so the `__BOTH` declarations
+  (and -b's bound-checking names) stay. The old patches dropped strlen from
+  `__BOTH` and called strlen()/strcmp() directly.
+- **0028 keeps the tccdefs.h declarations** and folds only constants; 0080 (the
+  'l' forms have the width of long, a bug of 0028 itself) is folded in.
+- **0043 is split**: 219 is the x86_64 direct addressing of hidden/internal
+  symbols (also for attributes), 220 the pragma. **New: an explicit
+  visibility attribute wins over the pragma** (AttributeDef.vis_set; the old
+  patch could not tell visibility("default") from none), and block-scope
+  externs are left alone, as with gcc. Both tests read the object's
+  relocations with a small reader in 219 (x86_64 ELF only); they match gcc -fPIC.
+- Group B's C front end list is done.
+
+batch13 findings (group B, C front end, builtins):
+
+- **batch13 is based on batch12.** With batch2 and batch3 merged, `make test` and the
+  i386 runs of 209-215, 156 and 167 pass (2026-12-09). **0069 conflicts with
+  batch3's 89d2073** in decl(): keep its `sh_flags |=` line, then 0069's
+  alignment lines (written in the mail); the tccpp.c conflict as in batch11.
+- **0004 is split in four** (object_size, the two hints, bswap, trap).
+- **bswap is new code, in tccgen.c**: the macros of 0004 evaluated the
+  argument up to eight times; a statement expression is not allowed at file
+  scope, so a macro cannot be both a constant expression and evaluate once.
+  The builtin ORs shifted bytes with gen_op() (constant folding for free) and
+  stores a non-constant argument into a temporary first. The series still
+  has the macros: a candidate to port back.
+- **0008+0073c+0219 are one patch** in the series' final form (promoted operand
+  copies, mul without division). Test 213 checks results and flags against
+  gcc's builtins over a value/type table (FNV hash) and a few edge cases; on
+  i386 the object needs only memset and printf.
+- **0007**: the case is added to the existing 156_typeof_unqual.
+- **0069 also keeps .text alignment for a function** in a named section (raised,
+  not only for a new one), so only data sections change (ARM and RISC-V code
+  needs it). Test 215 is skipped on
+  Windows and macOS.
+
+batch12 findings (group B, C front end, first part):
+
+- **batch12 is based on batch11.** With batch2 and batch3 merged (batch11's tccpp.c
+  conflict resolved the same way), `make test` and the i386 runs of 204-208 pass
+  (2026-12-09).
+- **0006: a bit-field initializer is an error**, as with gcc ("used with a
+  bit-field initializer"); the old patch took the integer type.
+- **0024**: the looser matching of 0100a (less qualified pointer, void *, null
+  pointer) is only for transparent_union arguments; a plain cast to a union
+  (0012) still needs a member of the same type, as with gcc. The SymAttr
+  `regvar` bit of the old patch is not part of it.
+- **0015 is smaller**: put_alias() either emits the alias or keeps it for the
+  end of the unit. **0094 is not needed on mob**: a static target defined
+  later works there; its drop came from the series' own 3c4952a (static
+  functions only when referenced), so 0094 goes with that patch.
+- Still to do from the C front end list: 0004 builtins, 0007 (mob already takes
+  `__typeof_unqual__`), 0008+0073c+0219+0102 overflow builtins, 0021/0037
+  strlen/strcmp folding, 0028+0080 bit-scan builtins, 0043, 0069.
+
+batch11 findings (group B, preprocessor):
+
+- **batch11 is based on batch10.** With batch2 and batch3 merged, `make test` and the
+  i386 runs of 198-203 pass (2026-12-09). **0145 conflicts with batch3's f740440**
+  (`, ## args`) in macro_arg_subst(): keep batch3's else branch with
+  `st = arg_expanded(nested_list, s);` (written in the mail).
+- **_Pragma is new code**: the old patch only skipped the operator (pack and
+  the others did nothing). Now its string is parsed by pragma_parse() from a
+  temporary buffer, as the `:paste:` code does, so `_Pragma("pack(1)")`,
+  push_macro and once work; with -E it gives a `#pragma` line (gcc's output
+  has one blank line more); in .S files it is dropped.
+- **0101**: 200 nested includes, but the #if stack (IFDEF_STACK_SIZE 64) still
+  stops headers with guards at 64 levels; the test nests 50.
+- **0112**: unix/linux/i386 follow tcc's own __unix__/__linux__/__i386__;
+  the test is skipped on Windows (win64 has none of them).
+- **0139**: the "found in a system directory" loop of the -MD code is now
+  is_system_file(), used for both.
+- **0145**: the argument expansion is now arg_expanded(), shared with the
+  normal argument substitution.
+- **0185b is cut down** to the type macros and `__SIZEOF_*__`; the old patch's
+  `_MAX__`, `_C()` and `_WIDTH__` macros (about 100 lines) are left out.
+
+batch10 findings (group B, driver):
+
+- **batch10 is based on batch9**; it merges cleanly with batch2 and batch3 and
+  `make test` passes (2026-12-09). On i386, 196 and 197 pass; 193-195 cannot run
+  under the i386 wrapper (their rules use the host tcc's -ar and -run).
+- **0049 is simpler**: the group is searched again while the symbol table
+  grows (only a new undefined symbol can need another pass), and
+  tcc_object_type() tells an archive, instead of the old symbol counts and
+  ar magic reader.
+- **0205 held a mob bug**: `L"" "abc"` copied the narrow bytes into the wide
+  string as they are (wrong code, with or without -fshort-wchar). It is its
+  own patch now. `"x" L"yz"` (narrow first) is still wrong: the type would have
+  to be known at the first token.
+- **0205: the wchar_t type cannot be chosen in tccdefs.h**: c2str turns its
+  `#if` lines into C conditions of the tcc build. tcc_predefs() redefines
+  `__WCHAR_TYPE__` after it; `__SIZEOF_WCHAR_T__` is now always defined, as
+  with gcc. The old `__WCHAR_MAX__/__WCHAR_MIN__/__WCHAR_WIDTH__` lines are
+  dropped (mob defines none of them).
+
+batch9 findings (group B, assembler):
+
+- **batch9 merges cleanly with batch2 and batch3**; `make test` and the i386
+  tests (189, 191, 192) pass together (2026-12-09).
+
+- **batch9 is based on batch8.** 0195 is split in three (the `$1` form, `sal`,
+  the code generators); vmmcall, the other half of 0161, has its own patch.
+- **0187: the old `lea` special case is dropped**; GNU as keeps no rule for it.
+  The rule is now only "no %ss with a base of %esp/%ebp, no %ds otherwise".
+- **0173** gives a warning for `(%rax, 1)` as GNU as does, and the scale
+  cases sit in 159, since on i386 and x86_64 the bytes differ (the 67 prefix).
+- **0193 (string instruction operands) waits for group C**: it needs the
+  16-bit addressing work.
+- **New mob bug found on the way**: `x86_64_FILES` in the Makefile lacks
+  i386-tok.h, so after `sal`'s new token `make` kept the old tcc.o and the
+  first per-commit run failed (tcc.o and libtcc.o with other token numbers).
+  The Makefile patch goes before `sal`; no test can show it.
+
+Notes on batch1: 0050's bug was worse than its old message said:
+`movaps %eax, %xmm1` was accepted and assembled as `movaps %xmm0, %xmm1`. The
+i386 side of 0050 is covered only by asmtest.S, which is not part of `make
+test` (and on mob it stops at `bswapl` on i386 and at GNU as's `lar` check).
+
+## 8. Bisect build check
+
+Run on 2026-12-07: each of the 232 commits checked out alone and built with
+`make tcc` (x86_64 host, gcc). i386-tcc and `make test` were not run per commit.
+
+- **229 build, 3 do not: 0059, 0060, 0061.** 0059 declares `TOK_ASM_lretq` a
+  second time (0053 had added it), and the tree builds again only at 0062
+  ("fixups after rebasing the m16 work"). This is the problem Matz saw. Fix: fold
+  0062 into 0059/0060 when the -m16 series is rewritten.
+- **gcc warnings added** at 0034 (unused variable `body`, tccgen.c), 0071, 0072,
+  0074, 0077, 0078, 0090, 0095, 0096, 0099 (one each). Every rewritten patch must
+  build without new warnings.
+- Still to check in upstream-check.sh: i386-tcc build, `make test` at each
+  commit, and that the test fails without the fix. The current series cannot
+  pass that last check: 148 code patches have no test in the same commit.
