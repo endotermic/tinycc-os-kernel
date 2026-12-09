@@ -379,6 +379,16 @@ without the fix).
 | batch19 | 0165, 0166 | tccgen: a calling convention for a typedef'd function type | 230 | 2026-12-09 ok | no |
 | batch19 | 0181 part | tccgen: cdecl keeps the registers of regparm(n) | 229 | 2026-12-09 ok | no |
 | batch19 | 0181, 0182 | i386: -mrtd | 231 | 2026-12-09 ok | no |
+| batch20 | new (0059 part) | x86-asm: an 8-bit immediate before the %eax form | 232, 159 | 2026-12-09 ok | no |
+| batch20 | new | i386-asm: the immediate of pushw | 232 | 2026-12-09 ok | no |
+| batch20 | new | x86-asm: jmp *%ax and call *%ax | 232, 159 | 2026-12-09 ok | no |
+| batch20 | 0059 part | x86-asm: no operand size prefix for moves to segment registers | 232, 159 | 2026-12-09 ok | no |
+| batch20 | 0058 part, 0059 part | i386-asm: 16-bit code | 233 | 2026-12-09 ok | no |
+| batch20 | 0175 | i386-asm: 16-bit addressing | 232, 233 | 2026-12-09 ok | no |
+| batch20 | 0059 part | i386-asm: the w and l forms of call, jmp, ret, lgdt and the like | 232, 233 | 2026-12-09 ok | no |
+| batch20 | 0059 part, 0062 part | tccasm: .word and .byte of a symbol on x86 | 234 | 2026-12-09 ok | no |
+| batch20 | 0059 part | x86-asm: lock and rep after the other prefixes | 232, 233, 159 | 2026-12-09 ok | no |
+| batch20 | 0059 part | i386-asm: .code16gcc | 235 | 2026-12-09 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -528,6 +538,39 @@ batch8 findings (first batch from group B):
   form on top of something else in the series. Bytes compared with GNU as on
   i386 (GNU as rejects a bare `es` in 64-bit mode).
 
+batch20 findings (group C, 16-bit code, assembler part):
+
+- **batch20 is based on batch19.** upstream-check.sh: all ten ok. With batch2
+  and batch3 merged (the same two conflicts), `make test` and the i386 runs of
+  99, 189 and 229-235 pass (2026-12-09).
+- **Matz's table merge is not a prerequisite** (user, 2026-12-09): we do the
+  merge ourselves. It is still needed, but later: trampoline_64.S is built
+  with -m16 (i386-tcc) and has a .code64 part, head_64.S has .code32 in the
+  x86_64 compiler, so both compilers need all three modes and one table.
+- **Mob bugs found in 32-bit code** (scratchpad cmp16.sh, one line at a time
+  against `as --32`): pushw $imm had a 4-byte immediate and jmp/call *%ax no
+  0x66 (wrong code, x86_64 too); `add $1,%eax` took 05 id (GNU as 83 /0 ib);
+  mov to a segment register had a 0x66; rep/lock came before 0x66. Still
+  different, not fixed: `smsw %ax` in 32-bit code lacks GNU as' 0x66.
+- **.code16 was a no-op on mob**: seg_size was set and never read. The
+  rewrite computes one operand size per instruction (opsize) and emits
+  0x66 when it differs from the mode (gen_opsize), instead of 0059's
+  sizeless_opsize/op0_mode_ok/pending_* machinery; mnemonic_size() names
+  the sizes of the new w/l mnemonics and of .code16gcc. i386 only: x86_64
+  gets it with the table merge.
+- **Linker**: R_386_16/PC16 were refused unless -o binary; now range-checked
+  as x86_64's, with the REL addend read signed. R_386_8/PC8 added.
+- seg_size and code16gcc are reset per file (tcc_compile).
+- Direct `jmpl label`/`jmpw label` are not GNU as syntax; only the indirect
+  forms exist.
+- GNU as warns "generating 32-bit push, unlike earlier gas versions" for
+  push %ds in .code16gcc; 235's expect follows the current binutils.
+- Relocations to forward local labels stay in the object (GNU as resolves
+  them); the tests are linked, so the bytes compare.
+- Next in group C: batch21 -m16 code generation (0060's o66/o67, inline asm
+  starting in .code16gcc), then the table merge with runtime .code32/.code64
+  on both targets (rest of 0059, 0062), then VEX/EVEX; 0193 after that.
+
 batch19 findings (group C, i386 calling conventions):
 
 - **batch19 is based on batch18.** upstream-check.sh: all six ok. With batch2
@@ -556,8 +599,7 @@ batch19 findings (group C, i386 calling conventions):
   "unresolved reference" unless the asm has `.globl`; a declaration before
   the asm block works. 229 and 231 use `.globl`.
 - The series' gen_reg_args optimization is left out (group D or later).
-- Next in group C: -m16 and .code16/32/64, VEX/EVEX after Matz's table
-  merge; 0193 after that.
+- Next in group C: see batch20 findings.
 
 batch18 findings (group B, new instructions, last part):
 
