@@ -357,6 +357,15 @@ without the fix).
 | batch16 | 0047 part, 0228 | x86_64-asm: the constraint "x" and xmm clobbers | new 226_asm_xmm | 2026-12-09 ok | no |
 | batch16 | 0047 part+0211+0227 | i386-asm: the x87 constraints "t" and "u" | new 227_asm_x87 | 2026-12-09 ok | no |
 | batch16 | 0047 part | i386-asm: the constraint "X" | new 228_asm_constraint_X | 2026-12-09 ok | no |
+| batch17 | 0018 part, 0023 part | x86_64-asm: monitor, mwait, clac, stac, xgetbv, xsetbv, rdtscp, monitorx, mwaitx | 159 | 2026-12-09 ok | no |
+| batch17 | 0018 part | x86_64-asm: rdrand, rdseed and rdpid | 159 | 2026-12-09 ok | no |
+| batch17 | 0023 part | i386-asm: the three-byte opcode maps 0F 38 and 0F 3A; invpcid | 159 | 2026-12-09 ok | no |
+| batch17 | 0023 part | x86_64-asm: clflushopt and clwb | 159 | 2026-12-09 ok | no |
+| batch17 | 0027 | x86_64-asm: xsave, xrstor, xsaveopt, xsavec, xsaves, xrstors | 159 | 2026-12-09 ok | no |
+| batch17 | 0030 | x86_64-asm: rdfsbase, rdgsbase, wrfsbase and wrgsbase | 159 | 2026-12-09 ok | no |
+| batch17 | 0053 part | x86_64-asm: lretq and sysretl | 159 | 2026-12-09 ok | no |
+| batch17 | 0053 part+0091b | x86_64-asm: movabs and movabsq | 159 | 2026-12-09 ok | no |
+| batch17 | 0053 part+0090a | x86_64-asm: ud1 | 159 | 2026-12-09 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -506,6 +515,22 @@ batch8 findings (first batch from group B):
   form on top of something else in the series. Bytes compared with GNU as on
   i386 (GNU as rejects a bare `es` in 64-bit mode).
 
+batch17 findings (group B, new instructions, first part):
+
+- **batch17 is based on batch16.** upstream-check.sh: all nine ok. With batch2
+  and batch3 merged (the same two conflicts), `make test` passes (2026-12-09).
+- **Every case is a line of 159_x86_64_asm**, whose expect comes from GNU as
+  (the test built by gcc prints the same bytes). x86_64 only, as in the
+  series: i386-asm.h has none of the 0F 01 group; the i386 forms come with the
+  table merge (group C).
+- **0018 and 0023 are regrouped**: the 0F 01 entries of both in one patch,
+  rdrand/rdseed/rdpid, the three-byte map flags with invpcid as their first
+  user, and clflushopt/clwb. **0053 is split** in lretq+sysretl, movabs (with
+  0091b: a small immediate is still the imm64 form) and ud1 (with 0090a: the
+  sized names, so "ud1 %eax,%ebx" gets no 0x66).
+- **0090b is not needed on mob**: its ljmpw/lcallw memory forms are fine in
+  mob's x86_64-asm.h (0x66ff); OPC_NO64 came with the series' table merge.
+
 batch16 findings (group B, asm constraints):
 
 - **batch16 is based on batch15.** upstream-check.sh: all four ok. With batch2
@@ -570,7 +595,8 @@ batch15 findings (group B, headers and code generation):
   unless it has alignment 1 and no `.balign` (tested). The 219 reader got a
   READER=2 mode (has .eh_frame or not).
 - Next in group B: asm 0193 (after group C), constraints (batch16), new
-  instructions.
+  instructions (batch17: 0018, 0023, 0027, 0030, 0053; left: 0051, 0099,
+  0214).
 
 batch14 findings (group B, C front end, last part):
 
