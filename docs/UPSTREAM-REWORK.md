@@ -366,6 +366,13 @@ without the fix).
 | batch17 | 0053 part | x86_64-asm: lretq and sysretl | 159 | 2026-12-09 ok | no |
 | batch17 | 0053 part+0091b | x86_64-asm: movabs and movabsq | 159 | 2026-12-09 ok | no |
 | batch17 | 0053 part+0090a | x86_64-asm: ud1 | 159 | 2026-12-09 ok | no |
+| batch18 | 0051 part | x86_64-asm: %xmm8 to %xmm15 | 159 | 2026-12-09 ok | no |
+| batch18 | 0051 part | tccasm: .octa | 189 | 2026-12-09 ok | no |
+| batch18 | 0051 part | x86_64-asm: xorps, movhlps and shufps | 159 | 2026-12-09 ok | no |
+| batch18 | 0051 part | x86_64-asm: pshufb and palignr | 159 | 2026-12-09 ok | no |
+| batch18 | 0051 part, 0099 part, 0214 | x86_64-asm: pinsrd, pextrd, movntdqa, pblendvb, blendvps, blendvpd | 159 | 2026-12-09 ok | no |
+| batch18 | 0051 part | x86_64-asm: the SHA instructions | 159 | 2026-12-09 ok | no |
+| batch18 | 0099 | x86_64-asm: AES-NI and pclmulqdq | 159 | 2026-12-09 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -514,6 +521,20 @@ batch8 findings (first batch from group B):
   prefix at all, alone on a line either; the old patch only added the same-line
   form on top of something else in the series. Bytes compared with GNU as on
   i386 (GNU as rejects a bare `es` in 64-bit mode).
+
+batch18 findings (group B, new instructions, last part):
+
+- **batch18 is based on batch17.** upstream-check.sh: all seven ok. With batch2
+  and batch3 merged (the same two conflicts), `make test` and the i386 run of
+  189 pass (2026-12-09).
+- **0051 is split in five** (%xmm8-15, .octa, SSE, SSSE3, SHA) and its SSE4.1
+  part is joined by 0099's movntdqa and 0214's blends. The implicit-%xmm0
+  three-operand form comes with the blends and is reused by sha256rnds2.
+- **.octa is rewritten**: four 32-bit words with a multiply-add per digit
+  (any base: GNU as' 0x, 0b, leading 0 and decimal), instead of two 64-bit
+  halves with special cases for base 10 and 16. Tested in 189, also on i386.
+- x86_64 only, as batch17; asmtest.S is left alone (159 already compares
+  with GNU as). Group B's instruction list is done; 0193 waits for group C.
 
 batch17 findings (group B, new instructions, first part):
 
