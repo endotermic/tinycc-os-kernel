@@ -184,7 +184,7 @@ column below says what to look at while doing it, not that it stays local.
 
 | Patches | Why | Plan |
 |---|---|---|
-| 0009, 0032 (pass part), 0062a, 0065, 0169, 0171, 0177, 0191, 0201, 0203, 0216 | multi-pass assembler: Matz rejects it | keep local. Look for a one-pass form (patch forward differences at end of statement when the field size is fixed); send only what works without passes |
+| 0009, 0032 (pass part), 0062a, 0065, 0169, 0171, 0177, 0191, 0201, 0203, 0216 | multi-pass assembler: Matz rejects it | done as batch35 (2026-12-10): no one-pass form gives GNU as's bytes, so passes run only for code with labels defined later; see "batch35 findings" |
 | 0132, 0134, 0195b (codegen part) | code-size relaxation: Matz doubtful | measure tcc-by-new-tcc size and compile time against old. Send only if not larger and not much slower, split by trick (xor zero, test, short jumps...) |
 | 0113, 0115, 0127, 0130, 0155, 0157, 0230, 0149 | constant propagation and inliner: Matz "meeh" | keep local. Offer 0036 (fold calls to `return <const>;` functions, close to Matz's own hack) + 0040 as the small version |
 | 0031, 0034, 0035, 0036, 0040, 0041, 0042, 0143 | gcc -O2 dead-code behaviour the kernel relies on | keep local except 0036/0040 above; 0031 may be acceptable alone |
@@ -486,6 +486,15 @@ without the fix).
 | batch34 | new (mob bug, item 8) | tccgen: a declaration with __asm__("name") and an asm label of that name | new 267_asm_label_decl | 2026-12-10 ok | no |
 | batch34 | new (mob bug, item 9) | x86 asm: sldt, smsw, str, lldt, ltr, lmsw, verr, verw and arpl as GNU as | 237, 240 | 2026-12-10 ok | no |
 | batch34 | new (mob bug, found with item 10) | tccgen: the i386 calling conventions are ignored on other targets | new 268_func_conv_ignored | 2026-12-10 ok | no |
+| batch35 | 0203 | x86 asm: alignment padding in code with GNU as's nops | new 269_asm_nops, new 270_i386_asm_nops | 2026-12-10 ok | no |
+| batch35 | 0009, 0062a, 0065, 0171, 0032 (pass part) | tccasm: differences of labels defined later in an asm statement | new 271_asm_later_labels | 2026-12-10 ok | no |
+| batch35 | 0009, 0177 part | tccasm: differences of labels defined later in an assembler file | new 272_asm_file_later_labels | 2026-12-10 ok | no |
+| batch35 | 0177, 0216, 0169 | x86 asm: jumps to labels defined later as GNU as relaxes them | new 273_asm_jump_relax | 2026-12-10 ok | no |
+| batch35 | 0201 | x86 asm: full-size immediates of differences GNU as knows late | new 274_asm_late_diff | 2026-12-10 ok | no |
+| batch35 | 0177 part | tccasm: the fill byte of .org | new 275_asm_org_fill | 2026-12-10 ok | no |
+| batch35 | 0191 (+ mob bug) | x86 asm: the relocations of calls and jumps as GNU as | new 276_asm_branch_reloc | 2026-12-10 ok | no |
+| batch35 | 0177 part (mob bug) | tccasm: strings after .file | new 277_asm_file_strings | 2026-12-10 ok | no |
+| batch35 | new (mob bug) | x86_64 asm: .quad sym - . is PC-relative | new 278_x86_64_quad_pcrel | 2026-12-10 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -801,6 +810,69 @@ batch34 findings (the bug batch):
 - No series change; nothing ported: the reworked batches replace
   patches/tinycc after the last batch (user, 2026-12-10: from now on
   the mob bugs fixed in the batches are not ported to the series).
+
+batch35 findings (group D, the multi-pass assembler):
+
+- **batch35 is based on batch34**, nine commits (old 0169 needs none,
+  see below). upstream-check.sh: all nine ok. Merged with batch2 and
+  batch3: `make test` ALL TESTS PASSED; i386: 99, 178, 189, 229-239,
+  241, 244, 258, 260, 263, 267, 270, 271, 273-275, 277 (compiled and
+  run), 230/231 with their flags, 265, 272, 276, 246, 247 by hand,
+  250-252, 254-256, 262 through make, 240 and 261 case by case (240
+  differs only in its old x86_64-register cases), m16test (i386-tcc
+  with the musl headers). Exported to out/upstream/batch35 with
+  mail.txt.
+- Not one pass, as the D row planned: GNU as's results for labels
+  defined later (the size of a jump, an alignment after it, .skip of a
+  difference) need relaxation, so the passes stay but only start when
+  a statement or file uses such a label; everything else is assembled
+  once as before. A pass rolls back section data, asm_data_end and the
+  frags (not symtab/strtab: entries are referenced by index), the
+  labels defined in place, the pushed asm symbols (reused in order by
+  the next pass, so no duplicate ELF symbols), macros, \@, ind, the
+  sections, the code mode and the DWARF line state. A file is read
+  again: preprocess_restart() seeks the bottom file back (a pipe is an
+  error), a string input is copied before the first pass because
+  handle_eob() writes into its buffer.
+- Jumps (commit 4) follow GNU as's relax_segment(): a forward jump is
+  short first and long for good once it does not reach; its distance
+  uses the previous pass's values unless an alignment of the section
+  lies between (GNU as's "region": labels behind an alignment do not
+  move with the jump). A backward jump out of reach in a pass with long
+  forward jumps is deferred (asm_pass_defer(); a last strict pass
+  reports it), as is a .org going backwards. Random files of jumps,
+  alignments, .org and labels in 64, 32 and 16-bit code (gen.py in
+  the scratchpad): about 1300 files as x86_64 and 1000 as i386 (1840
+  assembled, the rest rejected by GNU as), the same bytes and
+  relocation count as GNU as, every file GNU as rejects rejected too.
+- 0169 (16-bit forward branches, jecxz) needs no commit: the passes
+  resolve them without relocations, byte-equal to GNU as (GRUB's
+  L_done). The 0201 "late" differences are commit 5; the .org fill
+  (0177 part) commit 6.
+- Commit 7 (0191): no relocation for a call to a local label, forward
+  too (asm_pass_call()); a relocation for a call to a global and for
+  any branch to a weak symbol. The weak case is a mob bug: a jump to a
+  weak symbol defined before it was resolved in place.
+- Two mob bugs found while checking the old patches (commits 8, 9):
+  .file left PARSE_FLAG_TOK_STR off, so every later string was "string
+  constant expected" (0177 had it hidden in its message); .quad sym - .
+  on x86_64 was an R_X86_64_64 with the offset subtracted (now
+  R_X86_64_PC64).
+- The i386 kernel .S files (build/i386/linux, gcc -m32 -E, then GNU as
+  and i386-tcc, PROGBITS sections compared; kcmp.py in the
+  scratchpad): batch34 6 same, 11 failed; batch35 17 same, 12 differ,
+  6 fail. Left, none about the passes: named local symbols are not
+  turned into section symbols (getuser/putuser __ex_table, wakeup_32,
+  head_32 GOTOFF gdt), R_386_16 against L.. labels (16-bit code), the
+  vdso .eh_frame (tcc writes none from .cfi_), the 32-bit .quad takes
+  only a number ("64 bit constant", header.S, reboot.S), ud1 with
+  operands.
+- Other GNU as differences seen, not changed: x86_64 jmp/call to a
+  local label of another section is PLT32 (GNU as: PC32); .type
+  @gnu_indirect_function is ignored; .byte overflow is not diagnosed;
+  the DWARF line table of an asm file lacks its first line (also in one
+  pass).
+- No series change (the series has these as 0009...0216 already).
 
 batch30 findings (0054+0179 -S, the assembler parts it needs):
 
