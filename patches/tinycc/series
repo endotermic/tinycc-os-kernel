@@ -231,3 +231,5 @@ bugfixes/0229-tests-216_asm_x87_pops-the-cases-of-the-two-previous.patch
 bugfixes/0230-tccgen-the-result-of-an-inlined-function-is-loaded-f.patch
 bugfixes/0231-x86_64-gen-a-long-double-argument-passed-on-the-stac.patch
 bugfixes/0232-tests-217_ldouble_call-the-cases-of-the-two-previous.patch
+bugfixes/0233-tccdbg-on-RELA-targets-the-relocated-values-of-.eh_f.patch
+bugfixes/0234-tests-218_rela_debug-the-case-of-the-previous-commit.patch

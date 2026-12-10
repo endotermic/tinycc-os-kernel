@@ -4459,3 +4459,19 @@ instead of its position (a dropped patch shifted every category after it).
     defined(linux) && __GLIBC__ < 2`, true with musl once the series predefines linux=1 in GNU
     mode as gcc does; the 2.4 kernel's header pulls in linux/sched.h, and gcc -m32 gives the same
     "field 'sem' has incomplete type"; -Ulinux (or -std=c99, as with gcc) avoids it.
+
+184. 2026-12-10, COMMITTED (patches/tinycc/bugfixes/0233, test 0234 = tests2/218_rela_debug),
+    `tccdbg.c` (put_stabs_r(), dwarf_reloc() and its callers, dwarf_strp(), the FDE of
+    tcc_debug_frame_end()). Found while reworking the asm patches for upstream (batch25; upstream
+    form: batch26). A mob bug (mob 79ba990 has it). Problem: on RELA targets (x86_64, arm64,
+    riscv64) the relocated values of .eh_frame, the DWARF sections and .stab were written in place
+    with addend 0. tcc's own linkers add the field and the addend, so tcc-linked programs and -run
+    were right, but GNU ld reads only the addend: every FDE of an x86_64 `tcc -c` object began at
+    .text+0, and gcc/ld 2.47 refused to link it (".eh_frame_hdr refers to overlapping FDEs");
+    with -g the DWARF and stabs addresses were wrong too. Fix: dwarf_reloc() takes the value and
+    puts it in the addend on RELA targets (field 0), in place on REL ones, as dwarf_strp() already
+    did on 64-bit targets; the stabs relocation likewise. REL targets (i386, arm) are unchanged.
+    Verification: test 218 (fails without the fix); objects from -g, -gdwarf, -gstabs link with
+    gcc and run; gdb breaks and prints locals across two units; `make test` ALL TESTS PASSED.
+    Also found, not fixed: `tcc -r a.o b.o` writes an .eh_frame GNU ld rejects (also without -g
+    and before this fix); the DWARF line table ends at the start of the last function.

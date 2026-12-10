@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 14:26:29 +0200
+Subject: [PATCH] tests: 218_rela_debug, the case of the previous commit
+
+---
+ tests/tests2/218_rela_debug.c      | 64 ++++++++++++++++++++++++++++++
+ tests/tests2/218_rela_debug.expect |  6 +++
+ tests/tests2/Makefile              |  5 +++
+ 3 files changed, 75 insertions(+)
+ create mode 100644 tests/tests2/218_rela_debug.c
+ create mode 100644 tests/tests2/218_rela_debug.expect
+
+diff --git a/tests/tests2/218_rela_debug.c b/tests/tests2/218_rela_debug.c
+new file mode 100644
+index 0000000..9596bab
+--- /dev/null
++++ b/tests/tests2/218_rela_debug.c
+@@ -0,0 +1,64 @@
++#ifdef READER
++/* the relocations of .eh_frame and of the debug sections of an x86_64
++   ELF object: GNU ld reads only the addend, the relocated field must be
++   0, and the FDEs of the functions have their own addresses */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <elf.h>
++
++int main(int argc, char **argv)
++{
++    FILE *f = fopen(argv[1], "rb");
++    Elf64_Ehdr *eh;
++    Elf64_Shdr *sh;
++    char *buf, *shstr;
++    long size;
++    int i, j;
++
++    fseek(f, 0, SEEK_END), size = ftell(f), rewind(f);
++    buf = malloc(size), fread(buf, 1, size, f), fclose(f);
++    eh = (Elf64_Ehdr *)buf;
++    sh = (Elf64_Shdr *)(buf + eh->e_shoff);
++    shstr = buf + sh[eh->e_shstrndx].sh_offset;
++    for (i = 0; i < eh->e_shnum; i++) {
++        Elf64_Rela *r = (Elf64_Rela *)(buf + sh[i].sh_offset);
++        char *name = shstr + sh[i].sh_name, *data;
++        int n = sh[i].sh_size / sizeof *r, in_place = 0, increasing = 1;
++        if (sh[i].sh_type != SHT_RELA || !strcmp(name, ".rela.text"))
++            continue;
++        data = buf + sh[sh[i].sh_info].sh_offset;
++        for (j = 0; j < n; j++) {
++            char *p = data + r[j].r_offset;
++            if (ELF64_R_TYPE(r[j].r_info) == R_X86_64_64
++                ? *(long long *)p != 0 : *(int *)p != 0)
++                in_place++;
++            if (j && r[j].r_addend <= r[j - 1].r_addend)
++                increasing = 0;
++        }
++        printf("%s: %s", name, in_place ? "values in place" : "fields 0");
++        if (!strcmp(name, ".rela.eh_frame"))
++            printf(", %d FDEs%s", n, increasing ? " at increasing addresses" : "");
++        printf("\n");
++    }
++    return 0;
++}
++#else
++static int s = 1;
++
++int f(int x)
++{
++    return x + s;
++}
++
++int g(int x)
++{
++    int y = x * 2;
++    return f(y);
++}
++
++int h(void)
++{
++    return g(3);
++}
++#endif
+diff --git a/tests/tests2/218_rela_debug.expect b/tests/tests2/218_rela_debug.expect
+new file mode 100644
+index 0000000..5ccec41
+--- /dev/null
++++ b/tests/tests2/218_rela_debug.expect
+@@ -0,0 +1,6 @@
++.rela.debug_info: fields 0
++.rela.eh_frame: fields 0, 3 FDEs at increasing addresses
++.rela.debug_aranges: fields 0
++.rela.debug_line: fields 0
++.rela.stab: fields 0
++.rela.eh_frame: fields 0, 3 FDEs at increasing addresses
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 804bb8b..8225f5f 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -22,6 +22,7 @@ ifneq (x86_64-,$(ARCH)-$(CONFIG_WIN32))
+  SKIP += 195_x86_64_mcmodel_large.test # x86-64 ELF only
+  SKIP += 202_x86_64_mcmodel_large_asm.test # x86-64 ELF only
+  SKIP += 203_x86_64_asm_rip_number.test # x86-64 asm
++ SKIP += 218_rela_debug.test # x86-64 ELF objects
+ endif
+ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 85_asm-outside-function.test # x86 asm
+@@ -83,6 +84,7 @@ endif
+ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 144_tls.test 146_tls_extern.test # TLS runtime not supported on Mach-O
+  SKIP += 148_linker_symbols.test # ELF linker tests
++ SKIP += 218_rela_debug.test # ELF objects
+ endif
+ ifeq ($(CONFIG_pie),yes)
+  SKIP += 148_linker_symbols.test # PIE executables do not use copy relocations
+@@ -227,6 +229,9 @@ endif
+ 188_asm_small_pcrel.test: GEN = $(GEN-TCC)
+ 206_short_wchar.test: FLAGS += -fshort-wchar
+ 207_asm_set_alias.test: T1 = ( $(TCC) -c $1 -o $*.o && $(TCC) -run $1 $*.o && rm -f $*.o )
++218_rela_debug.test: T1 = ( \
++    $(TCC) -gdwarf -c $1 -o $*.o && $(TCC) -DREADER -run $1 $*.o && \
++    $(TCC) -gstabs -c $1 -o $*.o && $(TCC) -DREADER -run $1 $*.o && rm -f $*.o )
+ 207_asm_set_alias.test: GEN = $(GEN-TCC)
+ 199_asm_global_jump.test: T1 = ( $(TCC) -c $1 -o $*.o && $(TCC) -run $1 $*.o && rm -f $*.o )
+ 199_asm_global_jump.test: GEN = $(GEN-TCC)

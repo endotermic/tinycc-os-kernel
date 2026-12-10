@@ -2,7 +2,7 @@
 
 Plan written 2026-12-07 after Michael Matz's reply on tinycc-devel (2026-11-25).
 Numbers like 0128 are the current patch numbers in `patches/tinycc/series`
-(232 patches on mob 79ba990, the `base..patched` commits of `src/tinycc`).
+(232 patches on mob 79ba990, the `base..patched` commits of `src/tinycc`; 234 since fix 184, which is batch26).
 
 ## 1. The rules
 
