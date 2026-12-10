@@ -394,6 +394,14 @@ without the fix).
 | batch22 | 0059 part, 0062 part | x86-asm: one instruction table for i386 and x86_64 | 159, 232, 233 (no change) | 2026-12-10 ok | no |
 | batch22 | 0059 part, 0062 part | x86-asm: .code16, .code32 and .code64 in both compilers | 237 | 2026-12-10 ok | no |
 | batch22 | new | x86-asm: the 64-bit table forms that 32-bit code has too | 237 | 2026-12-10 ok | no |
+| batch23 | 0119 part (mob bug) | x86-asm: pavgb, pavgw and rcpss | 159, 232 | 2026-12-10 ok | no |
+| batch23 | new | x86-asm: movq between xmm registers as GNU as | 159, 232 | 2026-12-10 ok | no |
+| batch23 | 0119 part | x86-asm: more SSE2, SSSE3 and SSE4 instructions | 238 | 2026-12-10 ok | no |
+| batch23 | new (mob bug) | x86-asm: "bad operand" for all the mnemonics of the table | 240 | 2026-12-10 ok | no |
+| batch23 | 0119 part, redesigned | x86-asm: the VEX forms of the SSE instructions | 239, 240 | 2026-12-10 ok | no |
+| batch23 | 0119 part | x86-asm: the AVX and AVX2 instructions without an SSE form | 239, 240 | 2026-12-10 ok | no |
+| batch23 | 0119 part | x86-asm: BMI1 and BMI2 | 239, 240 | 2026-12-10 ok | no |
+| batch23 | 0218 part | x86-asm: the EVEX prefix, for some of AVX-512VL | 239, 240 | 2026-12-10 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -543,6 +551,34 @@ batch8 findings (first batch from group B):
   form on top of something else in the series. Bytes compared with GNU as on
   i386 (GNU as rejects a bare `es` in 64-bit mode).
 
+batch23 findings (group C, VEX and EVEX):
+
+- **batch23 is based on batch22.** upstream-check.sh: all eight ok. Merge
+  with batch2+3 (the same two conflicts): `make test`, the i386 runs of 99
+  and 229-239 and m16test pass (2026-12-10). 240 (-dt) runs on x86_64 only:
+  a cross compiler has no -run.
+- **Mob bugs**: pavgb/pavgw had no 0x66 on xmm and refused mm (now
+  OPT_MMXSSE); rcpss was encoded as rcpps; TOK_ASM_alllast was still
+  subps, so a bad operand of a later mnemonic said "unknown opcode".
+- **Derived VEX forms** (the plan's "fewer strings" for Matz): no entry per
+  v-mnemonic. Flags on the SSE entries: OPC_AVX (has a VEX form), OPC_NDS
+  (extra vvvv operand), OPC_AVX128 (no ymm), OPC_XMMRM (source stays xmm);
+  181 entries flagged from a probe of GNU as (scratchpad vprobe.py). An
+  unknown mnemonic with a v is retried without it. Explicit entries only
+  for AVX-only instructions (OPC_VEX, OPC_VEXW, OPT_VEC/OPT_YMM), BMI
+  (OPC_NDS1: vvvv is the first operand) and EVEX (OPC_EVEX).
+- **GNU as comparisons** (cmpm.sh, one line at a time, .code16/32/64, both
+  compilers): 466 VEX lines in 32-bit code and 341 high-register lines,
+  37+10 AVX-only, 16+16 BMI, 22+7+3 EVEX (disp8*N and 16-bit addresses):
+  only lines both assemblers refuse differ. Register-to-register moves take
+  the form whose r/m register is below 8 (2-byte VEX), as GNU as.
+- **movq %xmm,%xmm** now takes f3 0f 7e as GNU as (was 66 0f d6).
+- Not fixed: an OPT_EA-only template also matches 8-bit registers
+  (OPT_REG8 == 0), older than batch23; movhps with a register becomes
+  movlhps. vpblendvb, masks, broadcasts, %zmm and %k are not done.
+- Next in group C: AVX-512 proper (rest of 0218: zmm, k, masking), then
+  0193.
+
 batch22 findings (group C, the merged assembler table):
 
 - **batch22 is based on batch21.** upstream-check.sh: "no-test" for the
@@ -578,7 +614,7 @@ batch22 findings (group C, the merged assembler table):
   code; `ltr %eax` in 16-bit code (tcc 0x66), `ltr %eax` and `ltr %rax`
   in 64-bit code (refused); `str %rax` has REX.W in tcc; strw and jrcxz
   do not exist.
-- Next in group C: VEX/EVEX (rest of the 0062 series), then 0193.
+- Next in group C: see batch23 findings.
 
 
 - **batch21 is based on batch20.** upstream-check.sh: both ok; it notes
