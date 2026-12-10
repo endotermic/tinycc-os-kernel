@@ -436,6 +436,11 @@ without the fix).
 | batch29 | new | i386-gen: -fPIC reaches hidden and internal symbols directly | 250 | 2026-12-10 ok | no |
 | batch29 | new | i386-gen: -fPIC objects define the pc thunks they call | 250 | 2026-12-10 ok | no |
 | batch29 | 0071 part | i386-asm: sym@GOTOFF, sym@GOT and _GLOBAL_OFFSET_TABLE_ | 251 | 2026-12-10 ok | no |
+| batch30 | 0055 part | tccasm: .internal and .protected | 252 | 2026-12-10 ok | no |
+| batch30 | new (mob bug) | x86_64-asm: a %rip operand before an immediate, the addend | 253 | 2026-12-10 ok | no |
+| batch30 | 0179 part | x86-asm: sym@PLT with its relocation, sym@GOTPCREL | 254 | 2026-12-10 ok | no |
+| batch30 | 0054+0179 | tcc -S: the object as assembler source | 255 | 2026-12-10 ok | no |
+| batch30 | 0054+0179 | tcc -S: the text of the asm statements in a comment | 256 | 2026-12-10 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -585,6 +590,43 @@ batch8 findings (first batch from group B):
   form on top of something else in the series. Bytes compared with GNU as on
   i386 (GNU as rejects a bare `es` in 64-bit mode).
 
+batch30 findings (0054+0179 -S, the assembler parts it needs):
+
+- **batch30 is based on batch29.** upstream-check.sh: all five ok (the
+  first run failed test1b from commit 2 on: the addend loop stepped a
+  pointer below the relocation array, which -b reports; now an index).
+  Merge with batch2+3: `make test`, the i386 runs of 99, 178, 189,
+  229-239, 241, 244, 246, 247, 250-252, 254-256 and m16test pass
+  (2026-12-10).
+- **Mob bug (commit 2):** for a %rip operand followed by an immediate
+  (`movl $1, var(%rip)`) asm_opcode1() adds the correction (-size of the
+  immediate) in place only; GNU ld ignores in-place bytes for RELA, so
+  the object linked by gcc stored to the wrong address (test printed
+  "0 262145 0 2", now "1 4 2 0" as with GNU as). Not in the series:
+  port as fix 187.
+- Commit 3: `call sym@PLT` (i386) and `.long sym@PLT` give PLT32
+  (before: suffix ignored, absolute in data), x86_64 sym@GOTPCREL in
+  %rip operands and data; gas picks (REX_)GOTPCRELX for instructions.
+- Commit 4 reworks 0179 (no ppfp: -S sets output_asm with output type
+  OBJ, tcc_output_file() writes asm_output_obj(), default name file.s;
+  .skip for NOBITS since tcc has no .zero; sorted name pass for
+  duplicate locals; local names that are no assembler names, the i386
+  -fPIC GOT labels, become .Ltcc.sym.N; R_386_GOTPC written as
+  _GLOBAL_OFFSET_TABLE_; PLT32 as sym@PLT). TLS relocations are an
+  error; a global name with `$` (03_struct's fred$) assembles with GNU
+  as only.
+- Verified: tcc built from its -S output through tcc and through GNU as
+  gives the same tcctest output (x86_64) and compiles the same objects
+  (i386, with and without -fPIC); the tests2 programs built from their
+  -S output print the same as built directly, 222/228 x86_64 and
+  222/226 i386 (the rest: TLS 144/146, 03_struct's `$`, tests without
+  main or that GNU ld refuses as -c objects too, 230/185 needing
+  -mregparm=3, which agree with it).
+- Commit 5: the asm statements' text (operands substituted) collected
+  in tcc_assemble_inline() and written in a comment, `*/` broken.
+- Next: port fix 187 to the series, then 0124+0125 `__int128`,
+  0026+0055 (split), 0207, 0078, group D.
+
 batch29 findings (0071 i386 -fPIC; -S left for batch30):
 
 - **batch29 is based on batch28.** upstream-check.sh: all four ok (the
@@ -612,8 +654,6 @@ batch29 findings (0071 i386 -fPIC; -S left for batch30):
   does not link their runtimes; the code is mob's, only made run-time);
   the real decompressor and vDSO were not rebuilt with this batch.
 - No mob bug and no series change (the series keeps 0071's model).
-- Next: batch30 -S (0054+0179), then 0124+0125 `__int128`, 0026+0055
-  (split), 0207, 0078, group D.
 
 batch28 findings (0167, 0183+0197; "ask Matz" items, the cover mail asks):
 
