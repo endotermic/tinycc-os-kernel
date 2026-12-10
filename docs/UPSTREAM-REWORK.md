@@ -437,7 +437,7 @@ without the fix).
 | batch29 | new | i386-gen: -fPIC objects define the pc thunks they call | 250 | 2026-12-10 ok | no |
 | batch29 | 0071 part | i386-asm: sym@GOTOFF, sym@GOT and _GLOBAL_OFFSET_TABLE_ | 251 | 2026-12-10 ok | no |
 | batch30 | 0055 part | tccasm: .internal and .protected | 252 | 2026-12-10 ok | no |
-| batch30 | new (mob bug) | x86_64-asm: a %rip operand before an immediate, the addend | 253 | 2026-12-10 ok | no |
+| batch30 | 0115 part (mob bug) | x86_64-asm: a %rip operand before an immediate, the addend | 253 | 2026-12-10 ok | no |
 | batch30 | 0179 part | x86-asm: sym@PLT with its relocation, sym@GOTPCREL | 254 | 2026-12-10 ok | no |
 | batch30 | 0054+0179 | tcc -S: the object as assembler source | 255 | 2026-12-10 ok | no |
 | batch30 | 0054+0179 | tcc -S: the text of the asm statements in a comment | 256 | 2026-12-10 ok | no |
@@ -602,8 +602,9 @@ batch30 findings (0054+0179 -S, the assembler parts it needs):
   (`movl $1, var(%rip)`) asm_opcode1() adds the correction (-size of the
   immediate) in place only; GNU ld ignores in-place bytes for RELA, so
   the object linked by gcc stored to the wrong address (test printed
-  "0 262145 0 2", now "1 4 2 0" as with GNU as). Not in the series:
-  port as fix 187.
+  "0 262145 0 2", now "1 4 2 0" as with GNU as). Already in the series
+  as fix 120 item (8), inside the inliner patch 0115 (test case in 164);
+  nothing to port.
 - Commit 3: `call sym@PLT` (i386) and `.long sym@PLT` give PLT32
   (before: suffix ignored, absolute in data), x86_64 sym@GOTPCREL in
   %rip operands and data; gas picks (REX_)GOTPCRELX for instructions.
@@ -624,7 +625,7 @@ batch30 findings (0054+0179 -S, the assembler parts it needs):
   -mregparm=3, which agree with it).
 - Commit 5: the asm statements' text (operands substituted) collected
   in tcc_assemble_inline() and written in a comment, `*/` broken.
-- Next: port fix 187 to the series, then 0124+0125 `__int128`,
+- Next: 0124+0125 `__int128`,
   0026+0055 (split), 0207, 0078, group D.
 
 batch29 findings (0071 i386 -fPIC; -S left for batch30):
