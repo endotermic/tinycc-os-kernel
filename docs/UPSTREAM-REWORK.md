@@ -476,6 +476,16 @@ without the fix).
 | batch33 | 0055 part | tccasm: registers in == and != comparisons | 189, 240 | 2026-12-10 ok | no |
 | batch33 | 0055 part | tccasm: C integer suffixes on numbers | 260 | 2026-12-10 ok | no |
 | batch33 | 0055 part | tccpp: in a .S file, a ## paste that is no one token stays as pasted | new tests/pp/26.S | 2026-12-10 ok | no |
+| batch34 | new (mob bug, item 1) | tccgen: the section attribute of a declaration | new 263_section_decl | 2026-12-10 ok | no |
+| batch34 | new (mob bug, item 2) | tccgen: data in a section an object file has made without flags | 177 | 2026-12-10 ok | no |
+| batch34 | new (mob bug, item 3) | tccdbg: .eh_frame that GNU ld takes after tcc -r | new 264_eh_frame_r | 2026-12-10 ok | no |
+| batch34 | new (mob bug, item 4) | tccdbg: the DWARF line table ends at the end of the code | new 265_dwarf_line_end | 2026-12-10 ok | no |
+| batch34 | new (mob bug, item 5) | x86 asm: memory-only operands take no register | 240 | 2026-12-10 ok | no |
+| batch34 | new (mob bug, item 6) | x86_64 asm: R_X86_64_32 for .long and 32-bit immediates | new 266_x86_64_reloc32 | 2026-12-10 ok | no |
+| batch34 | new (mob bug, item 7) | tccasm: data directives without operands | 260 | 2026-12-10 ok | no |
+| batch34 | new (mob bug, item 8) | tccgen: a declaration with __asm__("name") and an asm label of that name | new 267_asm_label_decl | 2026-12-10 ok | no |
+| batch34 | new (mob bug, item 9) | x86 asm: sldt, smsw, str, lldt, ltr, lmsw, verr, verw and arpl as GNU as | 237, 240 | 2026-12-10 ok | no |
+| batch34 | new (mob bug, found with item 10) | tccgen: the i386 calling conventions are ignored on other targets | new 268_func_conv_ignored | 2026-12-10 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -747,6 +757,50 @@ batches, so not in the list: `mov %fs,(%rax)` (batch20-22), movhps with
 a register (batch23). Not bugs, so not in the list: the series' inliner
 ignoring noinline (group D), code after a label reached only from dead
 code (tcc keeps it).
+
+batch34 findings (the bug batch):
+
+- **batch34 is based on batch33**, ten commits: items 1-9, and one for a
+  bug found with item 10. Each fixes a mob bug: every reproducer was
+  run on mob 79ba990 too (item 2's one-invocation case fails there as
+  well as the two-step case that batch5 fixes). upstream-check.sh: all
+  ten ok, and batch19's rewritten -mrtd commit. Merged with batch2 and
+  batch3: `make test` ALL TESTS PASSED; i386: 99, 178, 189, 229-239,
+  241, 244, 258, 260, 263, 265, 267 (compiled and run), 250-252,
+  254-256, 262, 240 and 261 case by case (240 differs only in its old
+  x86_64-register cases), 246, 247, m16test. The i386 run of 260 found
+  that item 7 missed the 32-bit .quad loop ("64 bit constant"); fixed
+  in that commit and rechecked. Exported to out/upstream/batch34 with
+  mail.txt; batch19-33 re-exported (only batch19's -mrtd patch
+  changed beyond hashes; its mail.txt got the stdcall sentence).
+- Merge test lesson: resolve the batch3 tccpp.c conflict by hunk; `git
+  checkout --ours tccpp.c` drops batch3's other tccpp.c changes (166
+  failed).
+- **Item 10 is squashed into batch19's "i386: -mrtd"** (new
+  func_call_conv(): under -mrtd a plain non-variadic function compares
+  as stdcall, also with regparm(n); a variadic one does not, as gcc).
+  batch19..batch34 were rebased with --update-refs; the trees of the
+  later batches changed only by that hunk, and every batch kept its
+  commit count. With it came a mob bug of its own (the last commit):
+  stdcall, fastcall, thiscall and cdecl were compared on every target,
+  so `int f(int); int __attribute__((stdcall)) f(int x) {...}` was an
+  error on x86_64; gcc ignores them there. Only ms_abi counts outside
+  i386 now (C67 keeps the comparison: its backend uses stdcall).
+- Item 8: a C reference takes the asm label's ELF symbol, whose binding
+  the label keeps (local without .globl, as gcc); a C definition and
+  two C declarations still join by name. The label's binding is
+  applied when it is defined (update_storage in asm_new_label1), so a
+  reference first is right too. One difference left: tcc's symbol of a
+  label first referenced from C is STT_FUNC, gcc's STT_NOTYPE.
+- Item 9 grew beyond its three lines: all 540 forms of sldt, smsw, str,
+  lldt, ltr, lmsw, verr, verw and arpl (each suffix, 8/16/32/64-bit
+  register, memory; .code16/32/64) now match GNU as, 188 encoded and
+  352 refused by both. Two were wrong code: arpl in 64-bit code (63 /r
+  is movsxd there) and lmsw %eax (GNU as: a word only). asmtest.S
+  assembles to the same bytes.
+- No series change; nothing ported: the reworked batches replace
+  patches/tinycc after the last batch (user, 2026-12-10: from now on
+  the mob bugs fixed in the batches are not ported to the series).
 
 batch30 findings (0054+0179 -S, the assembler parts it needs):
 
@@ -1095,8 +1149,8 @@ batch19 findings (group C, i386 calling conventions):
 - **gcc differs from the series on redeclarations**: under -mregparm a
   regparm(0) and a plain declaration conflict, as do cdecl and plain under
   -mrtd (gcc errors "conflicting types"); the series made them compatible.
-  tcc now rejects them as gcc. gcc accepts plain vs stdcall under -mrtd; tcc
-  still rejects it (left open).
+  tcc now rejects them as gcc. gcc accepts plain vs stdcall under -mrtd;
+  so does tcc since the batch34 rework (squashed into the -mrtd commit).
 - **gcc -mrtd also expects the libgcc helpers and implicitly declared
   functions to pop**; tcc keeps them cdecl since libtcc1 is built without
   -mrtd (func_old_type gets func_noregparm and func_cdecl).
