@@ -185,7 +185,7 @@ column below says what to look at while doing it, not that it stays local.
 | Patches | Why | Plan |
 |---|---|---|
 | 0009, 0032 (pass part), 0062a, 0065, 0169, 0171, 0177, 0191, 0201, 0203, 0216 | multi-pass assembler: Matz rejects it | done as batch35 (2026-12-10): no one-pass form gives GNU as's bytes, so passes run only for code with labels defined later; see "batch35 findings" |
-| 0132, 0134, 0195b (codegen part) | code-size relaxation: Matz doubtful | measure tcc-by-new-tcc size and compile time against old. Send only if not larger and not much slower, split by trick (xor zero, test, short jumps...) |
+| 0132, 0134, 0195b (codegen part) | code-size relaxation: Matz doubtful | done as batch37 (2026-12-10), split in ten; 0195b went with batch9; tcc.c's i386 code 15% smaller, compile 4% slower; see "batch37 findings" |
 | 0113, 0115, 0127, 0130, 0155, 0157, 0230, 0149 | constant propagation and inliner: Matz "meeh" | keep local. Offer 0036 (fold calls to `return <const>;` functions, close to Matz's own hack) + 0040 as the small version |
 | 0031, 0034, 0035, 0036, 0040, 0041, 0042, 0143 | gcc -O2 dead-code behaviour the kernel relies on | keep local except 0036/0040 above; 0031 may be acceptable alone |
 | 0056, 0117, 0151, 0073b, 0074a, 0122 | inline memcpy/division/u64-double/shifts, string index fold | ask: freestanding code needs them, but they grow tcc |
@@ -498,6 +498,16 @@ without the fix).
 | batch36 | 0207 (mob bug) | tccasm: .set of a symbol not defined yet makes another name of it | new 279_asm_set_alias | 2026-12-10 ok | no |
 | batch36 | 0078 | tccrun: a -run program of a static musl tcc uses tcc's libc | new 280_run_libc_state | 2026-12-10 passes-without-fix (fails only with a static musl tcc; checked by hand) | no |
 | batch36 | new | i386 asm: .quad of a constant expression | new 281_i386_asm_quad | 2026-12-10 ok | no |
+| batch37 | 0132 | i386-gen: a zero with xor | new 282_i386_codesize | 2026-12-10 ok | no |
+| batch37 | 0132 | i386-gen: test r, r for a comparison with 0 | 282 | 2026-12-10 ok | no |
+| batch37 | 0132 | i386-gen: compare an lvalue with a constant in memory | 282 | 2026-12-10 ok | no |
+| batch37 | 0132 | i386-gen: regparm arguments moved to their registers without the stack | 282 | 2026-12-10 ok | no |
+| batch37 | 0132 | i386-gen: jumps relaxed to rel8 when the function is complete | new 283_i386_relax | 2026-12-10 ok | no |
+| batch37 | 0132 | i386-gen: the prologue's sub $frame, %esp shortened or removed | 283 | 2026-12-10 ok | no |
+| batch37 | 0134 | i386-gen: a jump to the next instruction removed | 283 | 2026-12-10 ok | no |
+| batch37 | 0134 | i386-gen: jump relaxation in functions with asm statements | new 284_i386_relax_asm | 2026-12-10 ok | no |
+| batch37 | 0134 | i386-gen: a local loaded right after its store taken from the register | 282 | 2026-12-10 ok | no |
+| batch37 | 0134 | i386-gen: -m16 absolute memory operands in the 16-bit form | new 285_i386_m16_abs | 2026-12-10 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -813,6 +823,53 @@ batch34 findings (the bug batch):
 - No series change; nothing ported: the reworked batches replace
   patches/tinycc after the last batch (user, 2026-12-10: from now on
   the mob bugs fixed in the batches are not ported to the series).
+
+batch37 findings (group D, the i386 code size: 0132, 0134):
+
+- **batch37 is based on batch36**, ten commits, one per trick.
+  upstream-check.sh with I386CC: all ten ok. Merged with batch2 and
+  batch3: `make test` ALL TESTS PASSED; i386 as for batch36 plus
+  282-285, m16test. A static i386 musl tcc built by the new i386-tcc
+  (`i386self.sh`) has batch36's results (test3 passes). Exported to
+  out/upstream/batch37 with mail.txt.
+- Sizes (C code of the kernel's real-mode setup / i386 code of tcc.c):
+  batch36 32437 / 362556; xor 31974 / 356049; test 31780 / 352918; cmp
+  in memory 31041 / 345567; regparm args 29049; relaxation 26787 /
+  312749; prologue sub 26338 / 309965; jump to next 26310 / 309767; asm
+  functions 25942; load after store 25505 / 308576; -m16 abs 24690.
+  Compile of tcc.c 41 -> 43 ms. The setup built by batch36 does not
+  link (over 64 sectors); with batch37 setup.bin is 27033 bytes, _end
+  0x7d30, and it boots in QEMU (setupboot.sh: setup relinked from the
+  build's objects, bzImage with the build's vmlinux.bin).
+- The tests compare results with gcc -m32 and count the instruction
+  forms in small functions (reading the function's bytes, as 192), so
+  each fails without its change; that made 282 and 283 i386 only (the
+  forms are i386 code). Their expect files are tcc's; every result line
+  equals gcc -m32's, the form lines differ as gcc -O0 emits other code.
+  The form checks were added to every commit by rebuilding the ten
+  commits from their own trees (no rebase conflicts in the shared
+  tests).
+- Design changes from the series: relaxation is in gfunc_epilog with
+  the jumps recorded by gjmp/gjmp_cond/gjmp_addr; the iteration maps
+  targets through the jumps before them (the series' first version
+  mapped nothing, see 0134); the line rows are recorded as events and
+  replayed after the move (DWARF and stabs, checked with dbgcmp.py and
+  stabcmp.py: tccgen/tccelf/tccpp rows and blocks on the same
+  instructions). A function with asm is relaxed unless the assembler
+  folded an address of its section into the code
+  (gen_relax_asm_fixed(): resolved branches, label differences, ".",
+  alignments, .org); the series' "local labels keep their symbols"
+  workaround is not needed, since the local-label relocations are made
+  section-relative at the end of the file ("tccelf: relocations against
+  local labels use the section symbol"), after relaxation.
+- load after store: the notes are narrowed when a narrower load into the
+  same register takes the low bytes (the series' test3 crash).
+- -m16 absolute operands: modrm 6 + R_386_16 when the address fits 16
+  bits, as GNU as .code16gcc; the linker already range-checks R_386_16.
+- Next in group D: the inliner/constant propagation (0113, 0115, 0127,
+  0130, 0155, 0157, 0230, 0149), dead code (0031, 0034-0036, 0040-0042,
+  0143), the inline helpers (0056, 0117, 0151, 0073b, 0074a, 0122),
+  0128, and 0061/0066.
 
 batch36 findings (0207, 0078, and gaps found by batch35):
 
