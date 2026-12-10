@@ -463,6 +463,19 @@ without the fix).
 | batch32 | 0055 part | tccasm: .exitm | 258, 259 | 2026-12-10 ok | no |
 | batch32 | 0026 part, 0055 part | tccasm: .ifb, .ifnb, .ifc, .ifnc, .ifeqs and .ifnes | 258 | 2026-12-10 ok | no |
 | batch32 | 0026 part, 0055 part | tccasm: .irp and .irpc | 258, 259 | 2026-12-10 ok | no |
+| batch33 | 0055 part | tccasm: .zero | new 260_asm_directives | 2026-12-10 ok | no |
+| batch33 | 0055 part | tccasm: .uleb128 and .sleb128 | 260 | 2026-12-10 ok | no |
+| batch33 | 0055 part | tccasm: .equ and .equiv | 260, new 261_asm_directive_errors | 2026-12-10 ok | no |
+| batch33 | 0055 part | tccasm: .comm, .lcomm and .local | new 262_asm_symbols | 2026-12-10 ok | no |
+| batch33 | 0055 part | tccasm: .incbin | 260, 261 | 2026-12-10 ok | no |
+| batch33 | 0055 part | tccasm: .type without the comma, and STT_NOTYPE | 262 | 2026-12-10 ok | no |
+| batch33 | 0055 part | tccasm: .type before the label | 262 | 2026-12-10 ok | no |
+| batch33 | 0055 part | tccasm: the section type of .section | 262, 261 | 2026-12-10 ok | no |
+| batch33 | 0055 part | tccasm: section type and flags by the name | 262 | 2026-12-10 ok | no |
+| batch33 | 0055 part | tccasm: accept and ignore .cfi_ directives | 260 | 2026-12-10 ok | no |
+| batch33 | 0055 part | tccasm: registers in == and != comparisons | 189, 240 | 2026-12-10 ok | no |
+| batch33 | 0055 part | tccasm: C integer suffixes on numbers | 260 | 2026-12-10 ok | no |
+| batch33 | 0055 part | tccpp: in a .S file, a ## paste that is no one token stays as pasted | new tests/pp/26.S | 2026-12-10 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -645,8 +658,8 @@ batch31 findings (0124+0125+0126 `__int128`):
 - No mob bug. Series change: the pow2 shortcut and the constant float
   conversion are fixed there as fix 187 (bugfixes/0239, test 0240 =
   221_int128_const_pow2); in_range() was already right in the series.
-- Next: 0026+0055 GNU as macros (split, batch32), then batch33 below,
-  then the rest of 0055, 0207, 0078, then group D.
+- Next: 0026+0055 GNU as macros (split, batch32), then the rest of
+  0055 (batch33), the bug batch (batch34 below), 0207, 0078, group D.
 
 batch32 findings (0026 + the macro part of 0055):
 
@@ -671,12 +684,47 @@ batch32 findings (0026 + the macro part of 0055):
   arguments are split in place (no strdup per argument).
 - GNU as differences seen, not changed: a missing operand in .byte is
   "zero assumed" there and an error in tcc; a data directive with no
-  operands is batch33 item 7. Single-quoted .ifc strings are not read
+  operands is batch34 item 7. Single-quoted .ifc strings are not read
   (tcc's lexer); unused.
 - No mob bug fixed here, no series change.
 
-batch33 (planned, user 2026-12-10): the bugs found during the rework and
-left open, one patch each with its test, right after batch32. Each was
+batch33 findings (the rest of 0055 but the two-pass assembly):
+
+- **batch33 is based on batch32.** upstream-check.sh: all 13 ok after
+  one fixup (commit 12 first had a 261 case, `.byte 5UU` refused, that
+  held without the fix: mob refuses every suffix; removed, 260 checks
+  the suffixes). Merged with batch2 and batch3: `make test` ALL TESTS
+  PASSED; i386: 189, 260 (compiled and run), 262, 255, 256, 240 and 261
+  case by case with -c (240 differs only in its old x86_64-register
+  cases), 246, 247, m16test. Exported to out/upstream/batch33 with
+  mail.txt.
+- Every result compared with GNU as (gcc -c): the bytes of 260 and 189
+  are gcc's, 262 reads the symbols and sections of the object (gcc's
+  output is the expect; ELF only, skipped on Windows and macOS).
+- Mob bugs fixed on the way (patches of their own): ".type x, @object"
+  before "x:" was lost (only a function type was kept, in the C type);
+  the type of .section ("@nobits", "@note") was ignored.
+- Differences from the series' code: .comm is SHN_COMMON with the
+  alignment as value, as GNU as (the series put it in .bss); .lcomm and
+  .local + .comm go to .bss; the default .comm alignment is GNU as's
+  (size rounded up to a power of two, at most 16). The section flags by
+  name follow GNU as's table, and a name not known gets no flags (mob
+  and the series gave "a"); the T flag is read. .cfi_ directives warn
+  under -Wunsupported (the series dropped them silently) and are skipped
+  token by token to ';', so a C macro "x; push r" keeps its instruction
+  (skip_to_eol() would have dropped it). Registers in expressions are
+  only == / != operands, equal to the same register only, also unequal
+  to a number as in GNU as (the series gave them the value
+  (1<<40)+token, so ".byte %rsp" passed); other uses are errors. Integer
+  suffixes: u, l, ll in either order and case (GNU as takes "5Ll").
+- Left out: .altmacro (the kernel does not use it), .loc, the two-pass
+  assembly (its own batch later), the "##" comment in .S files (0120,
+  its own entry).
+- No series change.
+
+batch34 (planned, user 2026-12-10; numbered batch33 when planned): the
+bugs found during the rework and left open, one patch each with its
+test, right after batch33. Each was
 reproduced on the top of batch32 (2026-12-10, reproducers in the
 scratchpad r/); gcc and GNU as are the reference.
 
