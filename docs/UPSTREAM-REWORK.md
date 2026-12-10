@@ -650,7 +650,7 @@ scratchpad r/); gcc and GNU as are the reference.
 | 1 | section attribute only on the declaration: the function goes to .text, an empty section is left (gcc: the declared section) | `void f(void) __attribute__((section(".text.x"))); void f(void) {}` | batch3 (0029) |
 | 2 | `tcc gas.o file.c` in one invocation: a variable in a section gas.o has without flags is lost (run: "undefined symbol: v1") | 177_section_flags with its .s from `gcc -c` | batch5 (0209) |
 | 3 | `tcc -r a.o b.o`: GNU ld rejects the .eh_frame ("error in rr.o(.eh_frame)") | two `tcc -c` units, `tcc -r`, link with gcc | batch26 |
-| 4 | the DWARF line table ends at the start of the last function, not its end | `tcc -g -c`, `readelf -wl` | batch26 |
+| 4 | the DWARF line table ends before the end of the last function (end_sequence 0x2b, code up to 0x33) | two functions, `tcc -g -c`, `readelf -wL` | batch26 |
 | 5 | memory-only operands take a register, wrong code: `fldcw %al` is d9 e8 (fld1), also clflush, invlpg, lgdt, prefetcht0 (an OPT_EA-only template matches OPT_REG8 == 0) | `fldcw %al` (GNU as: operand type mismatch) | batch23 |
 | 6 | `.long sym` on x86_64 gives R_X86_64_32S (GNU as: R_X86_64_32) | `.data; .long sym` | batch27 |
 | 7 | a data directive without operands is refused (`.byte`, `.long`, `.quad`, `.ascii`); GNU as emits nothing (macros with an empty :vararg) | `.byte` alone | batch32 |
