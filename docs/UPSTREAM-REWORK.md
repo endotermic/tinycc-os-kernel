@@ -423,6 +423,7 @@ without the fix).
 | batch25 | 0072 part (fix 93's case) | x86-asm: loop and jecxz to a forward label | 241 | 2026-12-10 ok | no |
 | batch25 | new (mob bug) | x86-asm: jcxz and jrcxz, and jecxz in 16-bit code | 159, 232, 233 | 2026-12-10 ok | no |
 | batch25 | 0193, redesigned | x86-asm: the string instructions with their operands written out | 159, 232, 233 | 2026-12-10 ok | no |
+| batch26 | new (mob bug) | tccdbg: the addend of the debug and .eh_frame relocations on RELA targets | 242 | 2026-12-10 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -572,6 +573,26 @@ batch8 findings (first batch from group B):
   form on top of something else in the series. Bytes compared with GNU as on
   i386 (GNU as rejects a bare `es` in 64-bit mode).
 
+batch26 findings (mob bug found in batch25):
+
+- **batch26 is based on batch25**, one commit; the tccdbg.c part applies to
+  mob unchanged. upstream-check.sh ok; merge with batch2+3: `make test`,
+  the i386 runs and m16test pass (2026-12-10).
+- dwarf_reloc() takes the value: in the addend on RELA targets (field 0),
+  in place on REL ones; the stabs relocation likewise. All tcc linkers add
+  the field and the addend (add32le/add64le), so tcc linking is unchanged.
+  The DW_LNE_set_address relocation keeps addend 0 (its field is 0).
+- Checked: tcc -c objects with -g, -gdwarf(-4), -gstabs link with gcc and
+  run; gdb breaks and prints locals in two units; 112 backtraces with
+  -gdwarf/-gstabs the same as before; arm64/riscv64/arm/win32/osx cross
+  compilers build (arm64 warnings pre-existing).
+- **Found, not fixed (mob bug)**: `tcc -r a.o b.o` writes a .eh_frame GNU
+  ld rejects ("error in x.o(.eh_frame); no .eh_frame_hdr table will be
+  created"), also without -g and before this fix: the second unit's FDE
+  is relocated against a section symbol with value 0x28. Also seen: the
+  DWARF line table ends at the start of the last function, not its end
+  (before and after the fix).
+
 batch25 findings (groups B and C leftovers, 0193):
 
 - **batch25 is based on batch24.** upstream-check.sh: all thirteen ok (the
@@ -605,7 +626,7 @@ batch25 findings (groups B and C leftovers, 0193):
   refuse to link it (".eh_frame_hdr refers to overlapping FDEs"); with -g
   the debug addresses are wrong too. Reproduced on mob 79ba990 and on the
   series' tcc.
-- Next: batch26 = fix 92, 0063 rest (register aliases `X0 = %xmm4`, -E
+- Next: batch27 (batch26 became the RELA fix) = fix 92, 0063 rest (register aliases `X0 = %xmm4`, -E
   -MD), 0033 (global register variables), 0025/0077/0096 (relocations to
   local labels, objtool) if still needed; then the "ask Matz" items and
   group D.
