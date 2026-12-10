@@ -637,7 +637,33 @@ batch31 findings (0124+0125+0126 `__int128`):
 - No mob bug. Series change: the pow2 shortcut and the constant float
   conversion are fixed there as fix 187 (bugfixes/0239, test 0240 =
   221_int128_const_pow2); in_range() was already right in the series.
-- Next: 0026+0055 GNU as macros (split), 0207, 0078, then group D.
+- Next: 0026+0055 GNU as macros (split, batch32), then batch33 below,
+  then the rest of 0055, 0207, 0078, then group D.
+
+batch33 (planned, user 2026-12-10): the bugs found during the rework and
+left open, one patch each with its test, right after batch32. Each was
+reproduced on the top of batch32 (2026-12-10, reproducers in the
+scratchpad r/); gcc and GNU as are the reference.
+
+| # | Bug | Reproducer | Found in |
+|---|---|---|---|
+| 1 | section attribute only on the declaration: the function goes to .text, an empty section is left (gcc: the declared section) | `void f(void) __attribute__((section(".text.x"))); void f(void) {}` | batch3 (0029) |
+| 2 | `tcc gas.o file.c` in one invocation: a variable in a section gas.o has without flags is lost (run: "undefined symbol: v1") | 177_section_flags with its .s from `gcc -c` | batch5 (0209) |
+| 3 | `tcc -r a.o b.o`: GNU ld rejects the .eh_frame ("error in rr.o(.eh_frame)") | two `tcc -c` units, `tcc -r`, link with gcc | batch26 |
+| 4 | the DWARF line table ends at the start of the last function, not its end | `tcc -g -c`, `readelf -wl` | batch26 |
+| 5 | memory-only operands take a register, wrong code: `fldcw %al` is d9 e8 (fld1), also clflush, invlpg, lgdt, prefetcht0 (an OPT_EA-only template matches OPT_REG8 == 0) | `fldcw %al` (GNU as: operand type mismatch) | batch23 |
+| 6 | `.long sym` on x86_64 gives R_X86_64_32S (GNU as: R_X86_64_32) | `.data; .long sym` | batch27 |
+| 7 | a data directive without operands is refused (`.byte`, `.long`, `.quad`, `.ascii`); GNU as emits nothing (macros with an empty :vararg) | `.byte` alone | batch32 |
+| 8 | an asm label of a top-level asm block, then a declaration naming it with `__asm__("mylab")`: "unresolved reference" unless the asm has .globl | `__asm__("mylab: ret"); void g(void) __asm__("mylab");` | batch19 |
+| 9 | encodings unlike GNU as: `smsw %ax` in 32-bit code lacks 0x66; `ltr %eax` refused on x86_64; `str %rax` gets REX.W | the three lines | batch22 |
+| 10 | under -mrtd a plain declaration and a stdcall one conflict (gcc accepts) | `void f(int); void __attribute__((stdcall)) f(int);` with `-mrtd` | batch19 |
+
+10 is in batch19's own -mrtd code, not in mob: by rule 2 it is squashed
+into that commit, not sent as a patch of its own. Already fixed by later
+batches, so not in the list: `mov %fs,(%rax)` (batch20-22), movhps with
+a register (batch23). Not bugs, so not in the list: the series' inliner
+ignoring noinline (group D), code after a label reached only from dead
+code (tcc keeps it).
 
 batch30 findings (0054+0179 -S, the assembler parts it needs):
 
