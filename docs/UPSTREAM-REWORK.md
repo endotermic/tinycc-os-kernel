@@ -391,6 +391,9 @@ without the fix).
 | batch20 | 0059 part | i386-asm: .code16gcc | 235 | 2026-12-09 ok | no |
 | batch21 | 0060 part | i386-gen: inline structure copies | 236 | 2026-12-10 ok | no |
 | batch21 | 0058 part, 0060 part | i386: -m16 | tests/Makefile m16test (i386) | 2026-12-10 ok | no |
+| batch22 | 0059 part, 0062 part | x86-asm: one instruction table for i386 and x86_64 | 159, 232, 233 (no change) | 2026-12-10 ok | no |
+| batch22 | 0059 part, 0062 part | x86-asm: .code16, .code32 and .code64 in both compilers | 237 | 2026-12-10 ok | no |
+| batch22 | new | x86-asm: the 64-bit table forms that 32-bit code has too | 237 | 2026-12-10 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -540,7 +543,40 @@ batch8 findings (first batch from group B):
   form on top of something else in the series. Bytes compared with GNU as on
   i386 (GNU as rejects a bare `es` in 64-bit mode).
 
-batch21 findings (group C, -m16 code generation):
+batch22 findings (group C, the merged assembler table):
+
+- **batch22 is based on batch21.** See the check and merge lines below.
+- **One table** (i386-asm.h; x86_64-asm.h deleted): forms of one target
+  only carry OPC_NO64 or OPC_ONLY64 (OPC_48 and the 64-bit operands imply
+  ONLY64); one-sided OP0s became DEF_ASM_OP0L with the flag. The q suffix
+  is skipped outside 64-bit code only for OPC_WLQ forms (in/out use size
+  index 3 for "no suffix"; the first try broke `in $0x60,%al`). The
+  tokens (rax.., r8.., xmm8.., pushq..) exist on both targets.
+- **No behaviour change of the refactor**: tests/asmtest.S, the tests2 asm
+  files and 150-236 give the same bytes and relocations as batch21 with
+  both compilers (scratchpad cmp/run.sh against a batch21 worktree), and
+  the one-line comparisons with GNU as (cmp16.sh, case files a d f g h p
+  and the 136 single-line cases of 159) are unchanged. Messages for a
+  mnemonic of the other target became "bad operand" instead of "unknown
+  opcode".
+- **Runtime modes**: CODE64 is seg_size == 64; each file starts in the
+  mode of the target. In an ELF64 object 32-bit code gets R_X86_64_32 and
+  R_X86_64_PC32 (as GNU as; 32S and PLT32 only in .code64), 16-bit code
+  R_X86_64_16/PC16. i386-tcc in .code64: R_386_32/PC32, movabs of a
+  symbol is "cannot relocate". Compared with `as --64`/`as --32` in all
+  three modes on both compilers.
+- **Enabled in 32-bit code** (73 forms GNU as accepts there, checked one by
+  one): with three 16-bit fixes so that they match GNU as: sysretl has a
+  size (mnemonic_size), movnti none, and the 0x66 of a 0x0f opcode without
+  register operand (clflushopt, clwb) is part of the opcode. str got the
+  two former x86_64 forms in all modes. i386-tcc now assembles all of
+  tests/asmtest.S (GNU as --32 does not, so no reference).
+- Still different from GNU as, older than batch22: `smsw %ax` in 32-bit
+  code; `ltr %eax` in 16-bit code (tcc 0x66), `ltr %eax` and `ltr %rax`
+  in 64-bit code (refused); `str %rax` has REX.W in tcc; strw and jrcxz
+  do not exist.
+- Next in group C: VEX/EVEX (rest of the 0062 series), then 0193.
+
 
 - **batch21 is based on batch20.** upstream-check.sh: both ok; it notes
   "236 passes without fix" (the inline copy is an optimisation, memmove gives
@@ -562,8 +598,7 @@ batch21 findings (group C, -m16 code generation):
   `repne scasb` uses %di as with GNU as (not a tcc problem).
 - Not taken from 0060: regparm through memory (batch19 did it by save_reg),
   0074a shifts (group D "ask").
-- Next in group C: batch22 the table merge with runtime .code32/.code64 on
-  both targets (rest of 0059, 0062), then VEX/EVEX; 0193 after that.
+- Next in group C: see batch22 findings.
 
 batch20 findings (group C, 16-bit code, assembler part):
 
