@@ -389,6 +389,8 @@ without the fix).
 | batch20 | 0059 part, 0062 part | tccasm: .word and .byte of a symbol on x86 | 234 | 2026-12-09 ok | no |
 | batch20 | 0059 part | x86-asm: lock and rep after the other prefixes | 232, 233, 159 | 2026-12-09 ok | no |
 | batch20 | 0059 part | i386-asm: .code16gcc | 235 | 2026-12-09 ok | no |
+| batch21 | 0060 part | i386-gen: inline structure copies | 236 | 2026-12-10 ok | no |
+| batch21 | 0058 part, 0060 part | i386: -m16 | tests/Makefile m16test (i386) | 2026-12-10 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -538,6 +540,31 @@ batch8 findings (first batch from group B):
   form on top of something else in the series. Bytes compared with GNU as on
   i386 (GNU as rejects a bare `es` in 64-bit mode).
 
+batch21 findings (group C, -m16 code generation):
+
+- **batch21 is based on batch20.** upstream-check.sh: both ok; it notes
+  "236 passes without fix" (the inline copy is an optimisation, memmove gives
+  the same results) and "no-test" for -m16 (its test is the tests/Makefile
+  target m16test, i386 only). Merge with batch2+3: `make test`, the i386 runs
+  of 99 and 229-236 and m16test pass (2026-12-10).
+- **The -m16 check**: a file compiled with and without -m16; objdump -M
+  i8086 of the first and objdump of the second, without addresses, bytes,
+  jump targets and the l/w suffixes of 16-bit mode (tests/m16test.awk), must
+  be equal. tests/m16test.c (all instruction kinds of i386-gen.c) and tcc.c
+  (90888 instructions) are equal; so are the 181 tests2 files without inline
+  asm. A dropped o66() shows up (tried on gadd_sp).
+- objdump dumps the bytes of a code range that starts at a label symbol of
+  `&&label` (STT_OBJECT?) instead of disassembling it: the awk skips lines
+  without a second tab, and m16test.c keeps its computed-goto labels at the
+  end of the function.
+- Not with -b (error); TLS gets its prefixes; CONFIG_TCC_PIC paths and PE
+  not done. Inline asm in -m16 C starts in .code16gcc, so tcctest.c's
+  `repne scasb` uses %di as with GNU as (not a tcc problem).
+- Not taken from 0060: regparm through memory (batch19 did it by save_reg),
+  0074a shifts (group D "ask").
+- Next in group C: batch22 the table merge with runtime .code32/.code64 on
+  both targets (rest of 0059, 0062), then VEX/EVEX; 0193 after that.
+
 batch20 findings (group C, 16-bit code, assembler part):
 
 - **batch20 is based on batch19.** upstream-check.sh: all ten ok. With batch2
@@ -567,9 +594,7 @@ batch20 findings (group C, 16-bit code, assembler part):
   push %ds in .code16gcc; 235's expect follows the current binutils.
 - Relocations to forward local labels stay in the object (GNU as resolves
   them); the tests are linked, so the bytes compare.
-- Next in group C: batch21 -m16 code generation (0060's o66/o67, inline asm
-  starting in .code16gcc), then the table merge with runtime .code32/.code64
-  on both targets (rest of 0059, 0062), then VEX/EVEX; 0193 after that.
+- Next in group C: see batch21 findings.
 
 batch19 findings (group C, i386 calling conventions):
 
