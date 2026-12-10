@@ -82,7 +82,7 @@ Already in `bugfixes/` and really mob bugs:
 | 0064a | 64-bit addend on an immediate truncated through int | split from the .eh_frame part |
 | 0075a | LABEL_GONE taken as LABEL_FORWARD: crash | split |
 | 0075b | cleanup variable registered before its initializer | split |
-| 0078 | static musl tcc: -run image gets a second libc | |
+| 0078 | static musl tcc: -run image gets a second libc | done in batch36 |
 | 0091a | REX.W on lar/lsl and segment-register moves | movabs part goes to 0053 |
 | 0095 | x86_64 linker: R_X86_64_8/16/PC8/PC16 | |
 | 0104 | enumerator type inside its list | |
@@ -115,7 +115,7 @@ that give wrong results or reject valid code on clean mob):
 | 0163 | compatibility | "could not find free output register" where a clobbered register can be used |
 | 0165b | compatibility | an attribute on a typedef'd function type changes the shared typedef |
 | 0199 | compatibility | `N(%rip)` encoded as N-4-imm (wrong code) |
-| 0207 | compatibility | `.set a, b` with b undefined: a becomes an absolute symbol (wrong output) |
+| 0207 | compatibility | `.set a, b` with b undefined: a becomes an absolute symbol (wrong output); done in batch36 |
 | 0005 | compatibility | `packed` on an enum silently ignored (borderline: attribute ignored) |
 | 0159 | compatibility | `.p2align 4,,7` rejected (borderline: documented argument form) |
 
@@ -495,6 +495,9 @@ without the fix).
 | batch35 | 0191 (+ mob bug) | x86 asm: the relocations of calls and jumps as GNU as | new 276_asm_branch_reloc | 2026-12-10 ok | no |
 | batch35 | 0177 part (mob bug) | tccasm: strings after .file | new 277_asm_file_strings | 2026-12-10 ok | no |
 | batch35 | new (mob bug) | x86_64 asm: .quad sym - . is PC-relative | new 278_x86_64_quad_pcrel | 2026-12-10 ok | no |
+| batch36 | 0207 (mob bug) | tccasm: .set of a symbol not defined yet makes another name of it | new 279_asm_set_alias | 2026-12-10 ok | no |
+| batch36 | 0078 | tccrun: a -run program of a static musl tcc uses tcc's libc | new 280_run_libc_state | 2026-12-10 passes-without-fix (fails only with a static musl tcc; checked by hand) | no |
+| batch36 | new | i386 asm: .quad of a constant expression | new 281_i386_asm_quad | 2026-12-10 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -810,6 +813,59 @@ batch34 findings (the bug batch):
 - No series change; nothing ported: the reworked batches replace
   patches/tinycc after the last batch (user, 2026-12-10: from now on
   the mob bugs fixed in the batches are not ported to the series).
+
+batch36 findings (0207, 0078, and gaps found by batch35):
+
+- **batch36 is based on batch35**, three commits. upstream-check.sh: 1
+  and 3 ok, 2 "passes-without-fix" as expected (its test only fails
+  with a static musl tcc). Merged with batch2 and batch3: `make test`
+  ALL TESTS PASSED; i386 as for batch35 plus 279-281 (compiled and
+  run), 240 (only its old x86_64-register cases differ), 261, m16test.
+  Exported to out/upstream/batch36 with mail.txt.
+- Commit 1 (0207): wider than the plan's note. Mob also gave `.set a,
+  b+4` then `.long a` an absolute 4 with no relocation, and chains
+  (`.set c, a+8`) and a target defined later were wrong. Not 0207's
+  retargeting alone: a is an alias (table by ELF symbol index, last
+  entry counts, a redefinition ends it; per-pass snapshot for the
+  batch35 passes); a reference after the .set reads b + off, the
+  relocations made before it move to b at the end of the file
+  (asm_end_aliases() from tccelf_end_file(), before the local-label
+  pass), with the first .set as GNU as. An alias of a still undefined
+  symbol is not written (GNU as drops it too). Compared with GNU as on
+  both arches: the same except relocations against a named local target
+  (GNU as: section symbol), the known named-local difference.
+- Commit 2 (0078): kept the series' design (musl's state symbols given
+  tcc's addresses before libc.a is searched, MAP_32BIT run memory on
+  x86_64), shorter, and the MAP_32BIT memory only when the state is
+  shared (the series used it in every musl x86_64 tcc). Reproduced and
+  checked with static musl tcc builds made in the scratchpad (i386 from
+  build/i386/musl, x86_64 from a scratch musl build): without the fix a
+  pipe loses all but the first line and malloc-heavy programs crash;
+  with it, the test, `tcc -run tcc.c -run`, and tests2 (231 tests, 4
+  fail for the static setup only: 148 needs a DSO, 176/266 need gcc as
+  $(CC)). The mail asks whether upstream prefers reading the running
+  tcc's own symbol table instead (needs an unstripped tcc).
+- Commit 3: the 32-bit .quad took one number only ("64 bit constant";
+  the kernel's boot header.S and reboot.S); now a constant expression,
+  as GNU as (which also refuses symbols there).
+- **Two corrections squashed into earlier batches** (rule 2), with
+  batch11..batch36 rebased with --update-refs (every batch kept its
+  commit count; batch11..35 re-exported, only these patches changed
+  beyond hashes and hunk offsets, and batch25's 0009 by its context;
+  the batch11 and batch22 mails got a sentence/count):
+  batch11 "tccdefs.h: gcc's integer type macros" gave glibc's
+  int_fast16/32 types (long on x86_64) also in a tcc configured for
+  musl, where they are int (found by 203 under the static musl tcc):
+  now `#if CONFIG_TCC_MUSL` (a column-0 line, decided when tcc is
+  built). batch22 "the 64-bit table forms that 32-bit code has too"
+  missed ud1 (the kernel's entry_32.S has `ud1 (%edx), %eax`): case in
+  237. The rewritten commits were checked one by one.
+- Kernel i386 .S comparison (kcmp.py) after batch36: 18 same, 14
+  differ, 3 fail, and those only because the .incbin files are not in
+  the comparison setup: no file fails in tcc any more. entry_32.S is
+  now the same (ud1); header.S and reboot.S assemble and differ in the
+  known ways (named locals, R_386_16 against L.. labels).
+- Not done: ud0 (no entry at all in tcc).
 
 batch35 findings (group D, the multi-pass assembler):
 
@@ -1138,7 +1194,7 @@ batch22 findings (group C, the merged assembler table):
   symbol is "cannot relocate". Compared with `as --64`/`as --32` in all
   three modes on both compilers.
 - **Enabled in 32-bit code** (73 forms GNU as accepts there, checked one by
-  one): with three 16-bit fixes so that they match GNU as: sysretl has a
+  one; 74 since the batch36 rework added ud1, which this commit missed): with three 16-bit fixes so that they match GNU as: sysretl has a
   size (mnemonic_size), movnti none, and the 0x66 of a 0x0f opcode without
   register operand (clflushopt, clwb) is part of the opcode. str got the
   two former x86_64 forms in all modes. i386-tcc now assembles all of
