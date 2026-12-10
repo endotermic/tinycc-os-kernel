@@ -455,6 +455,14 @@ without the fix).
 | batch31 | 0124 part | tccgen: the long long code of 32-bit targets for any two-word integer | - | 2026-12-10 no-test (no output change) | no |
 | batch31 | 0124 | x86_64: __int128 and unsigned __int128 | 257 | 2026-12-10 ok | no |
 | batch31 | 0125 | x86_64: one mul or imul for a 64x64->128 product | 257 | 2026-12-10 passes-without-fix (optimisation) | no |
+| batch32 | 0026 part, 0055 part | tccasm: .if, .elseif, .else and .endif | new 258_asm_macros, new 259_asm_macro_errors | 2026-12-10 ok | no |
+| batch32 | 0055 part | tccasm: .ifdef and .ifndef | 258 | 2026-12-10 ok | no |
+| batch32 | 0026 part, 0055 part | tccasm: .error, .err, .warning and .print | 259 | 2026-12-10 ok | no |
+| batch32 | 0026 part, 0055 part | tccasm: .macro, .endm and .purgem | 258, 259 | 2026-12-10 ok | no |
+| batch32 | 0055 part | tccasm: macro parameters with a default, :req and :vararg | 258, 259 | 2026-12-10 ok | no |
+| batch32 | 0055 part | tccasm: .exitm | 258, 259 | 2026-12-10 ok | no |
+| batch32 | 0026 part, 0055 part | tccasm: .ifb, .ifnb, .ifc, .ifnc, .ifeqs and .ifnes | 258 | 2026-12-10 ok | no |
+| batch32 | 0026 part, 0055 part | tccasm: .irp and .irpc | 258, 259 | 2026-12-10 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -639,6 +647,33 @@ batch31 findings (0124+0125+0126 `__int128`):
   221_int128_const_pow2); in_range() was already right in the series.
 - Next: 0026+0055 GNU as macros (split, batch32), then batch33 below,
   then the rest of 0055, 0207, 0078, then group D.
+
+batch32 findings (0026 + the macro part of 0055):
+
+- **batch32 is based on batch31.** upstream-check.sh: all 8 commits ok
+  (twice: again after the \@ counter was made per file). Merged with
+  batch2 and batch3: `make test` ALL TESTS PASSED, the i386 runs (258
+  compiled and run, 259 case by case with -c since -dt needs -run),
+  246, 247, m16test.
+- Mob had only .rept (tokens up to the first .endr, so no nesting; its
+  EOF check compared tok with CH_EOF). Everything else is new; the
+  expected bytes of 258 are gcc's (GNU as), checked as well in a .S file
+  through cpp (#define expansions keep no blanks: one is put back
+  between two identifiers or numbers).
+- Differences from the series' code: a redefinition is an error as in
+  GNU as (the series replaced the macro silently; the two-pass assembly
+  of the rest of 0055 will have to clear the macros between passes);
+  false branches and block ends are matched at the start of a line only;
+  .else/.endif without .if, a missing .endif, deep recursion (100) are
+  errors; .exitm closes the conditionals of its expansion; \@ counts per
+  file; :vararg gets the rest of the line without the blanks around
+  commas, as GNU as (the series joined the arguments with ", ");
+  arguments are split in place (no strdup per argument).
+- GNU as differences seen, not changed: a missing operand in .byte is
+  "zero assumed" there and an error in tcc; a data directive with no
+  operands is batch33 item 7. Single-quoted .ifc strings are not read
+  (tcc's lexer); unused.
+- No mob bug fixed here, no series change.
 
 batch33 (planned, user 2026-12-10): the bugs found during the rework and
 left open, one patch each with its test, right after batch32. Each was
