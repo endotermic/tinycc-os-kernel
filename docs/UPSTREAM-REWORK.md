@@ -441,6 +441,9 @@ without the fix).
 | batch30 | 0179 part | x86-asm: sym@PLT with its relocation, sym@GOTPCREL | 254 | 2026-12-10 ok | no |
 | batch30 | 0054+0179 | tcc -S: the object as assembler source | 255 | 2026-12-10 ok | no |
 | batch30 | 0054+0179 | tcc -S: the text of the asm statements in a comment | 256 | 2026-12-10 ok | no |
+| batch31 | 0124 part | tccgen: the long long code of 32-bit targets for any two-word integer | - | 2026-12-10 no-test (no output change) | no |
+| batch31 | 0124 | x86_64: __int128 and unsigned __int128 | 257 | 2026-12-10 ok | no |
+| batch31 | 0125 | x86_64: one mul or imul for a 64x64->128 product | 257 | 2026-12-10 passes-without-fix (optimisation) | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -590,6 +593,39 @@ batch8 findings (first batch from group B):
   form on top of something else in the series. Bytes compared with GNU as on
   i386 (GNU as rejects a bare `es` in 64-bit mode).
 
+batch31 findings (0124+0125+0126 `__int128`):
+
+- **batch31 is based on batch30.** upstream-check.sh: commit 2 ok,
+  commit 1 "no-test" (refactor: objects of i386, i386-win32,
+  x86_64-win32, arm, arm64, riscv64 identical to batch30), commit 3
+  "257 passes without fix" (an optimisation; its cases in 257 check the
+  products). Merge with batch2+3: `make test`, the i386 runs of 99, 178,
+  189, 229-239, 241, 244, 246, 247, 250-252, 254-256 and m16test pass
+  (2026-12-10).
+- Commit 1 splits out the generalisation: VT_DWORD/VT_WORD/WORD_BITS and
+  TOK___divw.. in tccgen.c, gen_opl() -> gen_opw() (the 64-bit backends
+  have their own gen_opl). The series' gen_opl_divc (0117) and kprop
+  parts are not in mob and not needed.
+- Commit 2 written against mob by hand (tccgen hunks did not apply):
+  same design as 0124 (64-bit sign-extended constants, gen_opic128()
+  folds only exact results; unsigned 64-bit constants >= 2^63 at run
+  time, refused in initializers). Changes from the series: the
+  power-of-two mul/div shortcut is kept off a constant with bit 63
+  set (it stands for 2^128 - 2^63); constant float conversions refused
+  like run-time ones (an unsigned constant >= 2^127 would be wrong);
+  in_range() no longer computes 1ULL << 127; "Q" dropped from the asm
+  memory constraints (it is a register class); __SIZEOF_INT128__ next to
+  __SIZEOF_LONG__ (the series' patch put it inside the ARM #if when
+  applied to mob). Verified: the series' 313-line test 167 passes
+  (also with tcc built by itself), ABI interop with gcc objects both
+  ways (register and stack arguments, varargs, struct with __int128),
+  -b, x86_64 objects without __int128 identical to batch30.
+- Commit 3: VT_EXT128 (r bits 0xc0) cleared at the start of every gv()
+  instead of only on reload (the series), so only gen_opw('*') sees it;
+  TOK_SMULL 0x8c. One mul/imul per (u128)a * b (was mul + 2 imul).
+- No mob bug and no series change.
+- Next: 0026+0055 GNU as macros (split), 0207, 0078, then group D.
+
 batch30 findings (0054+0179 -S, the assembler parts it needs):
 
 - **batch30 is based on batch29.** upstream-check.sh: all five ok (the
@@ -625,8 +661,7 @@ batch30 findings (0054+0179 -S, the assembler parts it needs):
   -mregparm=3, which agree with it).
 - Commit 5: the asm statements' text (operands substituted) collected
   in tcc_assemble_inline() and written in a comment, `*/` broken.
-- Next: 0124+0125 `__int128`,
-  0026+0055 (split), 0207, 0078, group D.
+- Next: 0124+0125 `__int128` (batch31).
 
 batch29 findings (0071 i386 -fPIC; -S left for batch30):
 
