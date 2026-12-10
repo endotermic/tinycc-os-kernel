@@ -173,7 +173,7 @@ One patch each, with its test, fixes from later patches squashed in:
 Matz did not comment on these; ask before sending: 0026+0055 GNU as macros
 (0055 must be split: macro text, arguments, .irpc/.rept, register aliases...),
 0071 i386 -fPIC, 0124+0125 `__int128`, 0167 ms_abi, 0183+0197 -mcmodel=large,
-0054+0179 -S output.
+0054+0179 -S output. (ms_abi and -mcmodel=large are batch28; its cover mail asks.)
 
 ### D. Redesign or hold: not sent as they are
 
@@ -430,6 +430,8 @@ without the fix).
 | batch27 | 0063 part | x86-asm: register aliases | 159, 232 | 2026-12-10 ok | no |
 | batch27 | 0033 | tccgen: global register variables on x86 | 246 | 2026-12-10 ok | no |
 | batch27 | 0025+0077+0096 | tccelf: relocations against local labels use the section symbol | 247 | 2026-12-10 ok | no |
+| batch28 | 0167 | x86_64: __attribute__((ms_abi)) on ELF | 248 | 2026-12-10 ok | no |
+| batch28 | 0183+0197 | x86_64: -mcmodel=large | 249 | 2026-12-10 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -578,6 +580,32 @@ batch8 findings (first batch from group B):
   prefix at all, alone on a line either; the old patch only added the same-line
   form on top of something else in the series. Bytes compared with GNU as on
   i386 (GNU as rejects a bare `es` in 64-bit mode).
+
+batch28 findings (0167, 0183+0197; "ask Matz" items, the cover mail asks):
+
+- **batch28 is based on batch27.** upstream-check.sh: both ok. Merge with
+  batch2+3 (same two conflicts): `make test`, the i386 runs of 99, 178,
+  189, 229-239, 241, 244, 246, 247 and m16test pass (2026-12-10).
+- ms_abi: no second copy of the Win64 code as in 0167. The PE functions
+  of x86_64-gen.c become w64_sret/w64_call/w64_params, built on ELF too;
+  the SysV gfunc_* hand ms_abi functions to them. On ELF w64_call takes
+  the argument area per call (sub/add %rsp), an ms_abi function saves
+  %rsi, %rdi, %xmm6-15 below %rbp; variadic ms_abi definitions are
+  refused. PE objects (212) and ELF objects without ms_abi (223) are
+  byte-identical to batch27. Test 248 is the series' 187 (cltq replaced:
+  mob's assembler lacks it); old tcc segfaults on it.
+- -mcmodel=large: sym_is_far() = the symbols otherwise reached through
+  the GOT (hidden ones stay PC-relative, unlike 0183); one helper
+  gen_sym_addr() (movabs or GOTPCREL) for load/store; gen_opf() loads a
+  far operand into a register first, so 0183's REX/prefix reordering is
+  not needed; inline asm "m" operands at a far address reuse the
+  VT_LLOCAL register path (0197 did it in tccasm.c). Test 249 (reader of
+  the relocation types + run). A tcc built with -mcmodel=large gives the
+  same tcctest output; all tests2 programs run the same with the flag.
+- No mob bug and no series change.
+- Next: the other "ask Matz" items (0071 i386 -fPIC, 0054+0179 -S,
+  0124+0125 `__int128`, 0026+0055 GNU as macros split), 0207, 0078, then
+  group D.
 
 batch27 findings (fix 92, 0063 rest, 0033, 0025+0077+0096):
 
