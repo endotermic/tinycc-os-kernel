@@ -545,7 +545,10 @@ batch8 findings (first batch from group B):
 
 batch22 findings (group C, the merged assembler table):
 
-- **batch22 is based on batch21.** See the check and merge lines below.
+- **batch22 is based on batch21.** upstream-check.sh: "no-test" for the
+  table merge (a refactor; its check is the unchanged output), ok for the
+  other two. Merge with batch2+3 (the same two conflicts): `make test`, the
+  i386 runs of 99 and 229-237 and m16test pass (2026-12-10).
 - **One table** (i386-asm.h; x86_64-asm.h deleted): forms of one target
   only carry OPC_NO64 or OPC_ONLY64 (OPC_48 and the 64-bit operands imply
   ONLY64); one-sided OP0s became DEF_ASM_OP0L with the flag. The q suffix
