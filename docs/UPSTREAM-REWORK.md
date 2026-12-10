@@ -432,6 +432,10 @@ without the fix).
 | batch27 | 0025+0077+0096 | tccelf: relocations against local labels use the section symbol | 247 | 2026-12-10 ok | no |
 | batch28 | 0167 | x86_64: __attribute__((ms_abi)) on ELF | 248 | 2026-12-10 ok | no |
 | batch28 | 0183+0197 | x86_64: -mcmodel=large | 249 | 2026-12-10 ok | no |
+| batch29 | 0071 part | i386: -fPIC and -fPIE | 250 | 2026-12-10 ok | no |
+| batch29 | new | i386-gen: -fPIC reaches hidden and internal symbols directly | 250 | 2026-12-10 ok | no |
+| batch29 | new | i386-gen: -fPIC objects define the pc thunks they call | 250 | 2026-12-10 ok | no |
+| batch29 | 0071 part | i386-asm: sym@GOTOFF, sym@GOT and _GLOBAL_OFFSET_TABLE_ | 251 | 2026-12-10 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -580,6 +584,36 @@ batch8 findings (first batch from group B):
   prefix at all, alone on a line either; the old patch only added the same-line
   form on top of something else in the series. Bytes compared with GNU as on
   i386 (GNU as rejects a bare `es` in 64-bit mode).
+
+batch29 findings (0071 i386 -fPIC; -S left for batch30):
+
+- **batch29 is based on batch28.** upstream-check.sh: all four ok (the
+  first run failed cross-test: a scripted edit had dropped the TLS
+  #endif in gen_modrm, which only i386-win32 noticed; fixed in commit 1).
+  Merge with batch2+3: `make test`, the i386 runs of 99, 178, 189,
+  229-239, 241, 244, 246, 247, 250, 251 and m16test pass (2026-12-10).
+- Not 0071's model (every symbol sym@GOTOFF(%ebx), prologue loads %ebx):
+  that breaks extern data in shared objects. Mob already has i386 PIC
+  code behind CONFIG_TCC_PIC (thunk per access, GOT, PLT, %ebx saved);
+  commit 1 makes it run-time (`PIC` = pic && !M16, 0 on PE; SAVE_EBX in
+  the prologue size), -fpic/-fPIC/-fpie/-fPIE/-fno-* only on x86 ELF,
+  __PIC__/__PIE__ values as gcc. Without the options and for i386-win32
+  the objects are byte-identical to batch28.
+- Commit 2: sym_is_local() (static/hidden/internal) as on x86_64, so the
+  kernel's all-hidden -fPIE/-fpic code has no GOT/PLT relocations.
+- Commit 3: __x86.get_pc_thunk.* defined weak hidden in
+  .text.__x86.get_pc_thunk.* per object (before: GNU ld -shared made
+  DT_TEXTREL from a tcc -fPIC object).
+- Commit 4: ExprValue.reloc for @GOTOFF/@GOT; _GLOBAL_OFFSET_TABLE_ ->
+  R_386_GOTPC plus the field offset in the instruction (asm_opcode()
+  wrapper records the start; 0 in data), as GNU as. tcc gives R_386_GOT32
+  where gas gives GOT32X.
+- Not run: -fPIC with -b / -ftest-coverage on i386 (the musl wrapper
+  does not link their runtimes; the code is mob's, only made run-time);
+  the real decompressor and vDSO were not rebuilt with this batch.
+- No mob bug and no series change (the series keeps 0071's model).
+- Next: batch30 -S (0054+0179), then 0124+0125 `__int128`, 0026+0055
+  (split), 0207, 0078, group D.
 
 batch28 findings (0167, 0183+0197; "ask Matz" items, the cover mail asks):
 
