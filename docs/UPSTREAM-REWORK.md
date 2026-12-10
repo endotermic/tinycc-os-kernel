@@ -410,6 +410,19 @@ without the fix).
 | batch24 | 0218 part | x86-asm: the AVX-512 mask registers and their instructions | 239, 240 | 2026-12-10 ok | no |
 | batch24 | 0218 part | x86-asm: EVEX masking, {%kN} and {z} | 239, 240 | 2026-12-10 ok | no |
 | batch24 | 0218 part | x86-asm: the AVX-512 instructions without a VEX form | 239, 240 | 2026-12-10 ok | no |
+| batch25 | 0072 part (mob bug) | x86-asm: call *%gs:16 is an indirect call | 159, 232 | 2026-12-10 ok | no |
+| batch25 | 0189 | x86-asm: (,%ecx,4), an index without base or displacement | 159, 232 | 2026-12-10 ok | no |
+| batch25 | 0063 part | x86-asm: a displacement that starts with a parenthesis | 159, 232 | 2026-12-10 ok | no |
+| batch25 | 0063 part | tccasm: && and || in expressions | 189 | 2026-12-10 ok | no |
+| batch25 | 0068, redesigned | x86_64-asm: a constant wider than 32 bits in a byte, word or long operation | 159 | 2026-12-10 ok | no |
+| batch25 | new (mob bug) | x86-asm: no operands for an instruction without operands | 240 | 2026-12-10 ok | no |
+| batch25 | 0072 part | x86-asm: mov between memory and a segment register without suffix | 159, 232 | 2026-12-10 ok | no |
+| batch25 | 0072 part | tccasm: .previous after .text, .data or .bss | 189 | 2026-12-10 ok | no |
+| batch25 | 0072 part | x86-asm: ud2a, sysenter, sysexit, rdpid and invpcid with a 32-bit register | 159, 232, 233 | 2026-12-10 ok | no |
+| batch25 | 0072 part | i386-asm: GCC's other names of clobbered registers | 178 | 2026-12-10 ok | no |
+| batch25 | 0072 part (fix 93's case) | x86-asm: loop and jecxz to a forward label | 241 | 2026-12-10 ok | no |
+| batch25 | new (mob bug) | x86-asm: jcxz and jrcxz, and jecxz in 16-bit code | 159, 232, 233 | 2026-12-10 ok | no |
+| batch25 | 0193, redesigned | x86-asm: the string instructions with their operands written out | 159, 232, 233 | 2026-12-10 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -559,6 +572,44 @@ batch8 findings (first batch from group B):
   form on top of something else in the series. Bytes compared with GNU as on
   i386 (GNU as rejects a bare `es` in 64-bit mode).
 
+batch25 findings (groups B and C leftovers, 0193):
+
+- **batch25 is based on batch24.** upstream-check.sh: all thirteen ok (the
+  string commit's error cases in 240 were dropped: old tcc refuses those
+  lines with the same message). Merge with batch2+3 (same two conflicts):
+  `make test`, the i386 runs of 99, 178, 189, 229-239, 241 and m16test pass
+  (2026-12-10).
+- **Mob bugs**: `call *%gs:16` assembled as a direct call; an instruction
+  that also has a form without operands fell back to it when no form fitted
+  (`ret $0x10000` -> `ret`, `nop %eax` -> one-byte nop); `jecxz` in .code16
+  was `jcxz` (no 0x67); `jrcxz` and `jcxz` were missing; forward `loop` and
+  `jecxz` were "invalid displacement" (now an R_*_PC8 relocation).
+- 0068 redesigned: only a constant wider than 32 bits is cut to the size of
+  a b/w/l operation (arith and OPC_B/OPC_WLX entries), next to batch24's
+  imm8 rule; 64-bit operations keep the batch24 range error.
+- 0072 split by item; already done elsewhere: segment register statements
+  (batch8/9), x87 "t"/"u" (batch16), R_386_8/16 in the linker (batch20).
+  Still open: fix 92 (an "m" input with no register left for its address,
+  busybox MULADD: "asm constraint 7 ('m') could not be satisfied").
+- invpcid: its 0x66 is part of the opcode (p66 not for 0F38/0F3A entries);
+  rdpid and invpcid get no operand size prefix in 16-bit code.
+- 0193 redesigned as GNU as works: a table of operand patterns (s source,
+  d destination with %es only, a accumulator that may be left out, x
+  (%dx)); the memory operands give only the address size and the source
+  segment (%ds dropped), as GNU as, which also takes `lodsb (%edi)` or
+  `4(%esi)`. Segment overrides are now kept per operand.
+- **Found, not in this batch (mob bug)**: on x86_64 (all RELA targets) the
+  relocations tccdbg.c makes for .eh_frame, DWARF and stabs keep the value
+  in place with addend 0. tcc's own linker adds both, GNU ld uses only the
+  addend: every FDE of a `tcc -c` object starts at .text+0, and gcc/ld 2.47
+  refuse to link it (".eh_frame_hdr refers to overlapping FDEs"); with -g
+  the debug addresses are wrong too. Reproduced on mob 79ba990 and on the
+  series' tcc.
+- Next: batch26 = fix 92, 0063 rest (register aliases `X0 = %xmm4`, -E
+  -MD), 0033 (global register variables), 0025/0077/0096 (relocations to
+  local labels, objtool) if still needed; then the "ask Matz" items and
+  group D.
+
 batch24 findings (group C, AVX-512):
 
 - **batch24 is based on batch23.** upstream-check.sh: all eight ok. Merge
@@ -589,7 +640,7 @@ batch24 findings (group C, AVX-512):
   by both.
 - Not done: embedded broadcast {1toN}, rounding {rn-sae}, vpcmp aliases
   (vpcmpltuq), vpclmul aliases (vpclmulhqlqdq), the rest of AVX-512.
-- Next in group C: 0193, then group D.
+- Next in group C: 0193 (batch25), then group D.
 
 batch23 findings (group C, VEX and EVEX):
 
