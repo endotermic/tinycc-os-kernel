@@ -237,3 +237,5 @@ bugfixes/0235-x86_64-asm-a-memory-operand-at-an-address-in-r8-r15-.patch
 bugfixes/0236-tests-219_asm_mem_high_reg-the-case-of-the-previous-.patch
 bugfixes/0237-i386-asm-an-m-input-without-a-register-for-its-addre.patch
 bugfixes/0238-tests-220_asm_mem_input_copy-the-case-of-the-previou.patch
+bugfixes/0239-tccgen-an-__int128-constant-whose-low-word-has-bit-6.patch
+bugfixes/0240-tests-221_int128_const_pow2-the-case-of-the-previous.patch

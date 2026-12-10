@@ -623,7 +623,9 @@ batch31 findings (0124+0125+0126 `__int128`):
 - Commit 3: VT_EXT128 (r bits 0xc0) cleared at the start of every gv()
   instead of only on reload (the series), so only gen_opw('*') sees it;
   TOK_SMULL 0x8c. One mul/imul per (u128)a * b (was mul + 2 imul).
-- No mob bug and no series change.
+- No mob bug. Series change: the pow2 shortcut and the constant float
+  conversion are fixed there as fix 187 (bugfixes/0239, test 0240 =
+  221_int128_const_pow2); in_range() was already right in the series.
 - Next: 0026+0055 GNU as macros (split), 0207, 0078, then group D.
 
 batch30 findings (0054+0179 -S, the assembler parts it needs):

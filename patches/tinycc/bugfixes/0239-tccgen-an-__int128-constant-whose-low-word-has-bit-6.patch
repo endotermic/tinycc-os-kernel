@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 17:24:15 +0200
+Subject: [PATCH] tccgen: an __int128 constant whose low word has bit 63 set is
+ no power of two: x * C, x / C and x % C by such a constant (2^128 - 2^63 and
+ the like) were turned into shifts and masks by 2^63, a wrong product,
+ quotient and remainder; and a conversion of an __int128 constant to or from
+ floating point is refused like the run-time one (an unsigned constant at or
+ above 2^127 has no exact 64-bit form)
+
+---
+ tccgen.c | 19 ++++++++++++-------
+ 1 file changed, 12 insertions(+), 7 deletions(-)
+
+diff --git a/tccgen.c b/tccgen.c
+index e63ec74..8a8a84a 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -3049,8 +3049,11 @@ static void gen_opic(int op)
+             /* filter out NOP operations like x*1, x-0, x&-1... */
+             vtop--;
+         } else if (c2 && (op == '*' || op == TOK_PDIV || op == TOK_UDIV || op == TOK_UMOD)) {
+-            /* try to use shifts instead of muls or divs */
+-            if (l2 > 0 && (l2 & (l2 - 1)) == 0) {
++            /* try to use shifts instead of muls or divs (not by an
++               __int128 constant with bit 63 set: it is 2^128 - 2^63
++               and the like, fold_int128()) */
++            if (l2 > 0 && (l2 & (l2 - 1)) == 0
++                && !(t2 == VT_QLONG && l2 >> 63)) {
+                 int n = -1;
+                 if (op == TOK_UMOD) {
+                     vtop->c.i = l2 - 1;
+@@ -4040,6 +4043,12 @@ error:
+ 
+         if (df && !sf && !is_integer_btype(sbt_bt))
+             goto error;
++#ifdef TCC_HAS_INT128
++        /* constants too: an unsigned one at or above 2^127 has no exact
++           64-bit form for the conversion below */
++        if ((sf || df) && (sbt_bt == VT_QLONG || dbt_bt == VT_QLONG))
++            tcc_error("unsupported: conversion between __int128 and floating point");
++#endif
+         c = (vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST;
+ #ifdef TCC_HAS_INT128
+         if (c && dbt_bt == VT_QLONG && !sf
+@@ -4061,7 +4070,7 @@ error:
+                 vtop->c.ld = vtop->c.d;
+ 
+             if (df) {
+-                if (sbt_bt == VT_LLONG || sbt_bt == VT_QLONG) {
++                if (sbt_bt == VT_LLONG) {
+                     if ((sbt & VT_UNSIGNED) || !(vtop->c.i >> 63))
+                         vtop->c.ld = vtop->c.i;
+                     else
+@@ -4133,10 +4142,6 @@ error:
+         }
+ 
+         if (sf || df) {
+-#ifdef TCC_HAS_INT128
+-            if (sbt_bt == VT_QLONG || dbt_bt == VT_QLONG)
+-                tcc_error("unsupported: conversion between __int128 and floating point");
+-#endif
+             if (sf && df) {
+                 /* convert from fp to fp */
+                 gen_cvt_ftof(dbt);

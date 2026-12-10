@@ -4495,3 +4495,18 @@ instead of its position (a dropped patch shifted every category after it).
     satisfied); `make test` ALL TESTS PASSED; the i386 runs of the x86 asm tests pass. Not
     re-checked: busybox's comba multiply in a full guest build (4-byte inputs, the path fix 92
     was made for, is unchanged).
+
+187. 2026-12-10, COMMITTED (patches/tinycc/bugfixes/0239, test 0240 = tests2/221_int128_const_pow2),
+    `tccgen.c` (gen_opic(), gen_cast()). Correction of fix 125 (`__int128`), found in its
+    upstream rework (batch31). Problem: an `__int128` constant is held as its sign-extended low
+    word, so one whose low word is 0x8000000000000000 stands for -2^63 (signed) or
+    2^128 - 2^63 (unsigned), but gen_opic()'s "shifts instead of muls or divs" took it for the
+    power of two 2^63: `x * (__int128)INT64_MIN` gave `0000000000000001 8000000000000000` for
+    x = 3 (gcc: `fffffffffffffffe 8000000000000000`), and the unsigned / and % by it a shift and
+    a mask. Also the constant path of gen_cast() converted an unsigned `__int128` constant at or
+    above 2^127 to floating point as its 64-bit word (run-time conversions were already
+    refused). Fix: the shortcut is not taken for an `__int128` constant with bit 63 set, and a
+    conversion between `__int128` and floating point is refused for constants too, before the
+    constant case. Verification: test 221 (4 of its 5 lines wrong without the fix, the
+    expected output is gcc's); `make test` ALL TESTS PASSED (167_int128 included). Not
+    re-checked: a kernel build (no kernel code multiplies by such a constant that we know of).
