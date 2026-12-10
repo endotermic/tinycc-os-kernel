@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 15:21:12 +0200
+Subject: [PATCH] i386-asm: an "m" input without a register for its address is
+ copied to the stack with vstore(): the word-by-word copy of fix 92 refused
+ floats and read the second word of an 8-byte input from the wrong stack slot
+ (the pointer's, VT_LLOCAL), a wrong high word on i386
+
+---
+ i386-asm.c | 47 ++++++++++++++++++++---------------------------
+ 1 file changed, 20 insertions(+), 27 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 538fe73..1bae8a3 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -2619,10 +2619,9 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
+                        for an input; busybox's i386 comba multiply has
+                        three register outputs, two clobbers and two "m"
+                        inputs reached through pointers: eight registers
+-                       would be needed).  asm_gen_code() does the copy. */
++                       would be needed). */
+                     if (j >= nb_outputs && !op->is_rw
+-                        && (op->vt->type.t & VT_BTYPE) != VT_STRUCT
+-                        && !is_float(op->vt->type.t)) {
++                        && (op->vt->type.t & VT_BTYPE) != VT_STRUCT) {
+                         op->is_memory = 2;
+                         break;
+                     }
+@@ -2648,32 +2647,26 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
+         }
+     }
+ 
+-    /* "m" inputs that got no register for their address (above): copy the
+-       value to a stack temporary, which becomes the operand, before the
+-       operand text is substituted.  Every register is free here (the
+-       asm statement starts with save_regs(0)); %eax is the scratch. */
++    /* "m" inputs that got no register for their address (above): the
++       value is copied to the stack, which is the operand.  All registers
++       are free (save_regs(0) before the asm). */
+     for(i = nb_outputs; i < nb_operands; i++) {
++        CType type;
++        int size, align;
+         op = &operands[i];
+-        if (op->is_memory == 2) {
+-            SValue sv, dst;
+-            int size, align, w;
+-            size = type_size(&op->vt->type, &align);
+-            loc = (loc - size) & -4;
+-            for (w = 0; w < size; w += 4) {
+-                sv = *op->vt;
+-                sv.c.i += w;
+-                if (size > 4)
+-                    sv.type.t = VT_INT;
+-                load(TREG_XAX, &sv);
+-                dst = sv;
+-                dst.r = VT_LOCAL | VT_LVAL;
+-                dst.c.i = loc + w;
+-                store(TREG_XAX, &dst);
+-            }
+-            op->vt->r = VT_LOCAL | VT_LVAL;
+-            op->vt->c.i = loc;
+-            op->is_memory = 0;
+-        }
++        if (op->is_memory != 2)
++            continue;
++        type = op->vt->type;
++        type.t &= ~VT_CONSTANT;
++        size = type_size(&type, &align);
++        loc = (loc - size) & -align;
++        vset(&type, VT_LOCAL | VT_LVAL, loc);
++        vpushv(op->vt);
++        vstore();
++        vpop();
++        op->vt->r = VT_LOCAL | VT_LVAL;
++        op->vt->c.i = loc;
++        op->is_memory = 0;
+     }
+ 
+     /* compute out_reg. It is used to store outputs registers to memory

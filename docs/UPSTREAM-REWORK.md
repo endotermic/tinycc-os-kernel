@@ -2,7 +2,7 @@
 
 Plan written 2026-12-07 after Michael Matz's reply on tinycc-devel (2026-11-25).
 Numbers like 0128 are the current patch numbers in `patches/tinycc/series`
-(232 patches on mob 79ba990, the `base..patched` commits of `src/tinycc`; 234 since fix 184, which is batch26).
+(232 patches on mob 79ba990, the `base..patched` commits of `src/tinycc`; 234 since fix 184, which is batch26; 238 since fixes 185-186 from batch27).
 
 ## 1. The rules
 
@@ -610,8 +610,8 @@ batch27 findings (fix 92, 0063 rest, 0033, 0025+0077+0096):
   asm there). Test 247 (reader on both arches + the i386 jecxz run).
 - **Found, not fixed**: `.long sym` on x86_64 gives R_X86_64_32S where GNU
   as gives R_X86_64_32.
-- Next: the "ask Matz" items and group D; the series still needs the
-  r8-r15 fix and the reworked fix 92 (see above).
+- Next: the "ask Matz" items and group D. The r8-r15 fix and the reworked
+  fix 92 are in the series as fixes 185 and 186 (2026-12-10).
 
 batch26 findings (mob bug found in batch25):
 

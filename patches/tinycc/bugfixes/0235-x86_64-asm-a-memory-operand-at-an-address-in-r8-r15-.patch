@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 15:19:54 +0200
+Subject: [PATCH] x86_64-asm: a memory operand at an address in r8-r15 was
+ "(%mm0)".."(%mm7)": the register name came from the tokens of the first eight
+ registers, and the asm was refused ("register expected")
+
+---
+ i386-asm.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index b563a36..538fe73 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -2792,7 +2792,10 @@ ST_FUNC void subst_asm_operand(CString *add_str,
+         reg = r & VT_VALMASK;
+         if (reg >= VT_CONST)
+             tcc_internal_error("");
+-        cstr_printf(add_str, "(%%%s)", get_tok_str(TOK_ASM_xax + reg, NULL));
++        if (reg >= 8)
++            cstr_printf(add_str, "(%%r%d)", reg);
++        else
++            cstr_printf(add_str, "(%%%s)", get_tok_str(TOK_ASM_xax + reg, NULL));
+     } else {
+         /* register case */
+         reg = r & VT_VALMASK;

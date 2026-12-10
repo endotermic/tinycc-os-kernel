@@ -4475,3 +4475,23 @@ instead of its position (a dropped patch shifted every category after it).
     gcc and run; gdb breaks and prints locals across two units; `make test` ALL TESTS PASSED.
     Also found, not fixed: `tcc -r a.o b.o` writes an .eh_frame GNU ld rejects (also without -g
     and before this fix); the DWARF line table ends at the start of the last function.
+
+185. 2026-12-10, COMMITTED (patches/tinycc/bugfixes/0235, test 0236 = tests2/219_asm_mem_high_reg),
+    `i386-asm.c` (subst_asm_operand()). Found while reworking fix 92 for upstream (batch27). A mob
+    bug (mob 79ba990 has it). Problem: on x86_64 an "m" operand reached through a pointer whose
+    address register was r8-r15 was substituted as "(%mm0)".."(%mm7)": the name came from the
+    tokens of the first eight registers, and the asm was refused ("register expected"). Fix:
+    "(%rN)" for N >= 8. Verification: test 219 (fails without the fix); `make test` ALL TESTS
+    PASSED. Upstream form: batch27 (with %a, which the series prints elsewhere).
+
+186. 2026-12-10, COMMITTED (patches/tinycc/bugfixes/0237, test 0238 = tests2/220_asm_mem_input_copy),
+    `i386-asm.c` (asm_compute_constraints()). Correction of fix 92, found in its upstream rework
+    (batch27). Problem: the word-by-word copy of an "m" input without a register for its address
+    refused float inputs, and for an 8-byte input it added the word offset to the stack slot
+    that holds the pointer (VT_LLOCAL), so the second word was read through the wrong pointer:
+    a wrong high word on i386 (a long long probe gave 2 instead of 0x1234567). Fix: the value is
+    copied with vstore() to a stack temporary of its own type (any scalar size, floats
+    included). Verification: test 220 on x86_64 and i386 (fails without the fix: constraint not
+    satisfied); `make test` ALL TESTS PASSED; the i386 runs of the x86 asm tests pass. Not
+    re-checked: busybox's comba multiply in a full guest build (4-byte inputs, the path fix 92
+    was made for, is unchanged).

@@ -233,3 +233,7 @@ bugfixes/0231-x86_64-gen-a-long-double-argument-passed-on-the-stac.patch
 bugfixes/0232-tests-217_ldouble_call-the-cases-of-the-two-previous.patch
 bugfixes/0233-tccdbg-on-RELA-targets-the-relocated-values-of-.eh_f.patch
 bugfixes/0234-tests-218_rela_debug-the-case-of-the-previous-commit.patch
+bugfixes/0235-x86_64-asm-a-memory-operand-at-an-address-in-r8-r15-.patch
+bugfixes/0236-tests-219_asm_mem_high_reg-the-case-of-the-previous-.patch
+bugfixes/0237-i386-asm-an-m-input-without-a-register-for-its-addre.patch
+bugfixes/0238-tests-220_asm_mem_input_copy-the-case-of-the-previou.patch
