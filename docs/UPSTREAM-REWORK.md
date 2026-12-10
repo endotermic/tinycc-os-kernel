@@ -240,6 +240,17 @@ From mob's own code and commits:
    same form as what is sent (removes about 100 commits).
 5. **Track status** in a table here (patch, upstream branch, sent date, mail
    thread, result).
+6. **Replace the series after the last batch** (user, 2026-12-10). Until then
+   `patches/tinycc/` stays as it is, with only ports of the bugs the rework
+   finds. When every patch of the series has been reworked: the stacked
+   batch commits (upstream/batch1..N) become the `patched` branch of
+   `src/tinycc` and are exported as the new `patches/tinycc/series` (one
+   commit per fix or feature, its test inside, no test-only commits or
+   corrections), the stale files go, and the whole system is verified again
+   before the commit: kernel build and boot on x86_64 and i386, self-hosting,
+   devices-test, the userland steps. The reworked patches do not always
+   behave as the old ones (redesigns, GNU as errors such as a macro
+   redefinition), so the userland may need fixes then.
 
 ## 6. Questions for the reply to Matz
 
