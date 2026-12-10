@@ -30,7 +30,7 @@ Every patch sent upstream must meet all four:
 | Commits with a `Co-Authored-By:` line | 5 (0053, 0054, 0057, 0066, 0067), remove |
 | Commits referring to "Fix N of the tinycc-os-kernel project" | many, remove |
 | Subjects over 72 characters (one-sentence subjects, 0136 onwards) | most of 0136-0231 |
-| Stale files in `patches/tinycc/*/` that `series` does not list | 74, delete |
+| Stale files in `patches/tinycc/*/` that `series` does not list | 74, deleted 2026-12-10 |
 
 Comments: 14% of the added C lines are comments (upstream tccgen.c has 11%), so
 the problem is less the amount than the kind: comments that tell the story of
