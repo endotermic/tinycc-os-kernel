@@ -402,6 +402,14 @@ without the fix).
 | batch23 | 0119 part | x86-asm: the AVX and AVX2 instructions without an SSE form | 239, 240 | 2026-12-10 ok | no |
 | batch23 | 0119 part | x86-asm: BMI1 and BMI2 | 239, 240 | 2026-12-10 ok | no |
 | batch23 | 0218 part | x86-asm: the EVEX prefix, for some of AVX-512VL | 239, 240 | 2026-12-10 ok | no |
+| batch24 | new (mob bug) | x86_64-asm: an immediate a 64-bit operation would not sign-extend | 240 | 2026-12-10 ok | no |
+| batch24 | new | x86-asm: $0xffffff80 as an 8-bit immediate of a 32-bit operation | 159, 232 | 2026-12-10 ok | no |
+| batch24 | new (mob bug) | x86_64-asm: bswap of a 64-bit register | 159 | 2026-12-10 ok | no |
+| batch24 | new | x86-asm: GFNI | 238, 239 | 2026-12-10 ok | no |
+| batch24 | 0218 part, redesigned | x86-asm: the EVEX forms of the VEX instructions | 239, 240 | 2026-12-10 ok | no |
+| batch24 | 0218 part | x86-asm: the AVX-512 mask registers and their instructions | 239, 240 | 2026-12-10 ok | no |
+| batch24 | 0218 part | x86-asm: EVEX masking, {%kN} and {z} | 239, 240 | 2026-12-10 ok | no |
+| batch24 | 0218 part | x86-asm: the AVX-512 instructions without a VEX form | 239, 240 | 2026-12-10 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -551,6 +559,38 @@ batch8 findings (first batch from group B):
   form on top of something else in the series. Bytes compared with GNU as on
   i386 (GNU as rejects a bare `es` in 64-bit mode).
 
+batch24 findings (group C, AVX-512):
+
+- **batch24 is based on batch23.** upstream-check.sh: all eight ok. Merge
+  with batch2+3 (same two conflicts): `make test`, the i386 runs of 99 and
+  229-239 and m16test pass (2026-12-10).
+- **Target**: the AVX-512 files of Linux (lib/crypto/x86 aes-ctr, aes-xts,
+  chacha-avx512vl; arch/x86/crypto aes-gcm-vaes-avx512, aria-gfni-avx512).
+  Upstream tcc has no .macro, so the check takes the 2248 distinct
+  instructions of GNU as' disassembly (scratchpad k512/, pp.sh preprocesses
+  with the i386 kernel build's generated headers): all the same as GNU as.
+  chacha-avx512vl (no macros) assembles whole: every non-jump instruction
+  the same; forward jumps to local labels stay relocations and `.balign
+  4,0x90` pads with nops (other groups), `.type sym STT_FUNC` without a
+  comma is refused (other group).
+- **Mob bugs**: `add $0xffffff80,%rax` and `push $0xffffff80` in 64-bit code
+  were assembled as -128 (wrong code; now "operand out of range" as GNU as
+  refuses them); `bswap %r10` refused. Also `$0xffffff80`/`$0xff80` now take
+  the 8-bit form of 32/16-bit operations as GNU as.
+- **EVEX flags** from GNU as (scratchpad evprobe.py): OPC_EN1..16 (constant
+  disp8 scale), OPC_ENV/ENV2/ENV4/ENV8 (vector length / 1,2,4,8), the U
+  variants (no masking), OPC_EVEXW1; OPC_EVEX on an SSE entry is a form only
+  EVEX has, tried for EVEX operands or when nothing else fits (vpsllw
+  $1,(%rax),%xmm1; vmovq from memory 66 0f 6e as GNU as). The half-vector
+  OPC_XMMRM source is ymm for zmm (vpmovzxbw), else xmm. instr_type is full:
+  bits 26-29 scale, 30 EVEX.W, 31 OPC_VEXL1.
+- **Comparisons**: 5454 (64-bit) and 1611 (32-bit) EVEX forms, 185+178 mask
+  and AVX-512-only forms, masks, all the same; 3073 invalid forms refused
+  by both.
+- Not done: embedded broadcast {1toN}, rounding {rn-sae}, vpcmp aliases
+  (vpcmpltuq), vpclmul aliases (vpclmulhqlqdq), the rest of AVX-512.
+- Next in group C: 0193, then group D.
+
 batch23 findings (group C, VEX and EVEX):
 
 - **batch23 is based on batch22.** upstream-check.sh: all eight ok. Merge
@@ -576,8 +616,7 @@ batch23 findings (group C, VEX and EVEX):
 - Not fixed: an OPT_EA-only template also matches 8-bit registers
   (OPT_REG8 == 0), older than batch23; movhps with a register becomes
   movlhps. vpblendvb, masks, broadcasts, %zmm and %k are not done.
-- Next in group C: AVX-512 proper (rest of 0218: zmm, k, masking), then
-  0193.
+- Next in group C: see batch24 findings.
 
 batch22 findings (group C, the merged assembler table):
 
