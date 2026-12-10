@@ -424,6 +424,12 @@ without the fix).
 | batch25 | new (mob bug) | x86-asm: jcxz and jrcxz, and jecxz in 16-bit code | 159, 232, 233 | 2026-12-10 ok | no |
 | batch25 | 0193, redesigned | x86-asm: the string instructions with their operands written out | 159, 232, 233 | 2026-12-10 ok | no |
 | batch26 | new (mob bug) | tccdbg: the addend of the debug and .eh_frame relocations on RELA targets | 242 | 2026-12-10 ok | no |
+| batch27 | new (mob bug) | x86_64-asm: a memory operand at an address in r8-r15 | 243 | 2026-12-10 ok | no |
+| batch27 | fix 92 (0072 part) | x86-asm: "m" inputs without a register for their address | 244 | 2026-12-10 ok | no |
+| batch27 | 0063 part | tcc: -E with -MD writes the dependency file | 245 | 2026-12-10 ok | no |
+| batch27 | 0063 part | x86-asm: register aliases | 159, 232 | 2026-12-10 ok | no |
+| batch27 | 0033 | tccgen: global register variables on x86 | 246 | 2026-12-10 ok | no |
+| batch27 | 0025+0077+0096 | tccelf: relocations against local labels use the section symbol | 247 | 2026-12-10 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -573,6 +579,40 @@ batch8 findings (first batch from group B):
   form on top of something else in the series. Bytes compared with GNU as on
   i386 (GNU as rejects a bare `es` in 64-bit mode).
 
+batch27 findings (fix 92, 0063 rest, 0033, 0025+0077+0096):
+
+- **batch27 is based on batch26.** upstream-check.sh: all six ok. Merge
+  with batch2+3 (same two conflicts): `make test`, the i386 runs of 99,
+  178, 189, 229-239, 241, 244, 246, 247 and m16test pass (2026-12-10).
+- **Mob bug found with fix 92**: on x86_64 an "m" operand reached through
+  a pointer whose address register is r8-r15 was substituted as
+  "(%mm0)".."(%mm7)" (the names came from the first eight register
+  tokens; %a too). Test 243. The series has it too.
+- Fix 92 reworked: the value of an "m" input without a register for its
+  address is copied with vstore() (any scalar size, floats included)
+  instead of word loads. The series' version refuses float inputs and
+  reads the second word of an 8-byte input from the wrong stack slot
+  (i386: wrong high word; checked with a long long probe).
+- -E -MD: target file.o (or -MT), file named after -o or the source, as
+  gcc. Test 245.
+- Register aliases: a table of { name, register } in tccasm.c, freed in
+  tccgen_finish(); set_symbol() takes "X = %reg" and "X = alias" on x86
+  only (riscv uses % for %hi()), a plain value clears the alias. Cases in
+  159 and 232 match GNU as.
+- Global register variables: x86 only (store() needs the hardware
+  register number), integer and pointer types; SymAttr's last spare bit
+  becomes regvar, set only on such globals. Test 246 (two units, -run).
+- 0025+0077+0096 as one commit in tccelf_end_file(): relocations against
+  ".L*" and "L..*" labels go to the section symbol (an existing one is
+  reused) with the offset in the addend (in place on i386), the labels
+  are dropped; on i386 a label with an 8/16-bit relocation keeps its
+  symbol. No per-statement fixup is needed upstream (no multi-pass inline
+  asm there). Test 247 (reader on both arches + the i386 jecxz run).
+- **Found, not fixed**: `.long sym` on x86_64 gives R_X86_64_32S where GNU
+  as gives R_X86_64_32.
+- Next: the "ask Matz" items and group D; the series still needs the
+  r8-r15 fix and the reworked fix 92 (see above).
+
 batch26 findings (mob bug found in batch25):
 
 - **batch26 is based on batch25**, one commit; the tccdbg.c part applies to
@@ -626,10 +666,6 @@ batch25 findings (groups B and C leftovers, 0193):
   refuse to link it (".eh_frame_hdr refers to overlapping FDEs"); with -g
   the debug addresses are wrong too. Reproduced on mob 79ba990 and on the
   series' tcc.
-- Next: batch27 (batch26 became the RELA fix) = fix 92, 0063 rest (register aliases `X0 = %xmm4`, -E
-  -MD), 0033 (global register variables), 0025/0077/0096 (relocations to
-  local labels, objtool) if still needed; then the "ask Matz" items and
-  group D.
 
 batch24 findings (group C, AVX-512):
 
