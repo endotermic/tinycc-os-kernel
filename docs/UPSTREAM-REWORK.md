@@ -190,7 +190,7 @@ column below says what to look at while doing it, not that it stays local.
 | 0031, 0034, 0035, 0036, 0040, 0041, 0042, 0143 | gcc -O2 dead-code behaviour the kernel relies on | done as batch38 (2026-12-11), eight commits; 0042 not needed on mob (gen_opic folds `x & 0`, `x * 0`); see "batch38 findings" |
 | 0056, 0117, 0151, 0073b, 0074a, 0122 | inline memcpy/division/u64-double/shifts, string index fold | done as batch41 (2026-12-11), nine commits; see "batch41 findings" |
 | 0128 | Matz: work-around; save_regs must not need to save lvalues | done as batch42 (2026-12-11): the root cause is save_lvalues() copying every lvalue on the value stack; now only the value leaving the scope, see "batch42 findings" |
-| 0061, 0066 | m16-check.sh needs a kernel build tree and GCC | keep local; move its cases into asmtest.S / tests2 for upstream |
+| 0061, 0066 | m16-check.sh needs a kernel build tree and GCC | done as batch43 (2026-12-11): its failing cases became four fixes with tests (237, pp/27); the script stays local; see "batch43 findings" |
 
 ### E. Dropped
 
@@ -540,6 +540,10 @@ without the fix).
 | batch41 | 0117 | tccgen: inline a static function of one return statement given a constant | new 315_inline_one_return | 2026-12-11 ok | no |
 | batch41 | 0117 | tccgen: drop a statement expression without an effect | new 316_dead_stmt_expr | 2026-12-11 ok | no |
 | batch42 | 0128 | tccgen: a cleanup saves only the value that leaves its scope | new 317_cleanup_value | 2026-12-11 ok | no |
+| batch43 | new (mob bug) | x86_64-asm: callq of a register has no REX.W prefix | 237 | 2026-12-11 ok | no |
+| batch43 | 0059 part (lost in batch20/22) | x86_64-asm: cltq, cdqe, cqo and jmpq | 237 | 2026-12-11 ok | no |
+| batch43 | 0059 part (lost in batch20/22) | x86-asm: addr32 and data32, and the size prefixes of an instruction | 237 | 2026-12-11 ok | no |
+| batch43 | 0055 part, 0088 (lost) | tccpp: the type macros of tccdefs.h in assembler files too | new pp/27 | 2026-12-11 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -856,6 +860,43 @@ batch34 findings (the bug batch):
   patches/tinycc after the last batch (user, 2026-12-10: from now on
   the mob bugs fixed in the batches are not ported to the series).
 
+batch43 findings (group D, 0061/0066):
+
+- **batch43 is based on batch42**, four commits. upstream-check.sh
+  with I386CC: all ok; each builds with `--config-bcheck=no`. Merged
+  with batch2 and batch3: `make test` ALL TESTS PASSED, 167, 237 and
+  294-317 pass with i386 (313 x86_64 only). `i386self.sh`: test3
+  passes; 148 and 240 fail as before. i386 kernel probe: **196 of 196**
+  compile (irqflags.S now too); extra undefined symbols as batch41.
+  Exported to out/upstream/batch43 with mail.txt.
+- m16-check.sh's parts: `asm` (450 snippets vs GNU as, in .code16gcc,
+  .code16, .code32 and .code64, both compilers) found the failures:
+  addr32 unknown, cltq/jmpq unknown; after batch43 all 450 identical.
+  `regparm` (gcc <-> tcc -mregparm=3 calls) passes in all three
+  combinations, test 230 covers it. `codegen`, `files` and `link` need
+  a gcc-built kernel tree, which no longer exists here; not run. The
+  script and the snippet lists stay local (not for upstream).
+- **The rework had lost parts of the series**: 0059's cltq, cdqe,
+  jmpq, addr32 and data32 (batch20/22 merged the tables without them)
+  and 0055's/0088's `.S` predefines (0088 was in no plan row). Found
+  only by these checks; before patches/tinycc is replaced, the
+  series' features should be compared with the batches (the kernel,
+  GRUB and userland builds), as more may be missing.
+- Commit 1 is a mob bug (callq *%reg got REX.W). Commit 3 goes beyond
+  the series (whose pending_addr toggled the size): GNU as's rules
+  for each mode were measured, including the errors ("redundant
+  prefix"), the moffs form and R_X86_64_32 with addr32 in 64-bit code,
+  rel16 for data16 jumps, and the default size of push/jmp/call/lret.
+  Inputs GNU as refuses and tcc accepts: a lone data32/addr16 in
+  .code64 (emitted as bytes), `data32 addr32` in that order.
+- Commit 4 reads tccdefs.h for assembler files too and skips its C
+  part (the existing `#ifndef __TCC_PP__` block) there, rather than
+  the series' separate list of macros. gcc also defines __STDC__ for
+  assembler files; tcc still does not (unchanged).
+- Next in group D: none left. Then the reworked batches replace
+  patches/tinycc and the kernel build is verified. Next free tests2
+  number: 318; pp: 28.
+
 batch42 findings (group D, 0128):
 
 - **batch42 is based on batch41**, one commit. upstream-check.sh with
@@ -879,9 +920,7 @@ batch42 findings (group D, 0128):
   (removed). 0128's kprop hunk (`if (0) { efault: ... }` reached by
   an asm goto) is not needed: batch39 forgets at labels in statements;
   a get_user_inline()-shaped probe prints what gcc -O2 prints.
-- Next in group D: 0061/0066 (m16-check.sh cases into asmtest.S /
-  tests2); then the reworked batches replace patches/tinycc and the
-  kernel build is verified. Next free tests2 number: 318.
+- Next in group D: 0061/0066 (batch43). Next free tests2 number: 318.
 
 batch41 findings (group D, the inline helpers: 0056, 0117, 0151, 0073b, 0074a, 0122):
 
