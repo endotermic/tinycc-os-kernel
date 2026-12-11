@@ -189,7 +189,7 @@ column below says what to look at while doing it, not that it stays local.
 | 0113, 0115, 0127, 0130, 0155, 0157, 0230, 0149 | constant propagation and inliner: Matz "meeh" | constant propagation (0113, 0127, 0130, 0149) done as batch39 (2026-12-11), three commits, see "batch39 findings"; the inliner (0115, 0155, 0157, 0230) done as batch40 (2026-12-11), eleven commits, see "batch40 findings" |
 | 0031, 0034, 0035, 0036, 0040, 0041, 0042, 0143 | gcc -O2 dead-code behaviour the kernel relies on | done as batch38 (2026-12-11), eight commits; 0042 not needed on mob (gen_opic folds `x & 0`, `x * 0`); see "batch38 findings" |
 | 0056, 0117, 0151, 0073b, 0074a, 0122 | inline memcpy/division/u64-double/shifts, string index fold | done as batch41 (2026-12-11), nine commits; see "batch41 findings" |
-| 0128 | Matz: work-around; save_regs must not need to save lvalues | find the root cause in mob first, then send a new fix with test 169 |
+| 0128 | Matz: work-around; save_regs must not need to save lvalues | done as batch42 (2026-12-11): the root cause is save_lvalues() copying every lvalue on the value stack; now only the value leaving the scope, see "batch42 findings" |
 | 0061, 0066 | m16-check.sh needs a kernel build tree and GCC | keep local; move its cases into asmtest.S / tests2 for upstream |
 
 ### E. Dropped
@@ -539,6 +539,7 @@ without the fix).
 | batch41 | 0122 | tccgen: a char of a string literal at a constant index is a constant | new 314_string_index | 2026-12-11 ok | no |
 | batch41 | 0117 | tccgen: inline a static function of one return statement given a constant | new 315_inline_one_return | 2026-12-11 ok | no |
 | batch41 | 0117 | tccgen: drop a statement expression without an effect | new 316_dead_stmt_expr | 2026-12-11 ok | no |
+| batch42 | 0128 | tccgen: a cleanup saves only the value that leaves its scope | new 317_cleanup_value | 2026-12-11 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -854,6 +855,33 @@ batch34 findings (the bug batch):
 - No series change; nothing ported: the reworked batches replace
   patches/tinycc after the last batch (user, 2026-12-10: from now on
   the mob bugs fixed in the batches are not ported to the series).
+
+batch42 findings (group D, 0128):
+
+- **batch42 is based on batch41**, one commit. upstream-check.sh with
+  I386CC: ok; builds with `--config-bcheck=no`. Merged with batch2 and
+  batch3: `make test` ALL TESTS PASSED, 167 and 294-317 pass with i386
+  (313 x86_64 only); the conflicts are batch40's. `i386self.sh`: test3
+  passes; 148 and 240 fail as before. i386 kernel probe as for
+  batch41. Exported to out/upstream/batch42 with mail.txt.
+- Root cause: save_lvalues() (grischka, 9670d102, "save any lvalues
+  from return expressions") copied every symbol lvalue on the value
+  stack before each cleanup call, so an assignment's destination
+  below a statement expression became a temporary (r and `+=` left
+  unchanged). A second bug of the same code, not in 0128: with a
+  forward goto out of the scope, block_cleanup() emits the goto
+  path's cleanups first, the copy was made there only, and the
+  normal path read an unwritten temporary (mob prints garbage).
+- Fix: save_lvalue() copies vtop only, called by prev_scope() for a
+  statement expression before block_cleanup() and by return when
+  cleanups run; try_call_scope_cleanup() no longer calls it. 0128's
+  asg_dst list is not needed, and neither is batch40's cur_inl->vbase
+  (removed). 0128's kprop hunk (`if (0) { efault: ... }` reached by
+  an asm goto) is not needed: batch39 forgets at labels in statements;
+  a get_user_inline()-shaped probe prints what gcc -O2 prints.
+- Next in group D: 0061/0066 (m16-check.sh cases into asmtest.S /
+  tests2); then the reworked batches replace patches/tinycc and the
+  kernel build is verified. Next free tests2 number: 318.
 
 batch41 findings (group D, the inline helpers: 0056, 0117, 0151, 0073b, 0074a, 0122):
 
