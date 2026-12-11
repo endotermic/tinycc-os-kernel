@@ -544,6 +544,9 @@ without the fix).
 | batch43 | 0059 part (lost in batch20/22) | x86_64-asm: cltq, cdqe, cqo and jmpq | 237 | 2026-12-11 ok | no |
 | batch43 | 0059 part (lost in batch20/22) | x86-asm: addr32 and data32, and the size prefixes of an instruction | 237 | 2026-12-11 ok | no |
 | batch43 | 0055 part, 0088 (lost) | tccpp: the type macros of tccdefs.h in assembler files too | new pp/27 | 2026-12-11 ok | no |
+| batch44 | new (mob bug; 0113 part) | tccpp: a #pragma pack in a function compiled later | new 318_pragma_pack_later | 2026-12-11 ok | no |
+| batch44 | new (mob bug) | tcctools: no dependency on stdin | 245 | 2026-12-11 ok | no |
+| batch44 | 0065 part (lost) | x86-asm: a displacement in parentheses keeps its PC-relative form | new 319_asm_paren_disp | 2026-12-11 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -859,6 +862,58 @@ batch34 findings (the bug batch):
 - No series change; nothing ported: the reworked batches replace
   patches/tinycc after the last batch (user, 2026-12-10: from now on
   the mob bugs fixed in the batches are not ported to the series).
+
+batch44 findings, and patches/tinycc replaced (2026-12-11):
+
+- **The reworked batches are patches/tinycc now**: 269 patches (53+1
+  bugfixes, 150 compatibility, 65 features; each commit takes the
+  category of the old patch it came from, the new mob fixes are
+  bugfixes). The linear series is upstream/batch44 followed by the
+  commits of batch2 and batch3, cherry-picked with the merge test's
+  resolutions (branch `reworked` of src/tinycc; same tree as the merge
+  test). The old series stays as branch `patched-series` and in git
+  history.
+- **The old series' own tests** (217 in tests2, its pp and asm tests)
+  run with the batches: 9 failures, none lost work except one: 163's
+  `#pragma pack` in a static function, broken by batch38 (all unused
+  statics are now saved as tokens; inline ones were already wrong in
+  mob) -> batch44 commit 1. The others: 159 (the batches give gcc's
+  `.o` target for `-E -MD`, the old expect was wrong), 160 (the batches
+  write the `.ascii` lines in the `-S` output itself, which Kbuild reads),
+  165/170 (dead references that only the old, larger const-prop and
+  dead-code passes removed; gcc -O0 keeps them too), 166 (string index in
+  an enumerator/array size/_Static_assert, which gcc rejects as well),
+  196/206 (the `_MAX__`/`_WIDTH__`/`__WCHAR_MAX__` macros, cut on
+  purpose in batch10/11; the kernel's only user, lib/math/div64.c's
+  `__LONG_WIDTH__`, then takes its 16-bit-per-step path, correct but
+  slower), 197 (`lea %ss:4(%eax)` keeps its prefix, as GNU as does).
+- **The system build found five more**, in this order: the kernel's
+  checksyscalls (`-E -x c - -Wp,-MMD`) listed stdin as a dependency
+  (mob bug, batch44 commit 2); xe_module.c's MODULE_INFO static_assert
+  (batch14's `__builtin_strlen` counted `"a" "" "b"` as 1:
+  `cstr_cat()` takes length 0 as "up to the NUL"); nouveau's
+  PUSH_ASSERT (batch39: `__builtin_constant_p(!(k & 2))` of a known k
+  was 1 in a constant expression); the decompressor's `-pie` link
+  (`(sym - label)(%reg)` lost its PC-relative flag: a mob bug the old
+  series fixed in 0065, whose other parts batch35 covered; batch44
+  commit 3). The two rework bugs are fixed in their own commits (a
+  rebase with `--update-refs` from base; batch40's ref had to be moved
+  by hand, the rebase left it on the old chain); 216 and 294 got a case
+  each (294's in its own function with an enumerator: glibc's
+  sys/cdefs.h redefines `_Static_assert`, which hid the bug).
+- **Checks**: upstream-check.sh with I386CC ok for batch44 and for the
+  rebased batch14 and batch39; each batch44 commit builds with
+  `--config-bcheck=no`; 216, 294, 318, 319 pass with i386; the linear
+  series passes `make test`. With the 269 patches, from clean trees
+  (BUILD=build/rework, OUT=out/rework): x86_64 and i386 built
+  completely (kernel, userland, X, browsers, ISOs);
+  `scripts/devices-test.sh` 18 of 18 on both; the x86_64 self-hosting
+  loop (AUTO=all: the guest rebuilt tcc and tld, then the kernel with
+  them, 6092 tcc invocations in 13 min 54 s; generation 2 boots).
+  Not run: the i386 self-hosting loop and the graphical session.
+- Exported: out/upstream/batch44 with mail.txt; batch14-43 re-exported
+  (new hashes; content changed only in batch14 and batch39). Next free
+  tests2 number: 320; pp: 28.
 
 batch43 findings (group D, 0061/0066):
 

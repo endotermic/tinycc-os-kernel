@@ -6,6 +6,11 @@ the original checkouts (`/home/nika/Documents/tinycc` at mob e23dabed and
 `/home/nika/Documents/linux` at f47d2236); the patch series in `../patches/` was split from
 that work, so one patch may hold several entries and one entry may span two patches.
 
+Since 2026-12-11 `patches/tinycc/` holds the series reworked for upstream (269 patches, one
+fix per patch with its test). The patch numbers below are those of the old series (240
+patches, in the git history before that date); `docs/UPSTREAM-REWORK.md` gives, for each
+reworked commit, the old patch it came from. Fixes 188 and later name their reworked commit.
+
 ## Fix number to patch
 
 | Fix | Patch | Fix | Patch | Fix | Patch |
@@ -4510,3 +4515,50 @@ instead of its position (a dropped patch shifted every category after it).
     constant case. Verification: test 221 (4 of its 5 lines wrong without the fix, the
     expected output is gcc's); `make test` ALL TESTS PASSED (167_int128 included). Not
     re-checked: a kernel build (no kernel code multiplies by such a constant that we know of).
+
+## Replacing the series with the reworked one (2026-12-11)
+
+The reworked batches (`upstream/batch1` to `batch44` of `src/tinycc`, `docs/UPSTREAM-REWORK.md`)
+became `patches/tinycc/` (269 patches). Running the old series' tests on them and then building
+the whole system with them found these; fixes 188-190 are mob bugs, now batch44.
+
+188. 2026-12-11, COMMITTED (batch44 "tccpp: a #pragma pack in a function compiled later", test
+    318_pragma_pack_later), `tcc.h`, `tccpp.c` (tok_str_add_tok(), next1(), begin_macro(),
+    end_macro()). Problem: the body of an inline function, and since the rework of fix 119
+    (batch38) that of every unused static function, is saved as tokens and compiled later; a
+    `#pragma pack` inside or around it acted when it was saved, so a struct declared in the
+    body got the packing in force at the end of the file (`8 8 8` for 8, 5, 8; old series
+    test 163_const_prop "pack"). The old series (0113) kept the directives in the saved tokens
+    and fixed only the inside case. Fix: the saved tokens carry the pack value as they carry the
+    line number (TOK_PACK next to TOK_LINENUM), and end_macro() restores the value when a saved
+    string changed it (not unconditionally: a `_Pragma("pack(push, 1)")` from a macro moves the
+    pack stack while the macro's string is read). Verification: test 318 (inline body, unused
+    static, always_inline into a function with another pack, `_Pragma` from macros, against
+    gcc's values); fails without the fix.
+189. 2026-12-11, COMMITTED (batch44 "tcctools: no dependency on stdin", a case in
+    245_preprocess_md), `tcctools.c` (gen_makedeps()). Problem: `tcc -c -x c - -MD` wrote
+    `x.o: -`, a file named `-` as a prerequisite; gcc leaves stdin out. With the batches' `-E
+    -MD` (the old series wrote no dependency file for `-E` to stdout) the kernel's
+    checksyscalls.sh (`cc -E -x c - -Wp,-MMD,...`) produced one, and fixdep failed to open `-`.
+    Fix: `-` is not written as a prerequisite; it stays in the list, so `-MP` still skips the
+    source. Verification: 245 (`stdin.o: 245_preprocess_md.h`, as gcc); fails without the fix.
+190. 2026-12-11, COMMITTED (batch44 "x86-asm: a displacement in parentheses keeps its
+    PC-relative form", test 319_asm_paren_disp), `i386-asm.c` (parse_operand()). Problem: `(val -
+    get)(%rcx)`, get a label of the current section, lost the PC-relative flag of the
+    expression because it began with a parenthesis: R_X86_64_32S against val instead of PC32
+    with the offset as addend. The kernel's compressed head_64.S (`leal rva(gdt)(%ebp)`) failed
+    its `-pie` link. The old series had it in 0065, whose other parts the batch35 rework
+    covered. Fix: the whole expression is kept, as without the parenthesis. Verification: 319
+    on x86_64 and i386 (a load through the difference); head_64.o has the old series' bytes and
+    only PC32/PLT32 relocations.
+
+Two bugs of the rework itself (never in the old series) were fixed in their commits:
+batch14's `__builtin_strlen` folding counted `"a" "" "b"` as 1 (cstr_cat() takes a length of 0
+as "up to the NUL"; the kernel's MODULE_INFO static_assert in xe_module.c failed), and batch39's
+known locals made `__builtin_constant_p(!(k & 2))` 1 inside a constant expression, where the
+operand is none (nouveau's PUSH_ASSERT static_assert). Tests: lines in 216_builtin_strlen and
+294_known_locals.
+
+With the 269 patches: x86_64 and i386 built from clean trees (kernel, userland, X, browsers,
+ISOs), `scripts/devices-test.sh` 18 of 18 on both, and the x86_64 self-hosting loop (the guest
+rebuilds tcc and tld, then the kernel with them, 6092 tcc invocations; generation 2 boots).
