@@ -186,7 +186,7 @@ column below says what to look at while doing it, not that it stays local.
 |---|---|---|
 | 0009, 0032 (pass part), 0062a, 0065, 0169, 0171, 0177, 0191, 0201, 0203, 0216 | multi-pass assembler: Matz rejects it | done as batch35 (2026-12-10): no one-pass form gives GNU as's bytes, so passes run only for code with labels defined later; see "batch35 findings" |
 | 0132, 0134, 0195b (codegen part) | code-size relaxation: Matz doubtful | done as batch37 (2026-12-10), split in ten; 0195b went with batch9; tcc.c's i386 code 15% smaller, compile 4% slower; see "batch37 findings" |
-| 0113, 0115, 0127, 0130, 0155, 0157, 0230, 0149 | constant propagation and inliner: Matz "meeh" | constant propagation (0113, 0127, 0130, 0149) done as batch39 (2026-12-11), three commits, see "batch39 findings"; the inliner (0115, 0155, 0157, 0230) is batch40 |
+| 0113, 0115, 0127, 0130, 0155, 0157, 0230, 0149 | constant propagation and inliner: Matz "meeh" | constant propagation (0113, 0127, 0130, 0149) done as batch39 (2026-12-11), three commits, see "batch39 findings"; the inliner (0115, 0155, 0157, 0230) done as batch40 (2026-12-11), eleven commits, see "batch40 findings" |
 | 0031, 0034, 0035, 0036, 0040, 0041, 0042, 0143 | gcc -O2 dead-code behaviour the kernel relies on | done as batch38 (2026-12-11), eight commits; 0042 not needed on mob (gen_opic folds `x & 0`, `x * 0`); see "batch38 findings" |
 | 0056, 0117, 0151, 0073b, 0074a, 0122 | inline memcpy/division/u64-double/shifts, string index fold | ask: freestanding code needs them, but they grow tcc |
 | 0128 | Matz: work-around; save_regs must not need to save lvalues | find the root cause in mob first, then send a new fix with test 169 |
@@ -519,6 +519,17 @@ without the fix).
 | batch39 | 0113, 0149 | tccgen: a local that holds a constant is the constant where it is read | new 294_known_locals | 2026-12-11 ok | no |
 | batch39 | 0113 | tccgen: a loop or a switch forgets only the locals it assigns | new 295_known_loops | 2026-12-11 ok | no |
 | batch39 | 0127, 0130 | tccgen: a label joins the states of the gotos that reach it | new 296_known_labels | 2026-12-11 ok | no |
+| batch40 | 0115 | i386-asm: the constraints I, N, M and e take only constants in their range | new 297_asm_constraint_range | 2026-12-11 ok | no |
+| batch40 | 0115 | i386-asm: a memory operand without register gives the default size | new 298_asm_default_size | 2026-12-11 ok | no |
+| batch40 | 0115 | x86_64-asm: %a of a symbol is relative to %rip | new 299_asm_modifier_a_sym | 2026-12-11 ok | no |
+| batch40 | 0115 | tccasm: an asm output forgets its known value after the inputs | new 300_asm_known_output | 2026-12-11 ok | no |
+| batch40 | 0115 | tccgen: the address of a symbol that is not weak is not null | new 301_sym_not_null | 2026-12-11 ok | no |
+| batch40 | 0115 | tccgen: a local may be known to hold the address of a global | new 302_known_address | 2026-12-11 ok | no |
+| batch40 | 0115, 0230 | tccgen: inline the calls of always_inline functions | new 303_always_inline | 2026-12-11 ok | no |
+| batch40 | 0115 | tccgen: inline a static function given a constant that it tests | new 304_inline_static_const | 2026-12-11 ok | no |
+| batch40 | 0155 | tccgen: inline a small static function with an if of constant condition | new 305_inline_const_if | 2026-12-11 ok | no |
+| batch40 | 0157 | tccgen: an inlined parameter that the body never names gets no store | new 306_inline_unnamed_param | 2026-12-11 ok | no |
+| batch40 | 0115 | tccgen: a loop keeps a local that it assigns only the constant it holds | new 307_known_loop_same | 2026-12-11 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -834,6 +845,51 @@ batch34 findings (the bug batch):
 - No series change; nothing ported: the reworked batches replace
   patches/tinycc after the last batch (user, 2026-12-10: from now on
   the mob bugs fixed in the batches are not ported to the series).
+
+batch40 findings (group D, the inliner: 0115, 0155, 0157, 0230):
+
+- **batch40 is based on batch39**, eleven commits. upstream-check.sh
+  with I386CC (from batch39's third commit on): all ok. Merged with
+  batch2 and batch3: `make test` ALL TESTS PASSED, 167 and 294-307 pass
+  with i386; the conflicts are batch39's (in tccpp.c keep HEAD's
+  `st = arg_expanded(nested_list, s);` without the `add_var:` label that
+  batch3 drops). `i386self.sh`: test3 passes; 148 and 240 fail as
+  before. Exported to out/upstream/batch40 with mail.txt.
+- 0115's 2000+ lines split: commits 1-6 are what an inlined body meets
+  (asm constraint ranges, default suffix, %a rip-relative, asm outputs
+  after inputs, &sym != 0, known addresses), 7 the inliner, 8-10 the
+  static-function rules (0115's tested constant, 0155, 0157), 11 0115's
+  "struct kkill cond" loop rule. 0230 (RC_TYPE for a long double
+  result) is folded into 7.
+- inline_call() replays the kept token string (bodies are no longer
+  freed after gen_inline_functions); the parameters are a scope of
+  their own, so constants become batch39 known locals; the caller's
+  locals and labels are unlinked around the body and relinked; returns
+  join into the result variable's state. Locals' space is given back
+  (inl_loc_min keeps the frame), except with -b. Works with -g (the
+  anonymous result variable is no debug symbol: tccdbg skips
+  v >= SYM_FIRST_ANOM).
+- The static-function heuristics are token scans of the body cached in
+  InlineFunc (cond: parameters tested; named: parameters mentioned;
+  kcond: an if of a constant condition), with limits 1024 (tested
+  constant) and 192 token words (constant if, ignored argument); no
+  inlining of static functions from inside such an inlined body.
+- 0157's case needs commit 10 to inline the stub too: its stub is not
+  always_inline and tests nothing; a stub given an address it never
+  names is inlined, and that argument gets no store.
+- Bug found in batch39, fixed in its third commit (re-exported):
+  known_label() applied the kill bitmask by index after known_and() had
+  compacted the list, so a pending goto past the label could keep the
+  wrong local (a loop that did not end); kills now come before the
+  joins, 296 has the case.
+- Kernel probe: 195 of 196 sampled i386 kernel objects compile with the
+  batch40 tcc (irqflags.S needs a later batch); the only extra
+  undefined symbols are memset/memcpy/__*di3 (the inline helpers, next)
+  and three defined kernel functions.
+- Next in group D: the inline helpers (0056, 0117, 0151, 0073b, 0074a,
+  0122), 0128, and 0061/0066; then the reworked batches replace
+  patches/tinycc and the kernel build is verified. Next free tests2
+  number: 308.
 
 batch39 findings (group D, constant propagation: 0113, 0127, 0130, 0149):
 
