@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 18:42:04 +0200
+Subject: [PATCH] tccdbg: .eh_frame that GNU ld takes after tcc -r
+
+"tcc -r a.o b.o", a.o and b.o from tcc -c, gave an object GNU ld
+refused: "error in r.o(.eh_frame); no .eh_frame_hdr table will be
+created".  Two things put a zero word, which ends .eh_frame, between
+the frames of a.o and those of b.o:
+
+- every unit ended its .eh_frame with the zero terminator;
+- the entries were padded to 4 bytes, so on 64-bit targets a unit's
+  .eh_frame could end 4 bytes short of the section alignment, and the
+  gap was zeros.
+
+As with gcc and GNU as, a unit now has no terminator and pads its
+entries to the address size; the terminator is put once by the final
+link (crtend.o has it with gcc).
+---
+ tccdbg.c                           |  9 +++++++--
+ tccelf.c                           |  3 +++
+ tccgen.c                           |  3 ---
+ tests/tests2/264_eh_frame_r.c      | 18 ++++++++++++++++++
+ tests/tests2/264_eh_frame_r.expect |  2 ++
+ tests/tests2/Makefile              | 10 ++++++++--
+ 6 files changed, 38 insertions(+), 7 deletions(-)
+ create mode 100644 tests/tests2/264_eh_frame_r.c
+ create mode 100644 tests/tests2/264_eh_frame_r.expect
+
+diff --git a/tccdbg.c b/tccdbg.c
+index 0f98384..49aea38 100644
+--- a/tccdbg.c
++++ b/tccdbg.c
+@@ -886,7 +886,9 @@ static void tcc_eh_frame_cie(TCCState *s1)
+     dwarf_uleb128(eh_frame_section, 2); // r2 (sp)
+     dwarf_uleb128(eh_frame_section, 0); // ofs 0
+ #endif
+-    while ((eh_frame_section->data_offset - s1->eh_start) & 3)
++    /* entries padded to the address size, as GNU as: input sections
++       are put one after the other with that alignment */
++    while ((eh_frame_section->data_offset - s1->eh_start) & (PTR_SIZE - 1))
+ 	dwarf_data1(eh_frame_section, DW_CFA_nop);
+     write32le(eh_frame_section->data + s1->eh_start, // length
+ 	      eh_frame_section->data_offset - s1->eh_start - 4);
+@@ -1007,12 +1009,15 @@ static void tcc_debug_frame_end(TCCState *s1, int size)
+     dwarf_data1(eh_frame_section, DW_CFA_def_cfa_offset);
+     dwarf_uleb128(eh_frame_section, 0); // ofs 0
+ #endif
+-    while ((eh_frame_section->data_offset - fde_start) & 3)
++    while ((eh_frame_section->data_offset - fde_start) & (PTR_SIZE - 1))
+ 	dwarf_data1(eh_frame_section, DW_CFA_nop);
+     write32le(eh_frame_section->data + fde_start, // length
+ 	      eh_frame_section->data_offset - fde_start - 4);
+ }
+ 
++/* the zero terminator of the .eh_frame of an executable or a shared
++   library (crtend.o has it with gcc); an object file has none, so
++   that the .eh_frame of objects can be joined (tcc -r, GNU ld) */
+ ST_FUNC void tcc_eh_frame_end(TCCState *s1)
+ {
+     if (!eh_frame_section)
+diff --git a/tccelf.c b/tccelf.c
+index 613ee08..41ea658 100644
+--- a/tccelf.c
++++ b/tccelf.c
+@@ -3123,6 +3123,9 @@ static int elf_output_file(TCCState *s1, const char *filename)
+         /* if linking, also link in runtime libraries (libc, libgcc, etc.) */
+         tcc_add_runtime(s1);
+ 	resolve_common_syms(s1);
++#if TCC_EH_FRAME
++        tcc_eh_frame_end(s1);
++#endif
+ 
+         if (!s1->static_link) {
+             if (file_type & TCC_OUTPUT_EXE) {
+diff --git a/tccgen.c b/tccgen.c
+index 0be711d..7e9c983 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -489,9 +489,6 @@ ST_FUNC int tccgen_compile(TCCState *s1)
+     dynarray_reset(&pending_aliases, &nb_pending_aliases);
+     check_vstack();
+     /* end of translation unit info */
+-#if TCC_EH_FRAME
+-    tcc_eh_frame_end(s1);
+-#endif
+     tcc_debug_end(s1);
+     tcc_tcov_end(s1);
+     return 0;
+diff --git a/tests/tests2/264_eh_frame_r.c b/tests/tests2/264_eh_frame_r.c
+new file mode 100644
+index 0000000..e07b7be
+--- /dev/null
++++ b/tests/tests2/264_eh_frame_r.c
+@@ -0,0 +1,18 @@
++/* "tcc -r" joins the .eh_frame of its objects: GNU ld must take the
++   result (no zero terminator, no padding gap between them) */
++#ifdef UNIT2
++int twice(int x)
++{
++    return x * 2;
++}
++#else
++#include <stdio.h>
++
++int twice(int x);
++
++int main(void)
++{
++    printf("%d\n", twice(21));
++    return 0;
++}
++#endif
+diff --git a/tests/tests2/264_eh_frame_r.expect b/tests/tests2/264_eh_frame_r.expect
+new file mode 100644
+index 0000000..daaac9e
+--- /dev/null
++++ b/tests/tests2/264_eh_frame_r.expect
+@@ -0,0 +1,2 @@
++42
++42
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 8e3c764..ebf2b3b 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -84,7 +84,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 212_builtin_trap.test # fork
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+- SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test # ELF sections
++ SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test # ELF sections
+  SKIP += 257_int128.test # no __int128
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+@@ -98,7 +98,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 148_linker_symbols.test # ELF linker tests
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+- SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test # ELF sections
++ SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test # ELF sections
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+ endif
+ ifeq ($(CONFIG_pie),yes)
+@@ -235,6 +235,12 @@ GEN-ALWAYS =
+ 176_x86_64_reloc8.test: T1 = \
+     $(CC) -c $(basename $(subst 176,176+,$1)).s -o $*+.o && \
+     $(TCC) $1 $*+.o -o $*.exe && ./$*.exe
++264_eh_frame_r.test: T1 = ( \
++    $(TCC) -c $1 -o $*.o && $(TCC) -DUNIT2 -c $1 -o $*-2.o && \
++    $(CC) -DUNIT2 -c $1 -o $*-g.o && \
++    $(TCC) -r $*.o $*-2.o -o $*-r.o && $(CC) $*-r.o -o $*.exe && ./$*.exe && \
++    $(TCC) -r $*.o $*-g.o -o $*-r.o && $(CC) $*-r.o -o $*.exe && ./$*.exe && \
++    rm -f $*.o $*-2.o $*-g.o $*-r.o )
+ 177_section_flags.test: T1 = ( \
+     $(CC) -c $(basename $(subst 177,177+,$1)).s -o $*+.o && \
+     $(TCC) -c $1 -o $*.o && $(TCC) $*+.o $*.o -o $*.exe && ./$*.exe && \

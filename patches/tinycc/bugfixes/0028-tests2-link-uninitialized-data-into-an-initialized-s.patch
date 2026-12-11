@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 13:44:14 +0200
+Subject: [PATCH] tests2: link uninitialized data into an initialized section
+
+An object whose only data in a named section is uninitialized (NOBITS)
+linked after one with initialized data in it (PROGBITS).  The linker
+accepts this already; older versions gave "section type conflict".
+---
+ tests/tests2/188_link_nobits_progbits.c      | 21 ++++++++++++++++++++
+ tests/tests2/188_link_nobits_progbits.expect |  1 +
+ tests/tests2/Makefile                        |  9 +++++++--
+ 3 files changed, 29 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/188_link_nobits_progbits.c
+ create mode 100644 tests/tests2/188_link_nobits_progbits.expect
+
+diff --git a/tests/tests2/188_link_nobits_progbits.c b/tests/tests2/188_link_nobits_progbits.c
+new file mode 100644
+index 0000000..44cf659
+--- /dev/null
++++ b/tests/tests2/188_link_nobits_progbits.c
+@@ -0,0 +1,21 @@
++#include <stdio.h>
++
++/* only uninitialized data of a section (NOBITS here) in an object
++   linked after initialized data of that section (PROGBITS) */
++#if PART == 1
++int first[4] __attribute__((section("tcc_initdata"))) = { 1, 2, 3, 4 };
++int last __attribute__((section("tcc_initdata"))) = 5;
++#else
++extern int first[4], last;
++static int table[16] __attribute__((section("tcc_initdata")));
++
++int main(void)
++{
++    int i, sum = 0;
++    for (i = 0; i < 16; i++)
++        sum += table[i];
++    table[15] = 7;
++    printf("%d %d %d %d %d\n", first[0], first[3], last, sum, table[15]);
++    return 0;
++}
++#endif
+diff --git a/tests/tests2/188_link_nobits_progbits.expect b/tests/tests2/188_link_nobits_progbits.expect
+new file mode 100644
+index 0000000..3f50fd6
+--- /dev/null
++++ b/tests/tests2/188_link_nobits_progbits.expect
+@@ -0,0 +1 @@
++1 4 5 0 7
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 2182833..97c93a1 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -62,7 +62,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 114_bound_signal.test # No pthread support
+  SKIP += 117_builtins.test # win32 port doesn't define __builtins
+  SKIP += 148_linker_symbols.test # ELF linker tests
+- SKIP += 176_x86_64_reloc8.test 177_section_flags.test
++ SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+  SKIP += 106_versym.test # no pthread_condattr_setpshared
+@@ -73,7 +73,7 @@ endif
+ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 144_tls.test 146_tls_extern.test # TLS runtime not supported on Mach-O
+  SKIP += 148_linker_symbols.test # ELF linker tests
+- SKIP += 176_x86_64_reloc8.test 177_section_flags.test
++ SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
+ endif
+ ifeq ($(CONFIG_pie),yes)
+  SKIP += 148_linker_symbols.test # PIE executables do not use copy relocations
+@@ -157,6 +157,11 @@ GEN-ALWAYS =
+     $(CC) -c $(basename $(subst 177,177+,$1)).s -o $*+.o && \
+     $(TCC) -c $1 -o $*.o && $(TCC) $*+.o $*.o -o $*.exe && ./$*.exe
+ 
++# two objects: initialized, then uninitialized data of one section
++188_link_nobits_progbits.test: T1 = \
++    $(TCC) -c $1 -DPART=1 -o $*-1.o && $(TCC) -c $1 -DPART=2 -o $*-2.o && \
++    $(TCC) $*-1.o $*-2.o -o $*.exe && ./$*.exe
++
+ # constructor/destructor
+ 108_constructor.test: NORUN = true
+ 

@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 13:35:30 +0200
+Subject: [PATCH] tccgen: a symbol's addend wraps on a 32-bit target
+
+    unsigned long a = (unsigned long)&pg - 0xC0000000;
+
+was "initializer element is not constant" on i386: the folded addend
+-0xC0000000 does not fit int, but on a 32-bit target it is 0x40000000,
+as the address arithmetic wraps.
+---
+ tccgen.c                                 |  3 +++
+ tests/tests2/183_i386_addend_wrap.c      | 14 ++++++++++++++
+ tests/tests2/183_i386_addend_wrap.expect |  1 +
+ tests/tests2/Makefile                    |  1 +
+ 4 files changed, 19 insertions(+)
+ create mode 100644 tests/tests2/183_i386_addend_wrap.c
+ create mode 100644 tests/tests2/183_i386_addend_wrap.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 0a8f314..7aecf8a 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -2486,6 +2486,9 @@ static void gen_opic(int op)
+             if (op == '-')
+                 l2 = -l2;
+ 	    l2 += vtop[-1].c.i;
++	    /* on a 32-bit target, the addend wraps like the address */
++	    if (PTR_SIZE == 4 && t1 != VT_LLONG && t2 != VT_LLONG)
++	        l2 = (int)l2;
+ 	    /* The backends can't always deal with addends to symbols
+ 	       larger than +-1<<31.  Don't construct such.  */
+ 	    if ((int)l2 != l2)
+diff --git a/tests/tests2/183_i386_addend_wrap.c b/tests/tests2/183_i386_addend_wrap.c
+new file mode 100644
+index 0000000..a412d68
+--- /dev/null
++++ b/tests/tests2/183_i386_addend_wrap.c
+@@ -0,0 +1,14 @@
++#include <stdio.h>
++
++/* on a 32-bit target a symbol's addend wraps like the address does */
++char pg[16];
++unsigned long a = (unsigned long)&pg - 0xC0000000;
++unsigned long b = (unsigned long)(pg + 4) + 0xC0000000;
++
++int main(void)
++{
++    unsigned long d = (unsigned long)&pg - 0xC0000000;
++    printf("%lx %lx %d\n", a + 0xC0000000 - (unsigned long)pg,
++           b - 0xC0000000 - (unsigned long)pg, a == d);
++    return 0;
++}
+diff --git a/tests/tests2/183_i386_addend_wrap.expect b/tests/tests2/183_i386_addend_wrap.expect
+new file mode 100644
+index 0000000..2868995
+--- /dev/null
++++ b/tests/tests2/183_i386_addend_wrap.expect
+@@ -0,0 +1 @@
++0 4 1
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 0c99ac0..950b51a 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -14,6 +14,7 @@ ifeq (-$(CONFIG_arm_eabi)-$(CONFIG_arm_vfp)-,-yes--)
+ endif
+ ifeq (,$(filter i386,$(ARCH)))
+  SKIP += 98_al_ax_extend.test 99_fastcall.test
++ SKIP += 183_i386_addend_wrap.test
+ endif
+ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 159_x86_64_asm.test # x86_64 asm

@@ -1,0 +1,393 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 18:29:59 +0200
+Subject: [PATCH] i386-asm: the w and l forms of call, jmp, ret, lgdt and the
+ like
+
+    calll, callw, jmpl *, jmpw *, lcalll, lcallw, ljmpl, ljmpw,
+    retw, lretw, lretl, iretw, iretl, pushaw, popaw, pushal, popal,
+    pushfw, popfw, lgdtw, lgdtl, lidtw, lidtl, sgdtw, sgdtl, sidtw,
+    sidtl
+
+name the operand size of an instruction that has no size suffix
+otherwise, as in GNU as.  The Linux boot code uses them in 16-bit
+code: "lgdtl", "ljmpl", "calll".  The displacement of calll and the
+offset of ljmpl are 32-bit there.
+---
+ i386-asm.c                          | 34 ++++++++++++++++--------
+ i386-asm.h                          | 37 ++++++++++++++++++++++++++
+ tests/tests2/232_i386_asm.c         | 41 ++++++++++++++++++++++++++++-
+ tests/tests2/232_i386_asm.expect    | 39 +++++++++++++++++++++++++++
+ tests/tests2/233_i386_code16.c      | 41 ++++++++++++++++++++++++++++-
+ tests/tests2/233_i386_code16.expect | 39 +++++++++++++++++++++++++++
+ 6 files changed, 218 insertions(+), 13 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index e8b4e7c..e86ca9e 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -605,19 +605,27 @@ static void gen_opsize(int size)
+         g(0x66);
+ }
+ 
+-/* the operand size of an instruction without operands, -1 if none */
+-static int op0_size(int opcode, int b)
++/* the operand size that the mnemonic of an instruction without size
++   suffix gives (cwtl, ljmpw, lgdtl), 0 if none */
++static int mnemonic_size(int opcode)
+ {
+-    if ((b >> 8) == 0x66) /* cbtw, cwtd */
+-        return 1;
+ #ifdef TCC_TARGET_I386
+     switch (opcode) {
+-    case TOK_ASM_pushfl: case TOK_ASM_popfl: case TOK_ASM_retl:
+-    case TOK_ASM_cwtl: case TOK_ASM_cwde: case TOK_ASM_cltd: case TOK_ASM_cdq:
++    case TOK_ASM_callw: case TOK_ASM_jmpw: case TOK_ASM_lcallw:
++    case TOK_ASM_ljmpw: case TOK_ASM_lgdtw: case TOK_ASM_lidtw:
++    case TOK_ASM_sgdtw: case TOK_ASM_sidtw:
++        return 1;
++    case TOK_ASM_pushfl: case TOK_ASM_popfl: case TOK_ASM_pushal:
++    case TOK_ASM_popal: case TOK_ASM_retl: case TOK_ASM_lretl:
++    case TOK_ASM_iretl: case TOK_ASM_cwtl: case TOK_ASM_cwde:
++    case TOK_ASM_cltd: case TOK_ASM_cdq: case TOK_ASM_calll:
++    case TOK_ASM_jmpl: case TOK_ASM_lcalll: case TOK_ASM_ljmpl:
++    case TOK_ASM_lgdtl: case TOK_ASM_lidtl: case TOK_ASM_sgdtl:
++    case TOK_ASM_sidtl:
+         return 2;
+     }
+ #endif
+-    return -1;
++    return 0;
+ }
+ 
+ /* generate the modrm operand */
+@@ -996,8 +1004,9 @@ again:
+         if (opcode >= TOK_ASM_first && opcode <= TOK_ASM_last) {
+             int b;
+             b = op0_codes[opcode - TOK_ASM_first];
+-            v = op0_size(opcode, b);
+-            if (v >= 0) {
++            /* a 0x66 in the table: a 16-bit operation (cbtw) */
++            v = (b >> 8) == 0x66 ? 1 : mnemonic_size(opcode);
++            if (v) {
+                 gen_opsize(v);
+                 b &= 0xff;
+             }
+@@ -1112,6 +1121,8 @@ again:
+         opsize = 1;
+     if (pa->op_type[0] == OPT_INDIR && (ops[0].type & (OP_REG16 | OP_REG32)))
+         opsize = ops[0].type & OP_REG16 ? 1 : 2; /* jmp *%ax */
++    if (!opsize)
++        opsize = mnemonic_size(opcode);
+     /* none for a move to a segment register or one to memory, as
+        GNU as */
+     if (!(pa->instr_type & OPC_0F) && (pa->opcode == 0x8e
+@@ -1327,7 +1338,7 @@ again:
+     if (!(pa->instr_type & OPC_0F)
+ 	&& (pa->opcode == 0x9a || pa->opcode == 0xea)) {
+         /* ljmp or lcall kludge */
+-        if (CODE16)
++        if (CODE16 ? opsize != 2 : opsize == 1)
+             gen_expr16(&ops[1].e);
+         else
+ 	    gen_expr32(&ops[1].e);
+@@ -1375,7 +1386,8 @@ again:
+ #endif
+ 	    } else if (pa->op_type[i] == OPT_DISP || pa->op_type[i] == OPT_DISP8) {
+ #ifdef TCC_TARGET_I386
+-                if (CODE16)
++                /* rel16 in 16-bit code, unless calll or jmpl */
++                if (CODE16 ? opsize != 2 : opsize == 1)
+                     gen_disp16(&ops[i].e);
+                 else
+ #endif
+diff --git a/i386-asm.h b/i386-asm.h
+index 1521b03..7f02eee 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -7,6 +7,12 @@
+      DEF_ASM_OP0(sahf, 0x9e)
+      DEF_ASM_OP0(pusha, 0x60)
+      DEF_ASM_OP0(popa, 0x61)
++     DEF_ASM_OP0(pushaw, 0x6660)
++     DEF_ASM_OP0(popaw, 0x6661)
++     DEF_ASM_OP0(pushal, 0x60)
++     DEF_ASM_OP0(popal, 0x61)
++     DEF_ASM_OP0(pushfw, 0x669c)
++     DEF_ASM_OP0(popfw, 0x669d)
+      DEF_ASM_OP0(pushfl, 0x9c)
+      DEF_ASM_OP0(popfl, 0x9d)
+      DEF_ASM_OP0(pushf, 0x9c)
+@@ -31,6 +37,8 @@
+      DEF_ASM_OP0(int3, 0xcc)
+      DEF_ASM_OP0(into, 0xce)
+      DEF_ASM_OP0(iret, 0xcf)
++     DEF_ASM_OP0(iretw, 0x66cf)
++     DEF_ASM_OP0(iretl, 0xcf)
+      DEF_ASM_OP0(rsm, 0x0faa)
+      DEF_ASM_OP0(hlt, 0xf4)
+      DEF_ASM_OP0(nop, 0x90)
+@@ -211,11 +219,26 @@ ALT(DEF_ASM_OP1(call, 0xff, 2, OPC_MODRM, OPT_INDIR))
+ ALT(DEF_ASM_OP1(call, 0xe8, 0, 0, OPT_DISP))
+ ALT(DEF_ASM_OP1(jmp, 0xff, 4, OPC_MODRM, OPT_INDIR))
+ ALT(DEF_ASM_OP1(jmp, 0xeb, 0, 0, OPT_DISP8))
++    /* the operand size of these is given by the mnemonic (asm_opcode) */
++    DEF_ASM_OP1(callw, 0xff, 2, OPC_MODRM, OPT_INDIR)
++ALT(DEF_ASM_OP1(callw, 0xe8, 0, 0, OPT_DISP))
++    DEF_ASM_OP1(calll, 0xff, 2, OPC_MODRM, OPT_INDIR)
++ALT(DEF_ASM_OP1(calll, 0xe8, 0, 0, OPT_DISP))
++    DEF_ASM_OP1(jmpw, 0xff, 4, OPC_MODRM, OPT_INDIR)
++    DEF_ASM_OP1(jmpl, 0xff, 4, OPC_MODRM, OPT_INDIR)
+ 
+ ALT(DEF_ASM_OP2(lcall, 0x9a, 0, 0, OPT_IM16, OPT_IM32))
+ ALT(DEF_ASM_OP1(lcall, 0xff, 3, OPC_MODRM, OPT_EA))
+ ALT(DEF_ASM_OP2(ljmp, 0xea, 0, 0, OPT_IM16, OPT_IM32))
+ ALT(DEF_ASM_OP1(ljmp, 0xff, 5, OPC_MODRM, OPT_EA))
++    DEF_ASM_OP2(lcallw, 0x9a, 0, 0, OPT_IM16, OPT_IM32)
++ALT(DEF_ASM_OP1(lcallw, 0xff, 3, OPC_MODRM, OPT_EA))
++    DEF_ASM_OP2(lcalll, 0x9a, 0, 0, OPT_IM16, OPT_IM32)
++ALT(DEF_ASM_OP1(lcalll, 0xff, 3, OPC_MODRM, OPT_EA))
++    DEF_ASM_OP2(ljmpw, 0xea, 0, 0, OPT_IM16, OPT_IM32)
++ALT(DEF_ASM_OP1(ljmpw, 0xff, 5, OPC_MODRM, OPT_EA))
++    DEF_ASM_OP2(ljmpl, 0xea, 0, 0, OPT_IM16, OPT_IM32)
++ALT(DEF_ASM_OP1(ljmpl, 0xff, 5, OPC_MODRM, OPT_EA))
+ 
+ ALT(DEF_ASM_OP1(int, 0xcd, 0, 0, OPT_IM8))
+ ALT(DEF_ASM_OP1(seto, 0x0f90, 0, OPC_MODRM | OPC_TEST, OPT_REG8 | OPT_EA))
+@@ -223,11 +246,17 @@ ALT(DEF_ASM_OP1(setob, 0x0f90, 0, OPC_MODRM | OPC_TEST, OPT_REG8 | OPT_EA))
+     DEF_ASM_OP2(enter, 0xc8, 0, 0, OPT_IM16, OPT_IM8)
+     DEF_ASM_OP0(leave, 0xc9)
+     DEF_ASM_OP0(ret, 0xc3)
++    DEF_ASM_OP0(retw, 0x66c3)
+     DEF_ASM_OP0(retl,0xc3)
++ALT(DEF_ASM_OP1(retw, 0x66c2, 0, 0, OPT_IM16))
+ ALT(DEF_ASM_OP1(retl,0xc2, 0, 0, OPT_IM16))
+ ALT(DEF_ASM_OP1(ret, 0xc2, 0, 0, OPT_IM16))
+     DEF_ASM_OP0(lret, 0xcb)
++    DEF_ASM_OP0(lretw, 0x66cb)
++    DEF_ASM_OP0(lretl, 0xcb)
+ ALT(DEF_ASM_OP1(lret, 0xca, 0, 0, OPT_IM16))
++ALT(DEF_ASM_OP1(lretw, 0x66ca, 0, 0, OPT_IM16))
++ALT(DEF_ASM_OP1(lretl, 0xca, 0, 0, OPT_IM16))
+ 
+ ALT(DEF_ASM_OP1(jo, 0x70, 0, OPC_TEST, OPT_DISP8))
+     DEF_ASM_OP1(loopne, 0xe0, 0, 0, OPT_DISP8)
+@@ -352,12 +381,20 @@ ALT(DEF_ASM_OP1(fstsw, 0xdd, 7, OPC_MODRM | OPC_FWAIT, OPT_EA ))
+ ALT(DEF_ASM_OP2(larw, 0x0f02, 0, OPC_MODRM | OPC_WLX, OPT_REG | OPT_EA, OPT_REG))
+     DEF_ASM_OP1(lgdt, 0x0f01, 2, OPC_MODRM, OPT_EA)
+     DEF_ASM_OP1(lidt, 0x0f01, 3, OPC_MODRM, OPT_EA)
++    DEF_ASM_OP1(lgdtw, 0x0f01, 2, OPC_MODRM, OPT_EA)
++    DEF_ASM_OP1(lidtw, 0x0f01, 3, OPC_MODRM, OPT_EA)
++    DEF_ASM_OP1(lgdtl, 0x0f01, 2, OPC_MODRM, OPT_EA)
++    DEF_ASM_OP1(lidtl, 0x0f01, 3, OPC_MODRM, OPT_EA)
+     DEF_ASM_OP1(lldt, 0x0f00, 2, OPC_MODRM, OPT_EA | OPT_REG)
+     DEF_ASM_OP1(lmsw, 0x0f01, 6, OPC_MODRM, OPT_EA | OPT_REG)
+ ALT(DEF_ASM_OP2(lslw, 0x0f03, 0, OPC_MODRM | OPC_WLX, OPT_EA | OPT_REG, OPT_REG))
+     DEF_ASM_OP1(ltr, 0x0f00, 3, OPC_MODRM, OPT_EA | OPT_REG)
+     DEF_ASM_OP1(sgdt, 0x0f01, 0, OPC_MODRM, OPT_EA)
+     DEF_ASM_OP1(sidt, 0x0f01, 1, OPC_MODRM, OPT_EA)
++    DEF_ASM_OP1(sgdtw, 0x0f01, 0, OPC_MODRM, OPT_EA)
++    DEF_ASM_OP1(sidtw, 0x0f01, 1, OPC_MODRM, OPT_EA)
++    DEF_ASM_OP1(sgdtl, 0x0f01, 0, OPC_MODRM, OPT_EA)
++    DEF_ASM_OP1(sidtl, 0x0f01, 1, OPC_MODRM, OPT_EA)
+     DEF_ASM_OP1(sldt, 0x0f00, 0, OPC_MODRM, OPT_REG | OPT_EA)
+     DEF_ASM_OP1(smsw, 0x0f01, 4, OPC_MODRM, OPT_REG | OPT_EA)
+     DEF_ASM_OP1(str, 0x0f00, 1, OPC_MODRM, OPT_REG16| OPT_EA)
+diff --git a/tests/tests2/232_i386_asm.c b/tests/tests2/232_i386_asm.c
+index 067344a..3ff9a5d 100644
+--- a/tests/tests2/232_i386_asm.c
++++ b/tests/tests2/232_i386_asm.c
+@@ -42,7 +42,46 @@
+     I(ea16_17, "add (%si),%eax") \
+     I(ea16_18, "push 2(%bp)") \
+     I(ea16_19, "call *(%bx)") \
+-    I(ea16_20, "jmp *2(%si)")
++    I(ea16_20, "jmp *2(%si)") \
++    I(sz0, "pushaw") \
++    I(sz1, "popaw") \
++    I(sz2, "pushal") \
++    I(sz3, "popal") \
++    I(sz4, "pushfw") \
++    I(sz5, "popfw") \
++    I(sz6, "iretw") \
++    I(sz7, "iretl") \
++    I(sz8, "retw") \
++    I(sz9, "retw $4") \
++    I(sz10, "retl $4") \
++    I(sz11, "lretw") \
++    I(sz12, "lretl") \
++    I(sz13, "lretw $4") \
++    I(sz14, "lretl $4") \
++    I(sz15, "calll *%eax") \
++    I(sz16, "callw *%ax") \
++    I(sz17, "calll *(%eax)") \
++    I(sz18, "callw *(%eax)") \
++    I(sz19, "jmpl *%eax") \
++    I(sz20, "jmpw *(%eax)") \
++    I(sz21, "lcalll $0x10,$0x1000") \
++    I(sz22, "lcallw $0x10,$0x1000") \
++    I(sz23, "ljmpl $0x10,$0x1000") \
++    I(sz24, "ljmpw $0x10,$0x1000") \
++    I(sz25, "lcalll *(%eax)") \
++    I(sz26, "lcallw *(%eax)") \
++    I(sz27, "ljmpl *(%eax)") \
++    I(sz28, "ljmpw *(%eax)") \
++    I(sz29, "lgdtl (%eax)") \
++    I(sz30, "lgdtw (%eax)") \
++    I(sz31, "lidtl (%eax)") \
++    I(sz32, "lidtw (%eax)") \
++    I(sz33, "sgdtl (%eax)") \
++    I(sz34, "sgdtw (%eax)") \
++    I(sz35, "sidtl (%eax)") \
++    I(sz36, "sidtw (%eax)") \
++    I(sz37, "1: calll 1b") \
++    I(sz38, "1: callw 1b")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/232_i386_asm.expect b/tests/tests2/232_i386_asm.expect
+index c0d9fac..59afa9c 100644
+--- a/tests/tests2/232_i386_asm.expect
++++ b/tests/tests2/232_i386_asm.expect
+@@ -38,3 +38,42 @@ add (%si),%eax: 67 03 04
+ push 2(%bp): 67 ff 76 02
+ call *(%bx): 67 ff 17
+ jmp *2(%si): 67 ff 64 02
++pushaw: 66 60
++popaw: 66 61
++pushal: 60
++popal: 61
++pushfw: 66 9c
++popfw: 66 9d
++iretw: 66 cf
++iretl: cf
++retw: 66 c3
++retw $4: 66 c2 04 00
++retl $4: c2 04 00
++lretw: 66 cb
++lretl: cb
++lretw $4: 66 ca 04 00
++lretl $4: ca 04 00
++calll *%eax: ff d0
++callw *%ax: 66 ff d0
++calll *(%eax): ff 10
++callw *(%eax): 66 ff 10
++jmpl *%eax: ff e0
++jmpw *(%eax): 66 ff 20
++lcalll $0x10,$0x1000: 9a 00 10 00 00 10 00
++lcallw $0x10,$0x1000: 66 9a 00 10 10 00
++ljmpl $0x10,$0x1000: ea 00 10 00 00 10 00
++ljmpw $0x10,$0x1000: 66 ea 00 10 10 00
++lcalll *(%eax): ff 18
++lcallw *(%eax): 66 ff 18
++ljmpl *(%eax): ff 28
++ljmpw *(%eax): 66 ff 28
++lgdtl (%eax): 0f 01 10
++lgdtw (%eax): 66 0f 01 10
++lidtl (%eax): 0f 01 18
++lidtw (%eax): 66 0f 01 18
++sgdtl (%eax): 0f 01 00
++sgdtw (%eax): 66 0f 01 00
++sidtl (%eax): 0f 01 08
++sidtw (%eax): 66 0f 01 08
++1: calll 1b: e8 fb ff ff ff
++1: callw 1b: 66 e8 fc ff
+diff --git a/tests/tests2/233_i386_code16.c b/tests/tests2/233_i386_code16.c
+index ab5ff29..e829c21 100644
+--- a/tests/tests2/233_i386_code16.c
++++ b/tests/tests2/233_i386_code16.c
+@@ -136,7 +136,46 @@
+     I(ea17, "add (%si),%eax") \
+     I(ea18, "push 2(%bp)") \
+     I(ea19, "call *(%bx)") \
+-    I(ea20, "jmp *2(%si)")
++    I(ea20, "jmp *2(%si)") \
++    I(sz0, "pushaw") \
++    I(sz1, "popaw") \
++    I(sz2, "pushal") \
++    I(sz3, "popal") \
++    I(sz4, "pushfw") \
++    I(sz5, "popfw") \
++    I(sz6, "iretw") \
++    I(sz7, "iretl") \
++    I(sz8, "retw") \
++    I(sz9, "retw $4") \
++    I(sz10, "retl $4") \
++    I(sz11, "lretw") \
++    I(sz12, "lretl") \
++    I(sz13, "lretw $4") \
++    I(sz14, "lretl $4") \
++    I(sz15, "calll *%eax") \
++    I(sz16, "callw *%ax") \
++    I(sz17, "calll *(%eax)") \
++    I(sz18, "callw *(%eax)") \
++    I(sz19, "jmpl *%eax") \
++    I(sz20, "jmpw *(%eax)") \
++    I(sz21, "lcalll $0x10,$0x1000") \
++    I(sz22, "lcallw $0x10,$0x1000") \
++    I(sz23, "ljmpl $0x10,$0x1000") \
++    I(sz24, "ljmpw $0x10,$0x1000") \
++    I(sz25, "lcalll *(%eax)") \
++    I(sz26, "lcallw *(%eax)") \
++    I(sz27, "ljmpl *(%eax)") \
++    I(sz28, "ljmpw *(%eax)") \
++    I(sz29, "lgdtl (%eax)") \
++    I(sz30, "lgdtw (%eax)") \
++    I(sz31, "lidtl (%eax)") \
++    I(sz32, "lidtw (%eax)") \
++    I(sz33, "sgdtl (%eax)") \
++    I(sz34, "sgdtw (%eax)") \
++    I(sz35, "sidtl (%eax)") \
++    I(sz36, "sidtw (%eax)") \
++    I(sz37, "1: calll 1b") \
++    I(sz38, "1: callw 1b")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/233_i386_code16.expect b/tests/tests2/233_i386_code16.expect
+index cd2879a..489f6b7 100644
+--- a/tests/tests2/233_i386_code16.expect
++++ b/tests/tests2/233_i386_code16.expect
+@@ -132,3 +132,42 @@ add (%si),%eax: 66 03 04
+ push 2(%bp): ff 76 02
+ call *(%bx): ff 17
+ jmp *2(%si): ff 64 02
++pushaw: 60
++popaw: 61
++pushal: 66 60
++popal: 66 61
++pushfw: 9c
++popfw: 9d
++iretw: cf
++iretl: 66 cf
++retw: c3
++retw $4: c2 04 00
++retl $4: 66 c2 04 00
++lretw: cb
++lretl: 66 cb
++lretw $4: ca 04 00
++lretl $4: 66 ca 04 00
++calll *%eax: 66 ff d0
++callw *%ax: ff d0
++calll *(%eax): 67 66 ff 10
++callw *(%eax): 67 ff 10
++jmpl *%eax: 66 ff e0
++jmpw *(%eax): 67 ff 20
++lcalll $0x10,$0x1000: 66 9a 00 10 00 00 10 00
++lcallw $0x10,$0x1000: 9a 00 10 10 00
++ljmpl $0x10,$0x1000: 66 ea 00 10 00 00 10 00
++ljmpw $0x10,$0x1000: ea 00 10 10 00
++lcalll *(%eax): 67 66 ff 18
++lcallw *(%eax): 67 ff 18
++ljmpl *(%eax): 67 66 ff 28
++ljmpw *(%eax): 67 ff 28
++lgdtl (%eax): 67 66 0f 01 10
++lgdtw (%eax): 67 0f 01 10
++lidtl (%eax): 67 66 0f 01 18
++lidtw (%eax): 67 0f 01 18
++sgdtl (%eax): 67 66 0f 01 00
++sgdtw (%eax): 67 0f 01 00
++sidtl (%eax): 67 66 0f 01 08
++sidtw (%eax): 67 0f 01 08
++1: calll 1b: 66 e8 fa ff ff ff
++1: callw 1b: e8 fd ff

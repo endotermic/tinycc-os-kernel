@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 13:25:56 +0200
+Subject: [PATCH] tccasm: && and || in expressions
+
+As GNU as: the lowest operators, || below &&, with the result 1 or 0
+(".if \i >= 12 && \i < 60" in the kernel's SHA-256 code).
+---
+ tccasm.c                         | 26 +++++++++++++++++++++++++-
+ tests/tests2/189_asm_data.c      |  4 +++-
+ tests/tests2/189_asm_data.expect |  2 ++
+ 3 files changed, 30 insertions(+), 2 deletions(-)
+
+diff --git a/tccasm.c b/tccasm.c
+index 15e1562..9c0b6c1 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -417,9 +417,33 @@ static inline void asm_expr_cmp(TCCState *s1, ExprValue *pe)
+     }
+ }
+ 
++/* && and ||, the lowest, || below &&; 1 or 0 as with GNU as */
++static void asm_expr_logand(TCCState *s1, ExprValue *pe, int op)
++{
++    ExprValue e2;
++
++    if (op == TOK_LAND)
++        asm_expr_cmp(s1, pe);
++    else
++        asm_expr_logand(s1, pe, TOK_LAND);
++    while (tok == op) {
++        next();
++        if (op == TOK_LAND)
++            asm_expr_cmp(s1, &e2);
++        else
++            asm_expr_logand(s1, &e2, TOK_LAND);
++        if (pe->sym || e2.sym)
++            tcc_error("invalid operation with label");
++        if (op == TOK_LAND)
++            pe->v = pe->v && e2.v;
++        else
++            pe->v = pe->v || e2.v;
++    }
++}
++
+ ST_FUNC void asm_expr(TCCState *s1, ExprValue *pe)
+ {
+-    asm_expr_cmp(s1, pe);
++    asm_expr_logand(s1, pe, TOK_LOR);
+ }
+ 
+ ST_FUNC int asm_int_expr(TCCState *s1)
+diff --git a/tests/tests2/189_asm_data.c b/tests/tests2/189_asm_data.c
+index a86f8d2..36b4e03 100644
+--- a/tests/tests2/189_asm_data.c
++++ b/tests/tests2/189_asm_data.c
+@@ -31,7 +31,9 @@
+     I(sal3, "sall %cl, %ebx") \
+     I(octa1, ".octa 0x000102030405060708090a0b0c0d0e0f") \
+     I(octa2, ".octa 1234567890123456789012345678901234567, -1") \
+-    I(octa3, ".octa 0b101, 017, -0x10000000000000000")
++    I(octa3, ".octa 0b101, 017, -0x10000000000000000") \
++    I(land, ".byte 1 && 2, 0 && 1, 2 > 1 && 3, 5 == 5 && 2 == 2, -1 && 1") \
++    I(lor, ".byte 1 || 0, 0 || 0, 0 && 1 || 1, 1 || 0 && 0, (3 && 4) + 1")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ ITEMS
+diff --git a/tests/tests2/189_asm_data.expect b/tests/tests2/189_asm_data.expect
+index 7bd7a7f..29b369a 100644
+--- a/tests/tests2/189_asm_data.expect
++++ b/tests/tests2/189_asm_data.expect
+@@ -23,3 +23,5 @@ sall %cl, %ebx: d3 e3
+ .octa 0x000102030405060708090a0b0c0d0e0f: 0f 0e 0d 0c 0b 0a 09 08 07 06 05 04 03 02 01 00
+ .octa 1234567890123456789012345678901234567, -1: 87 4b 9f 7c 6e 8e 3a 2d b5 9e 66 7e e5 c4 ed 00 ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+ .octa 0b101, 017, -0x10000000000000000: 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0f 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ff ff ff ff ff ff ff ff
++.byte 1 && 2, 0 && 1, 2 > 1 && 3, 5 == 5 && 2 == 2, -1 && 1: 01 00 01 01 01
++.byte 1 || 0, 0 || 0, 0 && 1 || 1, 1 || 0 && 0, (3 && 4) + 1: 01 00 01 01 02

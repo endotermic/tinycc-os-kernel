@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 12:30:08 +0200
+Subject: [PATCH] x86-asm: GFNI
+
+gf2p8affineqb, gf2p8affineinvqb and gf2p8mulb, and their VEX forms.
+---
+ i386-asm.h                      |  5 +++++
+ tests/tests2/238_x86_sse.c      | 11 +++++++++--
+ tests/tests2/238_x86_sse.expect |  7 +++++++
+ tests/tests2/239_x86_vex.c      | 11 +++++++++--
+ tests/tests2/239_x86_vex.expect |  7 +++++++
+ 5 files changed, 37 insertions(+), 4 deletions(-)
+
+diff --git a/i386-asm.h b/i386-asm.h
+index 17e1f6c..f85d8f2 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -753,6 +753,11 @@ ALT(DEF_ASM_OP2(movupd, 0x660f11, 0, OPC_MODRM | OPC_AVX, OPT_SSE, OPT_EA))
+     DEF_ASM_OP3(aeskeygenassist, 0x66df, 0, OPC_MODRM | OPC_0F3A | OPC_AVX | OPC_AVX128, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP3(pclmulqdq, 0x6644, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+ 
++    /* gfni */
++    DEF_ASM_OP3(gf2p8affineqb, 0x66ce, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_VEXW, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP3(gf2p8affineinvqb, 0x66cf, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_VEXW, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(gf2p8mulb, 0x66cf, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
++
+     /* movnti should only accept REG32 and REG64, we accept more */
+     DEF_ASM_OP2(movnti, 0x0fc3, 0, OPC_MODRM, OPT_REG, OPT_EA)
+     DEF_ASM_OP2(movntil, 0x0fc3, 0, OPC_MODRM, OPT_REG32, OPT_EA)
+diff --git a/tests/tests2/238_x86_sse.c b/tests/tests2/238_x86_sse.c
+index 3c8c8d9..c428c2e 100644
+--- a/tests/tests2/238_x86_sse.c
++++ b/tests/tests2/238_x86_sse.c
+@@ -88,7 +88,12 @@
+     I(a82, "pmaxuw %xmm1,%xmm2") \
+     I(a83, "pmaxud %xmm1,%xmm2") \
+     I(a84, "pmulld %xmm1,%xmm2") \
+-    I(a85, "pblendw $0x55,%xmm1,%xmm2")
++    I(a85, "pblendw $0x55,%xmm1,%xmm2") \
++    I(a86, "gf2p8affineqb $1,%xmm1,%xmm2") \
++    I(a87, "gf2p8affineqb $0x10,(%eax),%xmm2") \
++    I(a88, "gf2p8affineinvqb $0,%xmm1,%xmm2") \
++    I(a89, "gf2p8mulb %xmm1,%xmm2") \
++    I(a90, "gf2p8mulb 16(%esi),%xmm2")
+ 
+ #define INSNS64 \
+     I(b0, "pinsrq $1,%rax,%xmm2") \
+@@ -101,7 +106,9 @@
+     I(b7, "pmovzxbw (%r12),%xmm13") \
+     I(b8, "pshufd $1,%xmm14,%xmm1") \
+     I(b9, "pslldq $4,%xmm12") \
+-    I(b10, "pextrb $1,%xmm9,%r10d")
++    I(b10, "pextrb $1,%xmm9,%r10d") \
++    I(b11, "gf2p8affineqb $1,%xmm9,%xmm10") \
++    I(b12, "gf2p8mulb %xmm8,%xmm1")
+ 
+ #define INSNS INSNS32 INSNS64
+ 
+diff --git a/tests/tests2/238_x86_sse.expect b/tests/tests2/238_x86_sse.expect
+index 873929a..e5893b0 100644
+--- a/tests/tests2/238_x86_sse.expect
++++ b/tests/tests2/238_x86_sse.expect
+@@ -84,6 +84,11 @@ pmaxuw %xmm1,%xmm2: 66 0f 38 3e d1
+ pmaxud %xmm1,%xmm2: 66 0f 38 3f d1
+ pmulld %xmm1,%xmm2: 66 0f 38 40 d1
+ pblendw $0x55,%xmm1,%xmm2: 66 0f 3a 0e d1 55
++gf2p8affineqb $1,%xmm1,%xmm2: 66 0f 3a ce d1 01
++gf2p8affineqb $0x10,(%eax),%xmm2: 66 0f 3a ce 10 10
++gf2p8affineinvqb $0,%xmm1,%xmm2: 66 0f 3a cf d1 00
++gf2p8mulb %xmm1,%xmm2: 66 0f 38 cf d1
++gf2p8mulb 16(%esi),%xmm2: 66 0f 38 cf 56 10
+ pinsrq $1,%rax,%xmm2: 66 48 0f 3a 22 d0 01
+ pinsrq $1,(%rax),%xmm10: 66 4c 0f 3a 22 10 01
+ pextrq $1,%xmm1,%rax: 66 48 0f 3a 16 c8 01
+@@ -95,3 +100,5 @@ pmovzxbw (%r12),%xmm13: 66 45 0f 38 30 2c 24
+ pshufd $1,%xmm14,%xmm1: 66 41 0f 70 ce 01
+ pslldq $4,%xmm12: 66 41 0f 73 fc 04
+ pextrb $1,%xmm9,%r10d: 66 45 0f 3a 14 ca 01
++gf2p8affineqb $1,%xmm9,%xmm10: 66 45 0f 3a ce d1 01
++gf2p8mulb %xmm8,%xmm1: 66 41 0f 38 cf c8
+diff --git a/tests/tests2/239_x86_vex.c b/tests/tests2/239_x86_vex.c
+index c4cbf3d..31d5b1e 100644
+--- a/tests/tests2/239_x86_vex.c
++++ b/tests/tests2/239_x86_vex.c
+@@ -269,7 +269,12 @@
+     I(a262, "vpermi2d %xmm1,%xmm2,%xmm3") \
+     I(a263, "vpermi2q (%eax),%ymm2,%ymm3") \
+     I(a264, "vpermt2d %ymm1,%ymm2,%ymm3") \
+-    I(a265, "vpermt2q 48(%esi),%xmm2,%xmm3")
++    I(a265, "vpermt2q 48(%esi),%xmm2,%xmm3") \
++    I(a266, "vgf2p8affineqb $1,%xmm1,%xmm2,%xmm3") \
++    I(a267, "vgf2p8affineqb $1,%ymm1,%ymm2,%ymm3") \
++    I(a268, "vgf2p8affineinvqb $0x11,(%eax),%ymm2,%ymm3") \
++    I(a269, "vgf2p8mulb %xmm1,%xmm2,%xmm3") \
++    I(a270, "vgf2p8mulb (%eax),%ymm2,%ymm3")
+ 
+ #define INSNS64 \
+     I(b0, "vmovd %r11d,%xmm9") \
+@@ -338,7 +343,9 @@
+     I(b63, "vpternlogq $1,64(%r12,%r13,8),%ymm14,%ymm15") \
+     I(b64, "vpermi2d %ymm8,%ymm1,%ymm9") \
+     I(b65, "vpermt2q %xmm1,%xmm9,%xmm2") \
+-    I(b66, "vpternlogd $1,32(%rip),%xmm1,%xmm2")
++    I(b66, "vpternlogd $1,32(%rip),%xmm1,%xmm2") \
++    I(b67, "vgf2p8affineinvqb $2,%ymm9,%ymm10,%ymm11") \
++    I(b68, "vgf2p8mulb (%r9),%ymm12,%ymm13")
+ 
+ #define INSNS INSNS32 INSNS64
+ 
+diff --git a/tests/tests2/239_x86_vex.expect b/tests/tests2/239_x86_vex.expect
+index e5ec28e..72b9ca7 100644
+--- a/tests/tests2/239_x86_vex.expect
++++ b/tests/tests2/239_x86_vex.expect
+@@ -264,6 +264,11 @@ vpermi2d %xmm1,%xmm2,%xmm3: 62 f2 6d 08 76 d9
+ vpermi2q (%eax),%ymm2,%ymm3: 62 f2 ed 28 76 18
+ vpermt2d %ymm1,%ymm2,%ymm3: 62 f2 6d 28 7e d9
+ vpermt2q 48(%esi),%xmm2,%xmm3: 62 f2 ed 08 7e 5e 03
++vgf2p8affineqb $1,%xmm1,%xmm2,%xmm3: c4 e3 e9 ce d9 01
++vgf2p8affineqb $1,%ymm1,%ymm2,%ymm3: c4 e3 ed ce d9 01
++vgf2p8affineinvqb $0x11,(%eax),%ymm2,%ymm3: c4 e3 ed cf 18 11
++vgf2p8mulb %xmm1,%xmm2,%xmm3: c4 e2 69 cf d9
++vgf2p8mulb (%eax),%ymm2,%ymm3: c4 e2 6d cf 18
+ vmovd %r11d,%xmm9: c4 41 79 6e cb
+ vpaddw %xmm9,%xmm11,%xmm12: c4 41 21 fd e1
+ vpaddusw %xmm9,%xmm11,%xmm12: c4 41 21 dd e1
+@@ -331,3 +336,5 @@ vpternlogq $1,64(%r12,%r13,8),%ymm14,%ymm15: 62 13 8d 28 25 7c ec 02 01
+ vpermi2d %ymm8,%ymm1,%ymm9: 62 52 75 28 76 c8
+ vpermt2q %xmm1,%xmm9,%xmm2: 62 f2 b5 08 7e d1
+ vpternlogd $1,32(%rip),%xmm1,%xmm2: 62 f3 75 08 25 15 20 00 00 00 01
++vgf2p8affineinvqb $2,%ymm9,%ymm10,%ymm11: c4 43 ad cf d9 02
++vgf2p8mulb (%r9),%ymm12,%ymm13: c4 42 1d cf 29

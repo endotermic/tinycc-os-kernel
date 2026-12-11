@@ -1,0 +1,288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 17:31:17 +0200
+Subject: [PATCH] tccasm: .if, .elseif, .else and .endif
+
+As GNU as, with .ifeq, .ifne, .ifge, .ifgt, .ifle and .iflt.  A false
+branch is skipped line by line, counting the nested .if, so it need
+not assemble.  The condition is a 64-bit constant.
+---
+ tccasm.c                                 | 95 ++++++++++++++++++++++++
+ tcctok.h                                 | 10 +++
+ tests/tests2/258_asm_macros.c            | 47 ++++++++++++
+ tests/tests2/258_asm_macros.expect       |  9 +++
+ tests/tests2/259_asm_macro_errors.c      | 18 +++++
+ tests/tests2/259_asm_macro_errors.expect | 14 ++++
+ tests/tests2/Makefile                    |  1 +
+ 7 files changed, 194 insertions(+)
+ create mode 100644 tests/tests2/258_asm_macros.c
+ create mode 100644 tests/tests2/258_asm_macros.expect
+ create mode 100644 tests/tests2/259_asm_macro_errors.c
+ create mode 100644 tests/tests2/259_asm_macro_errors.expect
+
+diff --git a/tccasm.c b/tccasm.c
+index 900d868..a15a229 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -633,6 +633,59 @@ static void asm_gen_small(ExprValue *pe, int size)
+ #endif
+ }
+ 
++/* the conditionals opened by .if and not yet closed by .endif */
++static int asm_if_depth;
++
++static int asm_is_if(int t)
++{
++    return t >= TOK_ASMDIR_if && t <= TOK_ASMDIR_iflt;
++}
++
++/* the value of a .if condition */
++static int64_t asm_if_expr(TCCState *s1)
++{
++    ExprValue e;
++    asm_expr(s1, &e);
++    if (e.sym)
++        expect("constant");
++    return e.v;
++}
++
++/* Skip the lines of a false branch: up to the matching .endif, or (unless
++   'to_endif') up to the matching .else or an .elseif whose condition is
++   true.  Returns 1 at the .endif. */
++static int asm_skip_if(TCCState *s1, int to_endif)
++{
++    int depth = 0, t = tok, bol;
++    for (;;) {
++        bol = t == TOK_LINEFEED || t == ';';
++        next();
++        t = tok;
++        if (tok == TOK_EOF)
++            tcc_error("missing .endif");
++        if (!bol)
++            continue;
++        if (asm_is_if(tok)) {
++            depth++;
++        } else if (tok == TOK_ASMDIR_endif) {
++            if (depth-- == 0)
++                break;
++        } else if (depth == 0 && !to_endif) {
++            if (tok == TOK_ASMDIR_else)
++                break;
++            if (tok == TOK_ASMDIR_elseif) {
++                next();
++                if (asm_if_expr(s1))
++                    return 0;
++                t = tok;
++            }
++        }
++    }
++    t = tok;
++    next();
++    return t == TOK_ASMDIR_endif;
++}
++
+ static void asm_parse_directive(TCCState *s1, int global)
+ {
+     int n, offset, v, size, tok1, c;
+@@ -872,6 +925,45 @@ static void asm_parse_directive(TCCState *s1, int global)
+             next();
+             break;
+         }
++    case TOK_ASMDIR_if:
++    case TOK_ASMDIR_ifeq:
++    case TOK_ASMDIR_ifne:
++    case TOK_ASMDIR_ifge:
++    case TOK_ASMDIR_ifgt:
++    case TOK_ASMDIR_ifle:
++    case TOK_ASMDIR_iflt:
++        {
++            int64_t e;
++            tok1 = tok;
++            next();
++            e = asm_if_expr(s1);
++            switch (tok1) {
++            case TOK_ASMDIR_ifeq: c = e == 0; break;
++            case TOK_ASMDIR_ifge: c = e >= 0; break;
++            case TOK_ASMDIR_ifgt: c = e > 0; break;
++            case TOK_ASMDIR_ifle: c = e <= 0; break;
++            case TOK_ASMDIR_iflt: c = e < 0; break;
++            default: c = e != 0; break;
++            }
++            asm_if_depth++;
++            if (!c && asm_skip_if(s1, 0))
++                asm_if_depth--;
++            break;
++        }
++    case TOK_ASMDIR_elseif:
++    case TOK_ASMDIR_else:
++        /* the end of a true branch */
++        if (!asm_if_depth)
++            tcc_error("%s without .if", get_tok_str(tok, NULL));
++        asm_skip_if(s1, 1);
++        asm_if_depth--;
++        break;
++    case TOK_ASMDIR_endif:
++        if (!asm_if_depth)
++            tcc_error(".endif without .if");
++        asm_if_depth--;
++        next();
++        break;
+     case TOK_ASMDIR_org:
+         {
+ 	    ExprValue e;
+@@ -1332,7 +1424,10 @@ ST_FUNC int tcc_assemble(TCCState *s1, int do_preprocess)
+     cur_text_section = text_section;
+     ind = cur_text_section->data_offset;
+     nocode_wanted = 0;
++    asm_if_depth = 0;
+     ret = tcc_assemble_internal(s1, do_preprocess, 1);
++    if (asm_if_depth)
++        tcc_error("missing .endif");
+     cur_text_section->data_offset = ind;
+     tcc_debug_end(s1);
+     return ret;
+diff --git a/tcctok.h b/tcctok.h
+index ba3eff7..ed594ab 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -445,6 +445,16 @@
+  DEF_ASMDIR(fill)
+  DEF_ASMDIR(rept)
+  DEF_ASMDIR(endr)
++ DEF_ASMDIR(if)         /* the .if directives in a row */
++ DEF_ASMDIR(ifeq)
++ DEF_ASMDIR(ifne)
++ DEF_ASMDIR(ifge)
++ DEF_ASMDIR(ifgt)
++ DEF_ASMDIR(ifle)
++ DEF_ASMDIR(iflt)
++ DEF_ASMDIR(elseif)
++ DEF_ASMDIR(else)
++ DEF_ASMDIR(endif)
+  DEF_ASMDIR(org)
+  DEF_ASMDIR(quad)
+  DEF_ASMDIR(octa)
+diff --git a/tests/tests2/258_asm_macros.c b/tests/tests2/258_asm_macros.c
+new file mode 100644
+index 0000000..8a7cc32
+--- /dev/null
++++ b/tests/tests2/258_asm_macros.c
+@@ -0,0 +1,47 @@
++/* the GNU as conditionals and macros: the bytes they give, compared
++   with GNU as */
++
++#include <stdio.h>
++
++#ifdef __leading_underscore
++# define _ "_"
++#else
++# define _
++#endif
++
++#define ITEMS \
++    I(if1, ".if 1\n.byte 1\n.else\n.byte 2\n.endif") \
++    I(if0, ".if 0\n.byte 1\n.else\n.byte 2\n.endif") \
++    I(elseif, ".if 0\n.byte 1\n.elseif 2-2\n.byte 2\n.elseif 3\n.byte 3\n" \
++              ".elseif 4\n.byte 4\n.else\n.byte 5\n.endif") \
++    I(nested, ".if 0\n.if 1\n.byte 1\n.else\n.byte 2\n.endif\n.byte 3\n" \
++              ".else\n.if 0\n.byte 4\n.elseif 1\n.byte 5\n.endif\n.endif") \
++    I(ifcmp, ".ifeq 0\n.byte 1\n.endif\n.ifne 0\n.byte 2\n.endif\n" \
++             ".ifge -1\n.byte 3\n.endif\n.ifgt 0\n.byte 4\n.endif\n" \
++             ".ifle 0\n.byte 5\n.endif\n.iflt -1\n.byte 6\n.endif") \
++    I(iflabel, "1: .byte 0, 0\n2: .if 2b - 1b == 2\n.byte 1\n.endif") \
++    I(ifsemi, ".if 0; .byte 1; .else; .byte 2; .endif; .byte 3") \
++    I(if64, ".if 0x100000000\n.byte 1\n.endif") \
++    I(ifskip, ".if 0\nnot an instruction %%\n.ignored 1, 2\n.endif\n.byte 1")
++
++#define I(n, s) extern unsigned char n[], n##_end[];
++ITEMS
++#undef I
++#define I(n, s) _#n ":\n" s "\n" _#n "_end:\n"
++__asm__(".data\n" ITEMS ".text\n");
++#undef I
++
++static void dump(const char *s, unsigned char *p, unsigned char *e)
++{
++    printf("%s:", s);
++    while (p < e)
++        printf(" %02x", *p++);
++    printf("\n");
++}
++
++int main(void)
++{
++#define I(n, s) dump(#n, n, n##_end);
++    ITEMS
++    return 0;
++}
+diff --git a/tests/tests2/258_asm_macros.expect b/tests/tests2/258_asm_macros.expect
+new file mode 100644
+index 0000000..481a1a5
+--- /dev/null
++++ b/tests/tests2/258_asm_macros.expect
+@@ -0,0 +1,9 @@
++if1: 01
++if0: 02
++elseif: 03
++nested: 05
++ifcmp: 01 05 06
++iflabel: 00 00 01
++ifsemi: 02 03
++if64: 01
++ifskip: 01
+diff --git a/tests/tests2/259_asm_macro_errors.c b/tests/tests2/259_asm_macro_errors.c
+new file mode 100644
+index 0000000..6d0e141
+--- /dev/null
++++ b/tests/tests2/259_asm_macro_errors.c
+@@ -0,0 +1,18 @@
++/* GNU as conditional and macro errors, run with -dt */
++
++#if defined test_else_without_if
++__asm__(".else");
++
++#elif defined test_elseif_without_if
++__asm__(".elseif 1");
++
++#elif defined test_endif_without_if
++__asm__(".endif");
++
++#elif defined test_missing_endif
++__asm__(".if 0\n.byte 1");
++
++#elif defined test_if_symbol
++__asm__(".if undefined_sym\n.endif");
++
++#endif
+diff --git a/tests/tests2/259_asm_macro_errors.expect b/tests/tests2/259_asm_macro_errors.expect
+new file mode 100644
+index 0000000..11026b7
+--- /dev/null
++++ b/tests/tests2/259_asm_macro_errors.expect
+@@ -0,0 +1,14 @@
++[test_else_without_if]
++259_asm_macro_errors.c:4: error: .else without .if
++
++[test_elseif_without_if]
++259_asm_macro_errors.c:7: error: .elseif without .if
++
++[test_endif_without_if]
++259_asm_macro_errors.c:10: error: .endif without .if
++
++[test_missing_endif]
++259_asm_macro_errors.c:13: error: missing .endif
++
++[test_if_symbol]
++259_asm_macro_errors.c:15: error: constant expected
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 274f951..6dd8276 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -144,6 +144,7 @@ endif
+ 96_nodata_wanted.test : FLAGS += -dt
+ 139_arm64_errors.test : FLAGS += -dt
+ 240_x86_asm_errors.test : FLAGS += -dt
++259_asm_macro_errors.test : FLAGS += -dt
+ 158_const_member_assignment.test : FLAGS += -dt
+ 156_typeof_unqual.test : FLAGS += -Wall -Werror
+ 156_typeof_unqual.test : GEN = $(GEN-TCC)

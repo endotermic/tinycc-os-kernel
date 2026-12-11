@@ -1,0 +1,632 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 15:43:43 +0200
+Subject: [PATCH] x86_64: __attribute__((ms_abi)) on ELF
+
+Calls through an ms_abi function type and functions defined ms_abi
+use the Win64 convention, as on PE (UEFI firmware interfaces).  The PE
+code is now built for ELF too: gfunc_call(), gfunc_prolog() and
+gfunc_sret() hand ms_abi functions to it.  On ELF the argument area is
+taken for each call, and a function defined ms_abi saves %rsi, %rdi
+and %xmm6-15.  PE output is unchanged.
+---
+ tcc.h                                 |   1 +
+ tccgen.c                              |   6 +
+ tcctok.h                              |   2 +
+ tests/tests2/248_x86_64_ms_abi.c      | 177 ++++++++++++++++++++++++++
+ tests/tests2/248_x86_64_ms_abi.expect |  10 ++
+ tests/tests2/Makefile                 |   1 +
+ x86_64-gen.c                          | 165 +++++++++++++++++-------
+ 7 files changed, 318 insertions(+), 44 deletions(-)
+ create mode 100644 tests/tests2/248_x86_64_ms_abi.c
+ create mode 100644 tests/tests2/248_x86_64_ms_abi.expect
+
+diff --git a/tcc.h b/tcc.h
+index 404298b..8ab81c7 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -614,6 +614,7 @@ typedef struct DLLReference {
+ #define FUNC_FASTCALL3 4 /* first parameter in %eax, %edx, %ecx */
+ #define FUNC_FASTCALLW 5 /* first parameter in %ecx, %edx */
+ #define FUNC_THISCALL  6 /* first param in %ecx */
++#define FUNC_MSABI     7 /* x86_64 ELF: the Win64 convention */
+ 
+ /* field 'Sym.t' for macros */
+ #define MACRO_OBJ      0 /* object like macro */
+diff --git a/tccgen.c b/tccgen.c
+index 99d7a2f..091308f 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -4301,6 +4301,12 @@ redo:
+             ad->f.func_call = FUNC_THISCALL;
+             break;
+ #endif
++        case TOK_MSABI1:
++        case TOK_MSABI2:
++#if defined TCC_TARGET_X86_64 && !defined TCC_TARGET_PE
++            ad->f.func_call = FUNC_MSABI;
++#endif
++            break;
+         case TOK_MODE:
+             skip('(');
+             switch(tok) {
+diff --git a/tcctok.h b/tcctok.h
+index 444927c..cf773e0 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -143,6 +143,8 @@
+      DEF(TOK_THISCALL1, "thiscall")
+      DEF(TOK_THISCALL2, "__thiscall")
+      DEF(TOK_THISCALL3, "__thiscall__")
++     DEF(TOK_MSABI1, "ms_abi")
++     DEF(TOK_MSABI2, "__ms_abi__")
+      DEF(TOK_REGPARM1, "regparm")
+      DEF(TOK_REGPARM2, "__regparm__")
+      DEF(TOK_CLEANUP1, "cleanup")
+diff --git a/tests/tests2/248_x86_64_ms_abi.c b/tests/tests2/248_x86_64_ms_abi.c
+new file mode 100644
+index 0000000..1c05f37
+--- /dev/null
++++ b/tests/tests2/248_x86_64_ms_abi.c
+@@ -0,0 +1,177 @@
++/* __attribute__((ms_abi)) on x86_64 ELF: the Win64 convention, for calls
++   and definitions.  The callees and the caller are assembly, so the
++   registers are checked, not tcc against itself. */
++#include <stdio.h>
++#include <string.h>
++
++#define MS __attribute__((ms_abi))
++typedef struct { long a, b; } S16;      /* passed by reference to a copy */
++typedef struct { long a, b, c; } S24;   /* returned through a hidden pointer */
++typedef struct { int a, b; } S8;        /* passed and returned in a register */
++
++long MS ms_sum6(long, long, long, long, long, long);
++double MS ms_mixd(int, double, int, double);
++long MS ms_var_rdx(int, ...);
++long MS ms_var_r8(int, ...);
++S24 MS ms_ret24(long, long);
++long MS ms_s16(S16, long);
++long MS ms_s8(S8);
++long call_ms6(void *fn);        /* SysV, calls fn as ms_abi with live %rsi/%rdi/%xmm6/%xmm15 */
++void clobber(void);             /* SysV: clobbers what Win64 keeps */
++long ms_rsi, ms_rdi, ms_x6, ms_x15, ms_ret;
++int ms_i1, ms_i2;
++double ms_d2;
++
++__asm__(
++    ".text\n"
++    ".globl ms_sum6\n"
++    "ms_sum6:\n"
++    "  movq $-1, 8(%rsp)\n"          /* the home space is the callee's */
++    "  movq $-1, 16(%rsp)\n"
++    "  movq $-1, 24(%rsp)\n"
++    "  movq $-1, 32(%rsp)\n"
++    "  mov %rcx, %rax\n"
++    "  lea (%rax,%rdx,2), %rax\n"
++    "  imul $3, %r8, %r8\n"
++    "  add %r8, %rax\n"
++    "  imul $4, %r9, %r9\n"
++    "  add %r9, %rax\n"
++    "  mov 40(%rsp), %r10\n"
++    "  imul $5, %r10, %r10\n"
++    "  add %r10, %rax\n"
++    "  mov 48(%rsp), %r10\n"
++    "  imul $6, %r10, %r10\n"
++    "  add %r10, %rax\n"
++    "  ret\n"
++    ".globl ms_mixd\n"
++    "ms_mixd:\n"                     /* (int ecx, double xmm1, int r8d, double xmm3): returns xmm1 */
++    "  mov %ecx, ms_i1(%rip)\n"
++    "  mov %r8d, ms_i2(%rip)\n"
++    "  movq %xmm3, %rax\n"          /* tcc's assembler has movq, not addsd */
++    "  mov %rax, ms_d2(%rip)\n"
++    "  movq %xmm1, %rax\n"
++    "  movq %rax, %xmm0\n"
++    "  ret\n"
++    ".globl ms_var_rdx\n"
++    "ms_var_rdx:\n"
++    "  mov %rdx, %rax\n"
++    "  ret\n"
++    ".globl ms_var_r8\n"
++    "ms_var_r8:\n"
++    "  mov %r8, %rax\n"
++    "  ret\n"
++    ".globl ms_ret24\n"
++    "ms_ret24:\n"                    /* hidden pointer in %rcx, then %rdx, %r8 */
++    "  mov %rdx, (%rcx)\n"
++    "  mov %r8, 8(%rcx)\n"
++    "  lea (%rdx,%r8), %rax\n"
++    "  mov %rax, 16(%rcx)\n"
++    "  mov %rcx, %rax\n"
++    "  ret\n"
++    ".globl ms_s16\n"
++    "ms_s16:\n"                      /* %rcx points to a copy of the S16 */
++    "  mov (%rcx), %rax\n"
++    "  imul $10, 8(%rcx), %r10\n"
++    "  add %r10, %rax\n"
++    "  imul $100, %rdx, %rdx\n"
++    "  add %rdx, %rax\n"
++    "  ret\n"
++    ".globl ms_s8\n"
++    "ms_s8:\n"                       /* the S8 itself in %rcx */
++    "  mov %ecx, %eax\n"
++    "  shr $32, %rcx\n"
++    "  imul $10, %ecx, %ecx\n"
++    "  add %ecx, %eax\n"
++    "  movslq %eax, %rax\n"
++    "  ret\n"
++    ".globl clobber\n"
++    "clobber:\n"
++    "  xor %esi, %esi\n"
++    "  xor %edi, %edi\n"
++    "  xorps %xmm6, %xmm6\n"
++    "  xorps %xmm15, %xmm15\n"
++    "  ret\n"
++    ".globl call_ms6\n"
++    "call_ms6:\n"
++    "  push %rbx\n"
++    "  sub $48, %rsp\n"              /* home space + 2 stack arguments, aligned */
++    "  mov %rdi, %r11\n"
++    "  mov $1, %ecx\n"
++    "  mov $2, %edx\n"
++    "  mov $3, %r8d\n"
++    "  mov $4, %r9d\n"
++    "  movq $5, 32(%rsp)\n"
++    "  movq $6, 40(%rsp)\n"
++    "  mov $0x1111, %esi\n"
++    "  mov $0x2222, %edi\n"
++    "  movq %rsi, %xmm6\n"
++    "  movq %rdi, %xmm15\n"
++    "  call *%r11\n"
++    "  mov %rax, ms_ret(%rip)\n"
++    "  mov %rsi, ms_rsi(%rip)\n"
++    "  mov %rdi, ms_rdi(%rip)\n"
++    "  movq %xmm6, ms_x6(%rip)\n"
++    "  movq %xmm15, ms_x15(%rip)\n"
++    "  add $48, %rsp\n"
++    "  pop %rbx\n"
++    "  ret\n"
++);
++
++/* defined ms_abi by tcc: its arguments from %rcx, %rdx, %r8, %r9 and the stack, and
++   %rsi, %rdi, %xmm6-15 kept although the SysV clobber() destroys them */
++static long MS t_six(long a, long b, long c, long d, long e, long f)
++{
++    clobber();
++    return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f;
++}
++
++static S24 MS t_ret24(long a, long b)
++{
++    S24 s;
++    s.a = a, s.b = b, s.c = a + b;
++    return s;
++}
++
++static long MS t_s16(S16 s, long k) { return s.a + 10 * s.b + 100 * k; }
++
++struct table {   /* UEFI-style: protocol members through pointers */
++    long (MS *sum6)(long, long, long, long, long, long);
++    double (MS *mixd)(int, double, int, double);
++    S24 (MS *ret24)(long, long);
++};
++
++int main(int argc, char **argv)
++{
++    struct table t = { ms_sum6, ms_mixd, ms_ret24 };
++    double half = 0.5;
++    long bits;
++    int n = argc + 2;
++    char vla[n * 16]; /* the argument areas must not land on it */
++    S16 s16 = { 7, 8 };
++    S8 s8 = { 3, 4 };
++    S24 r;
++
++    memset(vla, 0x5a, sizeof vla);
++    printf("sum6 %ld %ld\n", ms_sum6(1, 2, 3, 4, 5, 6), t.sum6(6, 5, 4, 3, 2, 1));
++    printf("mixd %g", ms_mixd(1, 0.5, 20, 300.25));
++    printf(" (%d %d %g)", ms_i1, ms_i2, ms_d2);
++    printf(" %g", t.mixd(2, 0.25, 40, 600.5));
++    printf(" (%d %d %g)\n", ms_i1, ms_i2, ms_d2);
++    memcpy(&bits, &half, sizeof bits);
++    printf("variadic: double also in %%rdx %d, then %%r8 %ld\n",
++           ms_var_rdx(2, 0.5, 9L) == bits, ms_var_r8(2, 0.5, 9L));
++    r = ms_ret24(10, 20);
++    printf("ret24 %ld %ld %ld\n", r.a, r.b, r.c);
++    r = t.ret24(1, 2);
++    printf("ret24 table %ld %ld %ld\n", r.a, r.b, r.c);
++    printf("s16 %ld s8 %ld\n", ms_s16(s16, 9), ms_s8(s8));
++    printf("defined: %ld\n", call_ms6((void *)t_six));
++    printf("kept: rsi %lx rdi %lx xmm6 %lx xmm15 %lx\n", ms_rsi, ms_rdi, ms_x6, ms_x15);
++    r = t_ret24(4, 5);
++    printf("defined ret24 %ld s16 %ld\n", r.c, t_s16(s16, 9));
++    for (n = 0; n < (int)sizeof vla; n++)
++        if (vla[n] != 0x5a)
++            break;
++    printf("vla %s\n", n == (int)sizeof vla ? "intact" : "overwritten");
++    return 0;
++}
+diff --git a/tests/tests2/248_x86_64_ms_abi.expect b/tests/tests2/248_x86_64_ms_abi.expect
+new file mode 100644
+index 0000000..6d241be
+--- /dev/null
++++ b/tests/tests2/248_x86_64_ms_abi.expect
+@@ -0,0 +1,10 @@
++sum6 91 56
++mixd 0.5 (1 20 300.25) 0.25 (2 40 600.5)
++variadic: double also in %rdx 1, then %r8 9
++ret24 10 20 30
++ret24 table 1 2 3
++s16 987 s8 43
++defined: 91
++kept: rsi 1111 rdi 2222 xmm6 1111 xmm15 2222
++defined ret24 9 s16 987
++vla intact
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index a965fec..dd1c142 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -24,6 +24,7 @@ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 180_asm_imm_addend.test # x86_64 asm
+  SKIP += 176_x86_64_reloc8.test # x86_64 ELF objects
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test # x86_64 ELF objects
++ SKIP += 248_x86_64_ms_abi.test # x86_64 ELF
+  SKIP += 226_asm_xmm.test 243_asm_mem_high_reg.test # x86_64 asm
+ endif
+ ifeq (,$(filter i386 x86_64,$(ARCH)))
+diff --git a/x86_64-gen.c b/x86_64-gen.c
+index a2d4fc3..f9ebf2a 100644
+--- a/x86_64-gen.c
++++ b/x86_64-gen.c
+@@ -748,21 +748,33 @@ static void gen_bounds_epilog(void)
+ }
+ #endif
+ 
+-#ifdef TCC_TARGET_PE
++#ifndef TCC_TARGET_PE
++static void gadd_sp(int val)
++{
++    if (val == (signed char)val) {
++        o(0xc48348);
++        g(val);
++    } else {
++        oad(0xc48148, val); /* add $xxx, %rsp */
++    }
++}
++#endif
+ 
+-#define REGN 4
+-static const uint8_t arg_regs[REGN] = {
++/* the Win64 calling convention: on PE for every function, on ELF for
++   __attribute__((ms_abi)) */
++#define W64_REGN 4
++static const uint8_t w64_regs[W64_REGN] = {
+     TREG_RCX, TREG_RDX, TREG_R8, TREG_R9
+ };
+ 
+ /* Prepare arguments in R10 and R11 rather than RCX and RDX
+    because gv() will not ever use these */
+-static int arg_prepare_reg(int idx) {
++static int w64_prepare_reg(int idx) {
+   if (idx == 0 || idx == 1)
+       /* idx=0: r10, idx=1: r11 */
+       return idx + 10;
+   else
+-      return idx >= 0 && idx < REGN ? arg_regs[idx] : 0;
++      return idx >= 0 && idx < W64_REGN ? w64_regs[idx] : 0;
+ }
+ 
+ /* Generate function call. The function address is pushed first, then
+@@ -788,7 +800,7 @@ static int using_regs(int size)
+ 
+ /* Return the number of registers needed to return the struct, or 0 if
+    returning via struct pointer. */
+-ST_FUNC int gfunc_sret(CType *vt, int variadic, CType *ret, int *ret_align, int *regsize)
++static int w64_sret(CType *vt, CType *ret, int *ret_align, int *regsize)
+ {
+     int size, align;
+     *ret_align = 1; // Never have to re-align return values for x86-64
+@@ -821,10 +833,13 @@ static int gfunc_arg_size(CType *type) {
+     return type_size(type, &align);
+ }
+ 
+-void gfunc_call(int nb_args)
++static void w64_call(int nb_args)
+ {
+     int size, r, args_size, i, d, bt, struct_size;
+     int arg;
++#ifndef TCC_TARGET_PE
++    int area;
++#endif
+ 
+ #ifdef CONFIG_TCC_BCHECK
+     if (tcc_state->do_bounds_check)
+@@ -833,8 +848,19 @@ void gfunc_call(int nb_args)
+ 
+     save_regs(nb_args);
+ 
+-    args_size = (nb_args < REGN ? REGN : nb_args) * PTR_SIZE;
++    args_size = (nb_args < W64_REGN ? W64_REGN : nb_args) * PTR_SIZE;
+     arg = nb_args;
++#ifndef TCC_TARGET_PE
++    /* on ELF the area is taken for each call */
++    area = args_size;
++    for(i = 0; i < nb_args; i++) {
++        size = gfunc_arg_size(&vtop[-i].type);
++        if (!using_regs(size))
++            area += (size + 15) & ~15;
++    }
++    area = (area + 15) & ~15;
++    oad(0xec8148, area); /* sub $area, %rsp */
++#endif
+ 
+     /* for struct arguments, we need to call memcpy and the function
+        call breaks register passing arguments we are preparing.
+@@ -871,8 +897,10 @@ void gfunc_call(int nb_args)
+         }
+     }
+ 
++#ifdef TCC_TARGET_PE
+     if (func_scratch < struct_size)
+         func_scratch = struct_size;
++#endif
+ 
+     arg = nb_args;
+     struct_size = args_size;
+@@ -885,12 +913,12 @@ void gfunc_call(int nb_args)
+         if (!using_regs(size)) {
+             /* align to stack align size */
+             size = (size + 15) & ~15;
+-            if (arg >= REGN) {
++            if (arg >= W64_REGN) {
+                 d = get_reg(RC_INT);
+                 gen_offs_sp(0x8d, d, struct_size);
+                 gen_offs_sp(0x89, d, arg*8);
+             } else {
+-                d = arg_prepare_reg(arg);
++                d = w64_prepare_reg(arg);
+                 gen_offs_sp(0x8d, d, struct_size);
+             }
+             struct_size += size;
+@@ -898,14 +926,14 @@ void gfunc_call(int nb_args)
+             if (is_sse_float(vtop->type.t)) {
+ 		if (tcc_state->nosse)
+ 		  tcc_error("SSE disabled");
+-                if (arg >= REGN) {
++                if (arg >= W64_REGN) {
+                     gv(RC_XMM0);
+                     /* movq %xmm0, j*8(%rsp) */
+                     gen_offs_sp(0xd60f66, 0x100, arg*8);
+                 } else {
+                     /* Load directly to xmmN register */
+                     gv(RC_XMM0 << arg);
+-                    d = arg_prepare_reg(arg);
++                    d = w64_prepare_reg(arg);
+                     /* mov %xmmN, %rxx */
+                     o(0x66);
+                     orex(1,d,0, 0x7e0f);
+@@ -919,10 +947,10 @@ void gfunc_call(int nb_args)
+                 }
+                 
+                 r = gv(RC_INT);
+-                if (arg >= REGN) {
++                if (arg >= W64_REGN) {
+                     gen_offs_sp(0x89, r, arg*8);
+                 } else {
+-                    d = arg_prepare_reg(arg);
++                    d = w64_prepare_reg(arg);
+                     orex(1,d,r,0x89); /* mov */
+                     o(0xc0 + REG_VALUE(r) * 8 + REG_VALUE(d));
+                 }
+@@ -941,6 +969,7 @@ void gfunc_call(int nb_args)
+     
+     gcall_or_jmp(0);
+ 
++#ifdef TCC_TARGET_PE
+     if ((vtop->r & VT_SYM) && vtop->sym->v == TOK_alloca) {
+         /* need to add the "func_scratch" area after alloca */
+         o(0x48); func_alloca = oad(0x05, func_alloca); /* add $NN, %rax */
+@@ -949,36 +978,30 @@ void gfunc_call(int nb_args)
+             gen_bounds_call(TOK___bound_alloca_nr); /* new region */
+ #endif
+     }
++#else
++    gadd_sp(area);
++#endif
+     vtop--;
+ }
+ 
+-#define FUNC_PROLOG_SIZE 11
+-
+-/* generate function prolog of type 't' */
+-void gfunc_prolog(Sym *func_sym)
++/* the parameters: the caller has room for those in registers below
++   the others */
++static void w64_params(Sym *func_sym)
+ {
+     CType *func_type = &func_sym->type;
+     int addr, reg_param_index, bt, size;
+     Sym *sym;
+     CType *type;
+ 
+-    func_ret_sub = 0;
+-    func_scratch = 32;
+-    func_alloca = 0;
+-    loc = 0;
+-
+     addr = PTR_SIZE * 2;
+-    ind += FUNC_PROLOG_SIZE;
+-    func_sub_sp_offset = ind;
+     reg_param_index = 0;
+-
+     sym = func_type->ref;
+ 
+     /* if the function returns a structure, then add an
+        implicit pointer parameter */
+     size = gfunc_arg_size(&func_vt);
+     if (!using_regs(size)) {
+-        gen_modrm64(0x89, arg_regs[reg_param_index], VT_LOCAL, NULL, addr);
++        gen_modrm64(0x89, w64_regs[reg_param_index], VT_LOCAL, NULL, addr);
+         func_vc = addr;
+         reg_param_index++;
+         addr += 8;
+@@ -990,12 +1013,12 @@ void gfunc_prolog(Sym *func_sym)
+         bt = type->t & VT_BTYPE;
+         size = gfunc_arg_size(type);
+         if (!using_regs(size)) {
+-            if (reg_param_index < REGN) {
+-                gen_modrm64(0x89, arg_regs[reg_param_index], VT_LOCAL, NULL, addr);
++            if (reg_param_index < W64_REGN) {
++                gen_modrm64(0x89, w64_regs[reg_param_index], VT_LOCAL, NULL, addr);
+             }
+             gfunc_set_param(sym, addr, 1);
+         } else {
+-            if (reg_param_index < REGN) {
++            if (reg_param_index < W64_REGN) {
+                 /* save arguments passed by register */
+                 if ((bt == VT_FLOAT) || (bt == VT_DOUBLE)) {
+ 		    if (tcc_state->nosse)
+@@ -1003,7 +1026,7 @@ void gfunc_prolog(Sym *func_sym)
+                     /* movq */
+                     gen_modrm32(0xd60f66, reg_param_index, VT_LOCAL, NULL, addr);
+                 } else {
+-                    gen_modrm64(0x89, arg_regs[reg_param_index], VT_LOCAL, NULL, addr);
++                    gen_modrm64(0x89, w64_regs[reg_param_index], VT_LOCAL, NULL, addr);
+                 }
+             }
+             gfunc_set_param(sym, addr, 0);
+@@ -1012,13 +1035,39 @@ void gfunc_prolog(Sym *func_sym)
+         reg_param_index++;
+     }
+ 
+-    while (reg_param_index < REGN) {
++    while (reg_param_index < W64_REGN) {
+         if (func_var) {
+-            gen_modrm64(0x89, arg_regs[reg_param_index], VT_LOCAL, NULL, addr);
++            gen_modrm64(0x89, w64_regs[reg_param_index], VT_LOCAL, NULL, addr);
+             addr += 8;
+         }
+         reg_param_index++;
+     }
++}
++
++#ifdef TCC_TARGET_PE
++
++ST_FUNC int gfunc_sret(CType *vt, int variadic, CType *ret, int *ret_align, int *regsize)
++{
++    return w64_sret(vt, ret, ret_align, regsize);
++}
++
++void gfunc_call(int nb_args)
++{
++    w64_call(nb_args);
++}
++
++#define FUNC_PROLOG_SIZE 11
++
++/* generate function prolog of type 't' */
++void gfunc_prolog(Sym *func_sym)
++{
++    func_ret_sub = 0;
++    func_scratch = 32;
++    func_alloca = 0;
++    loc = 0;
++    ind += FUNC_PROLOG_SIZE;
++    func_sub_sp_offset = ind;
++    w64_params(func_sym);
+ #ifdef CONFIG_TCC_BCHECK
+     if (tcc_state->do_bounds_check)
+         gen_bounds_prolog();
+@@ -1073,15 +1122,6 @@ void gfunc_epilog(void)
+ 
+ #else
+ 
+-static void gadd_sp(int val)
+-{
+-    if (val == (signed char)val) {
+-        o(0xc48348);
+-        g(val);
+-    } else {
+-        oad(0xc48148, val); /* add $xxx, %rsp */
+-    }
+-}
+ 
+ typedef enum X86_64_Mode {
+   x86_64_mode_none,
+@@ -1229,9 +1269,15 @@ ST_FUNC int classify_x86_64_va_arg(CType *ty)
+ 
+ /* Return the number of registers needed to return the struct, or 0 if
+    returning via struct pointer. */
++static int func_ms; /* the current function is ms_abi */
++
+ ST_FUNC int gfunc_sret(CType *vt, int variadic, CType *ret, int *ret_align, int *regsize)
+ {
+     int size, align, reg_count;
++    /* asked at a call (the function on the value stack) or at a return */
++    if ((vtop->type.t & VT_BTYPE) == VT_FUNC
++        ? vtop->type.ref->f.func_call == FUNC_MSABI : func_ms)
++        return w64_sret(vt, ret, ret_align, regsize);
+     if (classify_x86_64_arg(vt, ret, &size, &align, &reg_count) == x86_64_mode_memory)
+         return 0;
+     *ret_align = 1; // Never have to re-align return values for x86-64
+@@ -1263,7 +1309,13 @@ void gfunc_call(int nb_args)
+     int nb_reg_args = 0;
+     int nb_sse_args = 0;
+     int sse_reg, gen_reg;
+-    char *onstack = tcc_malloc((nb_args + 1) * sizeof (char));
++    char *onstack;
++
++    if (vtop[-nb_args].type.ref->f.func_call == FUNC_MSABI) {
++        w64_call(nb_args);
++        return;
++    }
++    onstack = tcc_malloc((nb_args + 1) * sizeof (char));
+ 
+ #ifdef CONFIG_TCC_BCHECK
+     if (tcc_state->do_bounds_check)
+@@ -1475,6 +1527,24 @@ void gfunc_prolog(Sym *func_sym)
+     ind += FUNC_PROLOG_SIZE;
+     func_sub_sp_offset = ind;
+     func_ret_sub = 0;
++    func_ms = sym->f.func_call == FUNC_MSABI;
++    if (func_ms) {
++        if (func_var)
++            tcc_error("variadic ms_abi functions are not supported");
++        w64_params(func_sym);
++        /* %rsi, %rdi and %xmm6-15 are callee-saved there */
++        gen_modrm64(0x89, TREG_RSI, VT_LOCAL, NULL, -8);
++        gen_modrm64(0x89, TREG_RDI, VT_LOCAL, NULL, -16);
++        loc = -16;
++        if (!tcc_state->nosse)
++            for (i = 6; i < 16; i++)
++                gen_modrm32(0x110f, i, VT_LOCAL, NULL, loc -= 16); /* movups */
++#ifdef CONFIG_TCC_BCHECK
++        if (tcc_state->do_bounds_check)
++            gen_bounds_prolog();
++#endif
++        return;
++    }
+     ret_mode = classify_x86_64_arg(&func_vt, NULL, &size, &align, &reg_count);
+ 
+     if (func_var) {
+@@ -1614,12 +1684,19 @@ void gfunc_prolog(Sym *func_sym)
+ /* generate function epilog */
+ void gfunc_epilog(void)
+ {
+-    int v, saved_ind;
++    int v, saved_ind, i;
+ 
+ #ifdef CONFIG_TCC_BCHECK
+     if (tcc_state->do_bounds_check)
+         gen_bounds_epilog();
+ #endif
++    if (func_ms) {
++        gen_modrm64(0x8b, TREG_RSI, VT_LOCAL, NULL, -8);
++        gen_modrm64(0x8b, TREG_RDI, VT_LOCAL, NULL, -16);
++        if (!tcc_state->nosse)
++            for (i = 6; i < 16; i++)
++                gen_modrm32(0x100f, i, VT_LOCAL, NULL, -16 - (i - 5) * 16);
++    }
+     o(0xc9); /* leave */
+     if (func_ret_sub == 0) {
+         o(0xc3); /* ret */

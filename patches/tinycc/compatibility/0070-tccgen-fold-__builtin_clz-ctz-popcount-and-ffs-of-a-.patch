@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 15:41:50 +0200
+Subject: [PATCH] tccgen: fold __builtin_clz, ctz, popcount and ffs of a
+ constant
+
+The Linux kernel's ilog2() uses them in array sizes, designators and
+_Static_assert, where tcc said "constant expression expected".  The
+'l' forms have the width of long.  Other arguments still call libtcc1.
+---
+ tccgen.c                                | 42 +++++++++++++++++++++++++
+ tcctok.h                                | 13 ++++++++
+ tests/tests2/218_builtin_bitscan.c      | 33 +++++++++++++++++++
+ tests/tests2/218_builtin_bitscan.expect |  4 +++
+ 4 files changed, 92 insertions(+)
+ create mode 100644 tests/tests2/218_builtin_bitscan.c
+ create mode 100644 tests/tests2/218_builtin_bitscan.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 8d2350e..3039abe 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -5734,6 +5734,42 @@ static void parse_builtin_params(int nc, const char *args)
+         nocode_wanted--;
+ }
+ 
++/* __builtin_{clz,ctz,popcount,ffs}{,l,ll} of a constant are constant (the
++   Linux kernel's ilog2() in constant expressions), else a libtcc1 call */
++static void gen_bitscan(int t)
++{
++    int kind = (t - TOK_builtin_clz) / 3, w = (t - TOK_builtin_clz) % 3;
++    int bits = w == 2 || (w == 1 && LONG_SIZE == 8) ? 64 : 32, n = 0;
++    uint64_t v;
++
++    parse_builtin_params(0, "e");
++    gen_cast_s(bits == 64 ? VT_LLONG | VT_UNSIGNED : VT_INT | VT_UNSIGNED);
++    if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) != VT_CONST) {
++        vpush_helper_func(t);
++        vswap();
++        gfunc_call(1);
++        vpushi(0);
++        vtop->r = REG_IRET;
++        return;
++    }
++    v = vtop->c.i;
++    if (kind == 2) {                    /* popcount */
++        for (; v; v >>= 1)
++            n += v & 1;
++    } else if (!v) {
++        n = kind == 3 ? 0 : bits;       /* clz and ctz of 0 are undefined */
++    } else if (kind == 0) {             /* clz */
++        for (; !(v >> (bits - 1)); v <<= 1)
++            n++;
++    } else {                            /* ctz, ffs */
++        for (; !(v & 1); v >>= 1)
++            n++;
++        n += kind == 3;
++    }
++    vpop();
++    vpushi(n);
++}
++
+ static void parse_atomic(int atok)
+ {
+     int size, align, arg, t, save = 0;
+@@ -6099,6 +6135,12 @@ ST_FUNC void unary(void)
+         if (!fold_str_builtin(tok))
+             goto tok_identifier;
+         break;
++    case TOK_builtin_clz: case TOK_builtin_clzl: case TOK_builtin_clzll:
++    case TOK_builtin_ctz: case TOK_builtin_ctzl: case TOK_builtin_ctzll:
++    case TOK_builtin_popcount: case TOK_builtin_popcountl: case TOK_builtin_popcountll:
++    case TOK_builtin_ffs: case TOK_builtin_ffsl: case TOK_builtin_ffsll:
++        gen_bitscan(tok);
++        break;
+     case TOK_builtin_bswap16:
+     case TOK_builtin_bswap32:
+     case TOK_builtin_bswap64:
+diff --git a/tcctok.h b/tcctok.h
+index 2cdc0e1..e6b16ea 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -185,6 +185,19 @@
+      DEF(TOK_builtin_bswap64, "__builtin_bswap64")
+      DEF(TOK_builtin_strlen, "__builtin_strlen")
+      DEF(TOK_builtin_strcmp, "__builtin_strcmp")
++     /* in this order: see gen_bitscan() */
++     DEF(TOK_builtin_clz, "__builtin_clz")
++     DEF(TOK_builtin_clzl, "__builtin_clzl")
++     DEF(TOK_builtin_clzll, "__builtin_clzll")
++     DEF(TOK_builtin_ctz, "__builtin_ctz")
++     DEF(TOK_builtin_ctzl, "__builtin_ctzl")
++     DEF(TOK_builtin_ctzll, "__builtin_ctzll")
++     DEF(TOK_builtin_popcount, "__builtin_popcount")
++     DEF(TOK_builtin_popcountl, "__builtin_popcountl")
++     DEF(TOK_builtin_popcountll, "__builtin_popcountll")
++     DEF(TOK_builtin_ffs, "__builtin_ffs")
++     DEF(TOK_builtin_ffsl, "__builtin_ffsl")
++     DEF(TOK_builtin_ffsll, "__builtin_ffsll")
+      /*DEF(TOK_builtin_va_list, "__builtin_va_list")*/
+ #if defined TCC_TARGET_PE && defined TCC_TARGET_X86_64
+      DEF(TOK_builtin_va_start, "__builtin_va_start")
+diff --git a/tests/tests2/218_builtin_bitscan.c b/tests/tests2/218_builtin_bitscan.c
+new file mode 100644
+index 0000000..7d60d28
+--- /dev/null
++++ b/tests/tests2/218_builtin_bitscan.c
+@@ -0,0 +1,33 @@
++#include <stdio.h>
++
++#define LBITS (int)(sizeof(long) * 8)
++
++/* constant arguments give constant expressions */
++_Static_assert(__builtin_clz(1) == 31, "clz");
++_Static_assert(__builtin_clzll(1) == 63, "clzll");
++_Static_assert(__builtin_clzl(1) == LBITS - 1, "clzl: the width of long");
++_Static_assert(__builtin_ctz(0x80) == 7, "ctz");
++_Static_assert(__builtin_ctzll(1ULL << 40) == 40, "ctzll");
++_Static_assert(__builtin_popcount(-1) == 32, "popcount");
++_Static_assert(__builtin_popcountll(-1) == 64, "popcountll");
++_Static_assert(__builtin_popcountl(-1) == LBITS, "popcountl");
++_Static_assert(__builtin_ffs(0) == 0 && __builtin_ffs(8) == 4, "ffs");
++_Static_assert(__builtin_ffsll(1ULL << 63) == 64, "ffsll");
++static int a[__builtin_ctz(16)];
++static int b[] = { [__builtin_popcount(0xff)] = 1 };
++
++volatile unsigned long long x = 0x0000100000000100ULL;
++
++int main(void)
++{
++    unsigned u = (unsigned)x;
++    printf("%d %d\n", (int)(sizeof a / sizeof a[0]), (int)(sizeof b / sizeof b[0]));
++    /* anything else is a call to libtcc1 */
++    printf("%d %d %d %d\n", __builtin_clz(u), __builtin_ctz(u),
++           __builtin_popcount(u), __builtin_ffs(u));
++    printf("%d %d %d %d\n", __builtin_clzll(x), __builtin_ctzll(x),
++           __builtin_popcountll(x), __builtin_ffsll(x));
++    printf("%d %d %d\n", __builtin_clzl(1) == LBITS - 1, __builtin_ctzl(u),
++           __builtin_popcountl(u));
++    return 0;
++}
+diff --git a/tests/tests2/218_builtin_bitscan.expect b/tests/tests2/218_builtin_bitscan.expect
+new file mode 100644
+index 0000000..43304d0
+--- /dev/null
++++ b/tests/tests2/218_builtin_bitscan.expect
+@@ -0,0 +1,4 @@
++4 9
++23 8 1 9
++19 8 2 9
++1 8 1

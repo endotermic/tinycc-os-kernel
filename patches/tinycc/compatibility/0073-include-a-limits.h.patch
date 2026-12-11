@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 16:09:16 +0200
+Subject: [PATCH] include: a limits.h
+
+With __GNUC__ defined (-D__GNUC__=4, which code written for gcc may
+need), glibc's <limits.h> leaves the ISO limits to the compiler's own
+limits.h and #include_next's it: "include file 'limits.h' not found".
+
+The new file includes the C library's first, then defines each limit
+that it, or the program before, did not define.  musl defines them all
+itself, glibc then none.
+---
+ include/limits.h                 | 70 ++++++++++++++++++++++++++++++++
+ tests/tests2/221_limits_h.c      | 20 +++++++++
+ tests/tests2/221_limits_h.expect |  5 +++
+ tests/tests2/Makefile            |  3 ++
+ 4 files changed, 98 insertions(+)
+ create mode 100644 include/limits.h
+ create mode 100644 tests/tests2/221_limits_h.c
+ create mode 100644 tests/tests2/221_limits_h.expect
+
+diff --git a/include/limits.h b/include/limits.h
+new file mode 100644
+index 0000000..fd5cadc
+--- /dev/null
++++ b/include/limits.h
+@@ -0,0 +1,70 @@
++/* tcc's limits.h, in front of the C library's.  With __GNUC__ defined,
++   glibc's <limits.h> expects the compiler's file to define the ISO
++   limits (it looks for gcc's _GCC_LIMITS_H_) and does not define them
++   itself.  So the C library's file comes first, and what it, or the
++   program, left undefined is defined here. */
++#define _GCC_LIMITS_H_
++#if __has_include_next(<limits.h>)
++#include_next <limits.h>
++#endif
++
++#ifndef CHAR_BIT
++#define CHAR_BIT 8
++#endif
++#ifndef SCHAR_MAX
++#define SCHAR_MAX 127
++#endif
++#ifndef SCHAR_MIN
++#define SCHAR_MIN (-128)
++#endif
++#ifndef UCHAR_MAX
++#define UCHAR_MAX 255
++#endif
++#ifndef CHAR_MIN
++#ifdef __CHAR_UNSIGNED__
++#define CHAR_MIN 0
++#define CHAR_MAX UCHAR_MAX
++#else
++#define CHAR_MIN SCHAR_MIN
++#define CHAR_MAX SCHAR_MAX
++#endif
++#endif
++#ifndef SHRT_MAX
++#define SHRT_MAX 32767
++#endif
++#ifndef SHRT_MIN
++#define SHRT_MIN (-32768)
++#endif
++#ifndef USHRT_MAX
++#define USHRT_MAX 65535
++#endif
++#ifndef INT_MAX
++#define INT_MAX __INT_MAX__
++#endif
++#ifndef INT_MIN
++#define INT_MIN (-INT_MAX - 1)
++#endif
++#ifndef UINT_MAX
++#define UINT_MAX (INT_MAX * 2U + 1)
++#endif
++#ifndef LONG_MAX
++#define LONG_MAX __LONG_MAX__
++#endif
++#ifndef LONG_MIN
++#define LONG_MIN (-LONG_MAX - 1L)
++#endif
++#ifndef ULONG_MAX
++#define ULONG_MAX (LONG_MAX * 2UL + 1)
++#endif
++#ifndef LLONG_MAX
++#define LLONG_MAX __LONG_LONG_MAX__
++#endif
++#ifndef LLONG_MIN
++#define LLONG_MIN (-LLONG_MAX - 1LL)
++#endif
++#ifndef ULLONG_MAX
++#define ULLONG_MAX (LLONG_MAX * 2ULL + 1)
++#endif
++#ifndef MB_LEN_MAX
++#define MB_LEN_MAX 16
++#endif
+diff --git a/tests/tests2/221_limits_h.c b/tests/tests2/221_limits_h.c
+new file mode 100644
+index 0000000..30767cf
+--- /dev/null
++++ b/tests/tests2/221_limits_h.c
+@@ -0,0 +1,20 @@
++#include <stdio.h>
++
++/* defined by the program before, as the Linux kernel's tools do */
++#define UINT_MAX 0xffffffffU
++#include <limits.h>
++#include <limits.h>
++
++#if INT_MAX != 2147483647 || LLONG_MAX != 9223372036854775807LL
++#error wrong limits
++#endif
++
++int main(void)
++{
++    printf("%d %d %d %d %d\n", CHAR_BIT, SCHAR_MIN, SCHAR_MAX, UCHAR_MAX, MB_LEN_MAX >= 1);
++    printf("%d %d %d\n", CHAR_MIN == (char)CHAR_MIN, SHRT_MIN, USHRT_MAX);
++    printf("%d %u %u\n", INT_MIN, UINT_MAX, (unsigned)ULONG_MAX);
++    printf("%d %d\n", LONG_MAX == (long)(~0UL >> 1), ULONG_MAX == ~0UL);
++    printf("%lld %llu\n", LLONG_MIN, ULLONG_MAX);
++    return 0;
++}
+diff --git a/tests/tests2/221_limits_h.expect b/tests/tests2/221_limits_h.expect
+new file mode 100644
+index 0000000..c3c0706
+--- /dev/null
++++ b/tests/tests2/221_limits_h.expect
+@@ -0,0 +1,5 @@
++8 -128 127 255 1
++1 -32768 65535
++-2147483648 4294967295 4294967295
++1 1
++-9223372036854775808 18446744073709551615
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index bdf2dab..26fdcfa 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -211,6 +211,9 @@ GEN-ALWAYS =
+ 220_pragma_visibility.test: T1 = \
+     $(TCC) -c $1 -o $*.o && $(TCC) -DREADER -run $(SRC)/219_hidden_direct.c $*.o
+ 
++# glibc's limits.h then expects the compiler's one
++221_limits_h.test: FLAGS += -D__GNUC__=4
++
+ # constructor/destructor
+ 108_constructor.test: NORUN = true
+ 

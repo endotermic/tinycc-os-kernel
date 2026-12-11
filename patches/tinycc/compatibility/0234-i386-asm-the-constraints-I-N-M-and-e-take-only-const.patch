@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 11:32:59 +0200
+Subject: [PATCH] i386-asm: the constraints I, N, M and e take only constants
+ in their range
+
+    asm("bt %2, %1" : ... : "m"(*a), "Ir"(65));
+
+assembled "bt $65": the immediate of bt is taken modulo the operand
+size, so it tested bit 1.  As with gcc, I takes 0..31, N 0..255, M
+0..3 and e a 32-bit signed value; another constant goes to the next
+alternative of the constraint (here a register).
+---
+ i386-asm.c                                   |  8 +++++-
+ tests/tests2/297_asm_constraint_range.c      | 26 ++++++++++++++++++++
+ tests/tests2/297_asm_constraint_range.expect |  2 ++
+ tests/tests2/Makefile                        |  2 +-
+ 4 files changed, 36 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/297_asm_constraint_range.c
+ create mode 100644 tests/tests2/297_asm_constraint_range.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index ef6f509..2391857 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -2387,11 +2387,17 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
+         case 'i':
+             if (!((op->vt->r & (VT_VALMASK | VT_LVAL)) == VT_CONST))
+                 goto try_next;
++            /* 'e': a 32-bit signed constant */
++            if (c == 'e' && !(op->vt->r & VT_SYM)
++                && op->vt->c.i != (int32_t)op->vt->c.i)
++                goto try_next;
+             break;
+         case 'I':
+         case 'N':
+         case 'M':
+-            if (!((op->vt->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST))
++            /* 0..31, 0..255, 0..3, as with gcc */
++            if (!((op->vt->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST)
++                || (uint64_t)op->vt->c.i > (c == 'I' ? 31 : c == 'N' ? 255 : 3))
+                 goto try_next;
+             break;
+         case 'm':
+diff --git a/tests/tests2/297_asm_constraint_range.c b/tests/tests2/297_asm_constraint_range.c
+new file mode 100644
+index 0000000..21010a3
+--- /dev/null
++++ b/tests/tests2/297_asm_constraint_range.c
+@@ -0,0 +1,26 @@
++/* the x86 constraints I, N and e take only constants in their range:
++   another one goes to the next alternative */
++#include <stdio.h>
++
++unsigned int w[16] = { 0, 0, 2, 0, 0, 0, 0, 0, 16 };
++
++int main(void)
++{
++    unsigned char c;
++    long long x;
++
++    /* "bt $65" would test bit 1 */
++    asm("bt %2, %1\n\tsetc %0" : "=qm"(c) : "m"(w[0]), "Ir"(65));
++    printf("%d", c);
++    asm("bt %2, %1\n\tsetc %0" : "=qm"(c) : "m"(w[0]), "Nr"(260));
++    printf(" %d", c);
++    asm("btl %2, %1\n\tsetc %0" : "=qm"(c) : "m"(w[0]), "Ir"(1));
++    printf(" %d\n", c);
++#ifdef __x86_64__
++    asm("mov %1, %0" : "=r"(x) : "er"(1LL << 40));
++#else
++    x = 1LL << 40;
++#endif
++    printf("%llx\n", x);
++    return 0;
++}
+diff --git a/tests/tests2/297_asm_constraint_range.expect b/tests/tests2/297_asm_constraint_range.expect
+new file mode 100644
+index 0000000..1b1bef7
+--- /dev/null
++++ b/tests/tests2/297_asm_constraint_range.expect
+@@ -0,0 +1,2 @@
++1 1 0
++10000000000
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 49d43f6..fac9e77 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -45,7 +45,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 184_asm_binary_const.test # x86 asm
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+- SKIP += 191_asm_modifier_a.test # x86 asm
++ SKIP += 191_asm_modifier_a.test 297_asm_constraint_range.test # x86 asm
+  SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 279_asm_set_alias.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test 286_asm_dead_code.test # x86 asm
+  SKIP += 255_output_asm.test 256_output_asm_text.test # -S on x86 only
+  SKIP += 192_shift_by_one.test # x86 code

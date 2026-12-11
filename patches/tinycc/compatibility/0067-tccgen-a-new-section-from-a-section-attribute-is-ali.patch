@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 15:19:54 +0200
+Subject: [PATCH] tccgen: a new section from a section attribute is aligned
+ like its contents
+
+new_section() starts a section at the pointer size; GNU as starts it
+at 1 and section_add() raises it to the alignment of what is put in
+it, as tccasm already does for .section.  With one small variable per
+section, tcc padded each to 8 bytes: the Linux kernel puts its per-cpu
+"cache hot" variables in sections of their own and its linker script
+asserts that they fit a cache line, which failed with tcc (72 bytes
+instead of gcc's 55).  A function keeps the alignment of .text.
+---
+ tccgen.c                              |  5 +++++
+ tests/tests2/215_section_align.c      | 21 +++++++++++++++++++++
+ tests/tests2/215_section_align.expect |  2 ++
+ tests/tests2/Makefile                 |  2 ++
+ 4 files changed, 30 insertions(+)
+ create mode 100644 tests/tests2/215_section_align.c
+ create mode 100644 tests/tests2/215_section_align.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 76bc926..d288ec6 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -4127,6 +4127,9 @@ redo:
+             n = tcc_state->nb_sections;
+             ad->section = find_section(tcc_state, astr);
+             ad->new_section = n < tcc_state->nb_sections;
++            /* aligned like its contents, as with GNU as */
++            if (ad->new_section)
++                ad->section->sh_addralign = 1;
+             skip(')');
+             break;
+         case TOK_ALIAS1:
+@@ -9240,6 +9243,8 @@ static int decl(int l)
+                         cur_text_section = ad.section;
+                         if (ad.new_section)
+                             ad.section->sh_flags = text_section->sh_flags;
++                        if (ad.section->sh_addralign < text_section->sh_addralign)
++                            ad.section->sh_addralign = text_section->sh_addralign;
+                         //tcc_warning("attr.section %s %04x", cur_text_section->name,  cur_text_section->sh_flags);
+                     }
+                     gen_function(sym);
+diff --git a/tests/tests2/215_section_align.c b/tests/tests2/215_section_align.c
+new file mode 100644
+index 0000000..7685c6c
+--- /dev/null
++++ b/tests/tests2/215_section_align.c
+@@ -0,0 +1,21 @@
++#include <stdio.h>
++
++/* a section of its own is aligned like its contents, as with GNU as:
++   the linker then packs these as gcc's (the Linux kernel's per-cpu
++   "cache hot" data, checked against a cache line by its linker script) */
++char a __attribute__((section(".data.t1"))) = 1;
++char b __attribute__((section(".data.t2"))) = 2;
++short c __attribute__((section(".data.t3"))) = 3;
++char d __attribute__((section(".data.t4"))) = 4;
++int e __attribute__((section(".data.t5"))) = 5;
++
++/* a function keeps the alignment of .text */
++__attribute__((section(".text.t6"))) int f(void) { return a + b + c + d + e; }
++
++int main(void)
++{
++    printf("%d %d %d %d\n", (int)(&b - &a), (int)((char *)&c - &b),
++           (int)(&d - (char *)&c), (int)((char *)&e - &d));
++    printf("%d\n", f());
++    return 0;
++}
+diff --git a/tests/tests2/215_section_align.expect b/tests/tests2/215_section_align.expect
+new file mode 100644
+index 0000000..4604040
+--- /dev/null
++++ b/tests/tests2/215_section_align.expect
+@@ -0,0 +1,2 @@
++1 1 2 4
++15
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 6293df2..f7ba146 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -71,6 +71,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 212_builtin_trap.test # fork
++ SKIP += 215_section_align.test # ELF sections
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+  SKIP += 106_versym.test # no pthread_condattr_setpshared
+@@ -83,6 +84,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 148_linker_symbols.test # ELF linker tests
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
++ SKIP += 215_section_align.test # ELF sections
+ endif
+ ifeq ($(CONFIG_pie),yes)
+  SKIP += 148_linker_symbols.test # PIE executables do not use copy relocations

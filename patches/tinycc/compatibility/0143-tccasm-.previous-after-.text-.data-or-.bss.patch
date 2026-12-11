@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 13:31:00 +0200
+Subject: [PATCH] tccasm: .previous after .text, .data or .bss
+
+Only .section set the previous section: ".text ... .previous" was an
+error ("no previous section referenced") or went to an older section.
+---
+ tccasm.c                         | 1 +
+ tests/tests2/189_asm_data.c      | 3 ++-
+ tests/tests2/189_asm_data.expect | 5 +++++
+ 3 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/tccasm.c b/tccasm.c
+index 9c0b6c1..8f3fac3 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -902,6 +902,7 @@ static void asm_parse_directive(TCCState *s1, int global)
+                 sprintf(sname, "%s%d", get_tok_str(tok1, NULL), n);
+             else
+                 sprintf(sname, "%s", get_tok_str(tok1, NULL));
++            last_text_section = cur_text_section;
+             use_section(s1, sname);
+ 	}
+ 	break;
+diff --git a/tests/tests2/189_asm_data.c b/tests/tests2/189_asm_data.c
+index 36b4e03..42bf473 100644
+--- a/tests/tests2/189_asm_data.c
++++ b/tests/tests2/189_asm_data.c
+@@ -33,7 +33,8 @@
+     I(octa2, ".octa 1234567890123456789012345678901234567, -1") \
+     I(octa3, ".octa 0b101, 017, -0x10000000000000000") \
+     I(land, ".byte 1 && 2, 0 && 1, 2 > 1 && 3, 5 == 5 && 2 == 2, -1 && 1") \
+-    I(lor, ".byte 1 || 0, 0 || 0, 0 && 1 || 1, 1 || 0 && 0, (3 && 4) + 1")
++    I(lor, ".byte 1 || 0, 0 || 0, 0 && 1 || 1, 1 || 0 && 0, (3 && 4) + 1") \
++    I(prev, ".section .text.p\n.previous\n.text\n.previous\n.byte 1")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ ITEMS
+diff --git a/tests/tests2/189_asm_data.expect b/tests/tests2/189_asm_data.expect
+index 29b369a..ac61c93 100644
+--- a/tests/tests2/189_asm_data.expect
++++ b/tests/tests2/189_asm_data.expect
+@@ -25,3 +25,8 @@ sall %cl, %ebx: d3 e3
+ .octa 0b101, 017, -0x10000000000000000: 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0f 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ff ff ff ff ff ff ff ff
+ .byte 1 && 2, 0 && 1, 2 > 1 && 3, 5 == 5 && 2 == 2, -1 && 1: 01 00 01 01 01
+ .byte 1 || 0, 0 || 0, 0 && 1 || 1, 1 || 0 && 0, (3 && 4) + 1: 01 00 01 01 02
++.section .text.p
++.previous
++.text
++.previous
++.byte 1: 01

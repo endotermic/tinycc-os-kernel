@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 14:04:49 +0200
+Subject: [PATCH] x86-asm: leave out an override of the default segment
+
+    mov %ds:(%rax), %rbx
+    mov %ss:(%rsp), %rbx
+
+got a 3e or 36 prefix; GNU as leaves it out, the operand uses that
+segment anyway: %ss with a base of %esp or %ebp (also %rsp and %rbp,
+not %r12 and %r13), else %ds.
+---
+ i386-asm.c                         | 8 ++++++++
+ tests/tests2/159_x86_64_asm.c      | 6 +++++-
+ tests/tests2/159_x86_64_asm.expect | 4 ++++
+ 3 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index ffc4564..938a502 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -962,6 +962,14 @@ again:
+     /* now generates the operation */
+     if (OPCT_IS(pa->instr_type, OPC_FWAIT))
+         g(0x9b);
++    if (seg_prefix) {
++        /* as GNU as, no override of the segment used anyway:
++           %ss with a base of %esp or %ebp, else %ds */
++        for (i = 0; i < nb_ops && !(ops[i].type & OP_EA); i++)
++            ;
++        if (i < nb_ops && seg_prefix == (ops[i].reg == 4 || ops[i].reg == 5 ? 0x36 : 0x3e))
++            seg_prefix = 0;
++    }
+     if (seg_prefix)
+         g(seg_prefix);
+ #ifdef TCC_TARGET_X86_64
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index a920f49..06292ca 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -25,7 +25,11 @@
+     I(seg1, "mov %gs,%rax") \
+     I(seg2, "mov %r9,%fs") \
+     I(scale1, "mov 4(%rax, 1), %rbx") \
+-    I(scale2, "mov (%rbp, 1), %ecx")
++    I(scale2, "mov (%rbp, 1), %ecx") \
++    I(dseg1, "mov %ds:(%rax),%rbx") \
++    I(dseg2, "mov %ss:(%rsp),%rbx") \
++    I(dseg3, "mov %ss:(%r12),%rbx") \
++    I(dseg4, "mov %ds:(%rbp),%rbx")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index f7155fc..bb50d28 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -15,3 +15,7 @@ mov %gs,%rax: 8c e8
+ mov %r9,%fs: 41 8e e1
+ mov 4(%rax, 1), %rbx: 48 8b 58 04
+ mov (%rbp, 1), %ecx: 8b 4d 00
++mov %ds:(%rax),%rbx: 48 8b 18
++mov %ss:(%rsp),%rbx: 48 8b 1c 24
++mov %ss:(%r12),%rbx: 36 49 8b 1c 24
++mov %ds:(%rbp),%rbx: 3e 48 8b 5d 00

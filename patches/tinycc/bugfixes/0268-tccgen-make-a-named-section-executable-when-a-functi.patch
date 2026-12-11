@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 12:22:48 +0200
+Subject: [PATCH] tccgen: make a named section executable when a function is
+ defined in it
+
+The text flags were set only when the function definition created the
+section.  When a prior declaration with the section attribute had
+created it already, it stayed a data section, and calling the function
+crashed.
+---
+ tccgen.c                                  |  4 ++--
+ tests/tests2/167_section_func_decl.c      | 18 ++++++++++++++++++
+ tests/tests2/167_section_func_decl.expect |  1 +
+ tests/tests2/Makefile                     |  3 +++
+ 4 files changed, 24 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/167_section_func_decl.c
+ create mode 100644 tests/tests2/167_section_func_decl.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 4c405de..03ebc1d 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -11205,8 +11205,8 @@ static int decl(int l)
+                 sec = text_section;
+                 if (ad.section) {
+                     sec = ad.section;
+-                    if (ad.new_section)
+-                        sec->sh_flags = text_section->sh_flags;
++                    /* also when a declaration has created it */
++                    sec->sh_flags |= text_section->sh_flags;
+                     if (sec->sh_addralign < text_section->sh_addralign)
+                         sec->sh_addralign = text_section->sh_addralign;
+                 }
+diff --git a/tests/tests2/167_section_func_decl.c b/tests/tests2/167_section_func_decl.c
+new file mode 100644
+index 0000000..1e1df67
+--- /dev/null
++++ b/tests/tests2/167_section_func_decl.c
+@@ -0,0 +1,18 @@
++/* a function defined in a section that a prior declaration created */
++
++#include <stdio.h>
++
++#define S __attribute__((section(".text.mine")))
++
++void f(void) S;
++
++S void f(void)
++{
++    printf("f\n");
++}
++
++int main(void)
++{
++    f();
++    return 0;
++}
+diff --git a/tests/tests2/167_section_func_decl.expect b/tests/tests2/167_section_func_decl.expect
+new file mode 100644
+index 0000000..6a69f92
+--- /dev/null
++++ b/tests/tests2/167_section_func_decl.expect
+@@ -0,0 +1 @@
++f
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 4efa858..75264fe 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -326,6 +326,9 @@ GEN-ALWAYS =
+ # constructor/destructor
+ 108_constructor.test: NORUN = true
+ 
++# with -run every section is executable
++167_section_func_decl.test: NORUN = true
++
+ 112_backtrace.test: FLAGS += -dt -b
+ 112_backtrace.test 113_btdll.test 126_bound_global.test: FILTER += \
+     -e 's;[0-9A-Fa-fx]\{5,\};........;g' \

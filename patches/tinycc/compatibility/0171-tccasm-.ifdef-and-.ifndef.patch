@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 17:31:50 +0200
+Subject: [PATCH] tccasm: .ifdef and .ifndef
+
+As GNU as: a symbol is defined by a label, .set or .comm, not by a
+reference.
+---
+ tccasm.c                           | 21 ++++++++++++++++++++-
+ tcctok.h                           |  2 ++
+ tests/tests2/258_asm_macros.c      |  7 ++++++-
+ tests/tests2/258_asm_macros.expect |  1 +
+ 4 files changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/tccasm.c b/tccasm.c
+index a15a229..a27f447 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -638,7 +638,7 @@ static int asm_if_depth;
+ 
+ static int asm_is_if(int t)
+ {
+-    return t >= TOK_ASMDIR_if && t <= TOK_ASMDIR_iflt;
++    return t >= TOK_ASMDIR_if && t <= TOK_ASMDIR_ifndef;
+ }
+ 
+ /* the value of a .if condition */
+@@ -950,6 +950,25 @@ static void asm_parse_directive(TCCState *s1, int global)
+                 asm_if_depth--;
+             break;
+         }
++    case TOK_ASMDIR_ifdef:
++    case TOK_ASMDIR_ifndef:
++        {
++            /* defined: a label, .set or .comm, not a mere reference */
++            Sym *sym;
++            ElfSym *esym;
++            tok1 = tok;
++            next();
++            if (tok < TOK_IDENT)
++                expect("symbol");
++            sym = asm_label_find(tok);
++            esym = sym ? elfsym(sym) : NULL;
++            c = esym && esym->st_shndx != SHN_UNDEF;
++            next();
++            asm_if_depth++;
++            if (c != (tok1 == TOK_ASMDIR_ifdef) && asm_skip_if(s1, 0))
++                asm_if_depth--;
++            break;
++        }
+     case TOK_ASMDIR_elseif:
+     case TOK_ASMDIR_else:
+         /* the end of a true branch */
+diff --git a/tcctok.h b/tcctok.h
+index ed594ab..beb4519 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -452,6 +452,8 @@
+  DEF_ASMDIR(ifgt)
+  DEF_ASMDIR(ifle)
+  DEF_ASMDIR(iflt)
++ DEF_ASMDIR(ifdef)
++ DEF_ASMDIR(ifndef)
+  DEF_ASMDIR(elseif)
+  DEF_ASMDIR(else)
+  DEF_ASMDIR(endif)
+diff --git a/tests/tests2/258_asm_macros.c b/tests/tests2/258_asm_macros.c
+index 8a7cc32..3bc8c0d 100644
+--- a/tests/tests2/258_asm_macros.c
++++ b/tests/tests2/258_asm_macros.c
+@@ -22,7 +22,12 @@
+     I(iflabel, "1: .byte 0, 0\n2: .if 2b - 1b == 2\n.byte 1\n.endif") \
+     I(ifsemi, ".if 0; .byte 1; .else; .byte 2; .endif; .byte 3") \
+     I(if64, ".if 0x100000000\n.byte 1\n.endif") \
+-    I(ifskip, ".if 0\nnot an instruction %%\n.ignored 1, 2\n.endif\n.byte 1")
++    I(ifskip, ".if 0\nnot an instruction %%\n.ignored 1, 2\n.endif\n.byte 1") \
++    I(ifdef, "def_a: .set def_b, 1\n.weak def_ref\n" \
++             ".ifdef def_a\n.byte 1\n.endif\n.ifdef def_b\n.byte 2\n.endif\n" \
++             ".ifdef def_ref\n.byte 3\n.endif\n.ifdef def_none\n.byte 4\n.endif\n" \
++             ".ifndef def_a\n.byte 5\n.endif\n.ifndef def_none\n.byte 6\n.endif\n" \
++             ".if 0\n.ifdef def_a\n.byte 7\n.endif\n.else\n.byte 8\n.endif")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ ITEMS
+diff --git a/tests/tests2/258_asm_macros.expect b/tests/tests2/258_asm_macros.expect
+index 481a1a5..fde24e1 100644
+--- a/tests/tests2/258_asm_macros.expect
++++ b/tests/tests2/258_asm_macros.expect
+@@ -7,3 +7,4 @@ iflabel: 00 00 01
+ ifsemi: 02 03
+ if64: 01
+ ifskip: 01
++ifdef: 01 02 06 08

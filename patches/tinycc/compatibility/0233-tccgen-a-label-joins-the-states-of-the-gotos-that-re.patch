@@ -1,0 +1,400 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 11:10:19 +0200
+Subject: [PATCH] tccgen: a label joins the states of the gotos that reach it
+
+    compat &= IS_ENABLED(CONFIG_COMPAT);
+retry:
+    ret = try();
+    if (ret && again())
+        goto retry;
+    if (compat)
+        compat_save();
+
+referenced compat_save: a label forgot every known local.  The state
+at a label now is the join of the path before it (if code reaches it)
+and of the gotos and asm gotos to it so far.  When a later goto may
+come back to a label of the function body, the rest of the body is
+read ahead: a path to that goto either passes the label or skips it
+with a goto to a label not yet defined, so the label also joins the
+states of those and forgets what is assigned after it.  A label in a
+statement (paths of the statement may skip it) or in a function with
+a computed goto still forgets everything at such a label.
+---
+ tcc.h                                |   1 +
+ tccasm.c                             |   1 +
+ tccgen.c                             | 125 ++++++++++++++++++++++++++-
+ tests/tests2/296_known_labels.c      | 104 ++++++++++++++++++++++
+ tests/tests2/296_known_labels.expect |   3 +
+ 5 files changed, 230 insertions(+), 4 deletions(-)
+ create mode 100644 tests/tests2/296_known_labels.c
+ create mode 100644 tests/tests2/296_known_labels.expect
+
+diff --git a/tcc.h b/tcc.h
+index d590652..fa7fca5 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -1561,6 +1561,7 @@ ST_FUNC void mk_pointer(CType *type);
+ ST_FUNC void vstore(void);
+ ST_FUNC void kval(SValue *sv);
+ ST_FUNC void kinval(SValue *sv);
++ST_FUNC void known_goto(Sym *s);
+ ST_FUNC void inc(int post, int c);
+ ST_FUNC CString* parse_mult_str(const char *msg);
+ ST_FUNC CString* parse_asm_str(void);
+diff --git a/tccasm.c b/tccasm.c
+index 5af1506..07876c2 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -3266,6 +3266,7 @@ ST_FUNC void asm_instr(void)
+                             if (csym->r == LABEL_DECLARED)
+                               csym->r = LABEL_FORWARD;
+                         }
++                        known_goto(csym);
+                         next();
+                         asmname = asm_get_prefix_name(tcc_state, "LG.",
+                                                       ++asmgoto_n);
+diff --git a/tccgen.c b/tccgen.c
+index d76c242..93b65ef 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -156,6 +156,7 @@ static void block(int flags);
+ #define STMT_COMPOUND 2
+ 
+ static void gen_cast(CType *type);
++static void klabels_free(void);
+ static void gen_cast_s(int t);
+ static inline CType *pointed_type(CType *type);
+ static int type_qualifiers(CType *type);
+@@ -525,6 +526,7 @@ ST_FUNC void tccgen_finish(TCCState *s1)
+     decl_sections = NULL, nb_decl_sections = 0;
+     sym_pop(&global_stack, NULL, 0);
+     sym_pop(&local_stack, NULL, 0);
++    klabels_free();
+     /* free preprocessor macros */
+     free_defines(NULL);
+     /* free sym_pools */
+@@ -4275,6 +4277,52 @@ static void known_and(struct known *a, struct known *b)
+     a->n = n;
+ }
+ 
++/* what the gotos to a label not yet defined know */
++static struct klabel {
++    struct klabel *next;
++    Sym *s;
++    struct known k;
++} *klabels;
++static int kaddr; /* a label address in the function (a computed goto) */
++
++/* a goto (or an asm goto) to the label s */
++ST_FUNC void known_goto(Sym *s)
++{
++    struct klabel *l;
++
++    if (nocode_wanted || !(s->r & LABEL_FORWARD))
++        return;
++    for (l = klabels; l && l->s != s; l = l->next)
++        ;
++    if (l)
++        known_and(&l->k, &known);
++    else {
++        l = tcc_malloc(sizeof *l);
++        l->next = klabels, l->s = s, l->k = known;
++        klabels = l;
++    }
++}
++
++/* the state of the gotos to s, which is defined now; NULL if none */
++static struct klabel *klabel_take(Sym *s)
++{
++    struct klabel **p, *l;
++    for (p = &klabels; (l = *p); p = &l->next)
++        if (l->s == s) {
++            *p = l->next;
++            return l;
++        }
++    return NULL;
++}
++
++static void klabels_free(void)
++{
++    struct klabel *l;
++    while ((l = klabels))
++        klabels = l->next, tcc_free(l);
++    kaddr = 0;
++}
++
+ /* a read of a local with a known value is the value */
+ ST_FUNC void kval(SValue *sv)
+ {
+@@ -6960,6 +7008,7 @@ ST_FUNC void unary(void)
+             mk_pointer(&s->type);
+             s->type.t |= VT_STATIC;
+         }
++        kaddr = 1;
+         vpushsym(&s->type, s);
+         next();
+         break;
+@@ -8123,8 +8172,16 @@ struct dead_loop {
+     int p1, p2, live, sw, nl, ng, na;
+     int l[8], g[8], a[8];
+     int pre, pid, asmp, kill; /* which of the known are assigned */
++    int lv, lfound, laddr; /* later mentions of the label lv */
+ };
+ 
++/* t ends an operand: a following & or && is binary */
++static int dl_operand(int t)
++{
++    return t >= TOK_UIDENT || (t >= TOK_CCHAR && t <= TOK_CLDOUBLE)
++        || t == ')' || t == ']';
++}
++
+ /* the variable named v is assigned */
+ static void dl_kill(struct dead_loop *d, int v)
+ {
+@@ -8152,9 +8209,7 @@ static void dl_add(struct dead_loop *d)
+     if (t == ')')
+         d->pid = d->p1 >= TOK_UIDENT && p == '(' ? d->p1
+             : d->p1 == ')' ? d->pid : 0;
+-    if (t == TOK_INC || t == TOK_DEC || (t == '&' && !(d->p1 >= TOK_UIDENT
+-        || (d->p1 >= TOK_CCHAR && d->p1 <= TOK_CLDOUBLE)
+-        || d->p1 == ')' || d->p1 == ']')))
++    if (t == TOK_INC || t == TOK_DEC || (t == '&' && !dl_operand(d->p1)))
+         d->pre = 1; /* prefix */
+     else if (t != '(')
+         d->pre = 0;
+@@ -8164,6 +8219,11 @@ static void dl_add(struct dead_loop *d)
+         d->asmp = d->asmp < 0 ? 1 : d->asmp + 1;
+     else if (t == ')' && d->asmp > 0)
+         d->asmp--;
++    if (t == d->lv)
++        d->lfound = 1;
++    if ((d->p1 == TOK_LAND && !dl_operand(p) && t >= TOK_UIDENT)
++        || (d->p1 == TOK_GOTO && t == '*'))
++        d->laddr = 1;
+     if (t == ':' && d->p1 >= TOK_UIDENT
+         && (p == ';' || p == '{' || p == '}' || p == ')' || p == ':'
+             || p == TOK_ELSE || p == TOK_DO || p == 0)) {
+@@ -8290,6 +8350,45 @@ static int dl_read(struct dead_loop *d, int t, struct known *h)
+     return ok;
+ }
+ 
++/* The state at the label v, defined here, when gotos after it reach it:
++   what they come with.  From a label of the function body (not in a
++   statement, where the paths of the statement may skip it), a path to
++   such a goto either passes the label or skips it with a goto (or an asm
++   goto) to a label not yet defined; it changes only what is assigned
++   after the label.  A label in a statement, or with a computed goto in
++   the function, forgets everything. */
++static void known_label(int v, int top)
++{
++    struct dead_loop d;
++    struct klabel *l;
++    int ok = 1;
++
++    if (!known.n)
++        return;
++    if (!top) {
++        known.n = 0;
++        return;
++    }
++    memset(&d, 0, sizeof d);
++    d.str = tok_str_alloc();
++    d.lv = v;
++    while (ok && tok != '}')
++        ok = dl_stmt(&d, 0);
++    tok_str_add(d.str, 0);
++    unget_tok(0);
++    begin_macro(d.str, 1);
++    next();
++    if (!d.lfound)
++        return;
++    if (!ok || kaddr || d.laddr)
++        known.n = 0;
++    for (ok = known.n; ok--; ) /* d.kill is by index: before the joins */
++        if (d.kill >> ok & 1)
++            known.e[ok] = known.e[--known.n];
++    for (l = klabels; l; l = l->next)
++        known_and(&known, &l->k);
++}
++
+ static int dead_loop(int t, struct known *h)
+ {
+     struct dead_loop d;
+@@ -8739,6 +8838,7 @@ again:
+             if ((vtop->type.t & VT_BTYPE) != VT_PTR)
+                 expect("pointer");
+             ggoto();
++            kaddr = 1;
+ 
+         } else if (tok >= TOK_UIDENT) {
+ 	    s = label_find(tok);
+@@ -8747,6 +8847,7 @@ again:
+               s = label_push(&global_label_stack, tok, LABEL_FORWARD);
+             else if (s->r == LABEL_DECLARED)
+               s->r = LABEL_FORWARD;
++            known_goto(s);
+ 
+ 	    if (s->r & LABEL_FORWARD) {
+ 		/* start new goto chain for cleanups, linked via label->next */
+@@ -8776,10 +8877,24 @@ again:
+ 
+     } else {
+         if (tok == ':' && t >= TOK_UIDENT) {
++            struct klabel *l;
+             /* label case */
+ 	    next();
+-            known.n = 0; /* a goto may come from anywhere */
+             s = label_find(t);
++            /* the state: of the path before, of the gotos so far */
++            l = s ? klabel_take(s) : NULL;
++            if (l) {
++                if (nocode_wanted)
++                    known = l->k;
++                else
++                    known_and(&known, &l->k);
++                tcc_free(l);
++            } else if (nocode_wanted)
++                known.n = 0;
++            if (s && (s->type.t & VT_BTYPE) == VT_PTR)
++                known.n = 0; /* a computed goto may come */
++            /* and of the gotos after it */
++            known_label(t, (flags & STMT_COMPOUND) && cur_scope->prev == root_scope);
+             if (s) {
+                 if (s->r == LABEL_DEFINED)
+                     tcc_error("duplicate label '%s'", get_tok_str(s->v, NULL));
+@@ -9999,6 +10114,7 @@ static void gen_function(Sym *sym)
+     cur_scope = root_scope = &f;
+     nocode_wanted = 0;
+     known.n = 0;
++    klabels_free();
+ 
+     ind = cur_text_section->data_offset;
+     if (sym->a.aligned) {
+@@ -10053,6 +10169,7 @@ static void gen_function(Sym *sym)
+ 
+     sym_pop(&local_stack, NULL, 0);
+     known.n = 0;
++    klabels_free();
+     label_pop(&global_label_stack, NULL, 0);
+     sym_pop(&all_cleanups, NULL, 0);
+     local_scope = 0;
+diff --git a/tests/tests2/296_known_labels.c b/tests/tests2/296_known_labels.c
+new file mode 100644
+index 0000000..6e78906
+--- /dev/null
++++ b/tests/tests2/296_known_labels.c
+@@ -0,0 +1,104 @@
++/* the state at a label is that of the paths that reach it */
++#include <stdio.h>
++
++extern int undefined_fn(int);
++int n = 2, k;
++
++static int try(void) { return k++ < 1; }
++
++/* a retry loop with a goto back to a label of the function body */
++static int known(char *buf)
++{
++    int compat = buf != 0, ret, i = 0, x = 0;
++
++    compat &= 0;
++    if (n)
++        goto out;
++    x = 0;
++out:
++    if (x)
++        undefined_fn(1);
++retry:
++    ret = try();
++    if (ret) {
++        if (i++ < 3)
++            goto retry;
++        return -1;
++    }
++    if (compat)
++        undefined_fn(2);
++    __asm__ goto("" :::: efault);
++    ret = 0;
++    if (0) {
++efault:
++        ret = -14;
++    }
++    return ret + i;
++}
++
++/* what must stay a run-time value */
++static void unknown(void)
++{
++    int x = 1, y = 0, i = 0;
++    void *p = &&b;
++
++    if (n)
++        goto skip;
++    x = 0;
++again:
++    printf("%d ", x);
++skip:
++    if (i++ < 2)
++        goto again;
++
++    x = 0, i = 0;
++    if (n) {
++    in:
++        printf("%d ", x);
++        if (x)
++            goto done;
++    }
++    x = 1;
++    goto in;
++done:
++
++    x = 0, i = 0;
++    if (n > 5)
++        goto *p;
++a:
++    printf("%d ", x);
++    if (i++)
++        goto c;
++    x = 1;
++    goto *p;
++b:
++    goto a;
++c:
++    y = 7;
++    printf("%d\n", y);
++}
++
++/* a goto to a later label (M) that skips the label L: b differs */
++static int skipped(int k)
++{
++    int b = 2, r = 0;
++
++    if (k > 50)
++        goto M;
++    b = 7;
++    r = 0;
++L:
++    r += k;
++    if (r < 30)
++        goto L;
++M:
++    return r + b;
++}
++
++int main(void)
++{
++    printf("%d\n", known("buf"));
++    unknown();
++    printf("%d %d\n", skipped(n + 1), skipped(60));
++    return 0;
++}
+diff --git a/tests/tests2/296_known_labels.expect b/tests/tests2/296_known_labels.expect
+new file mode 100644
+index 0000000..aad80ba
+--- /dev/null
++++ b/tests/tests2/296_known_labels.expect
+@@ -0,0 +1,3 @@
++1
++1 1 0 1 0 1 7
++37 2

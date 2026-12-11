@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 13:29:49 +0200
+Subject: [PATCH] x86-asm: mov between memory and a segment register without
+ suffix
+
+"mov PT_FS(%esp), %fs" (the i386 kernel's entry code) could not
+infer the operation size.  It is 16-bit, without operand size prefix,
+as with GNU as.
+---
+ i386-asm.c                         | 3 +++
+ tests/tests2/159_x86_64_asm.c      | 4 +++-
+ tests/tests2/159_x86_64_asm.expect | 2 ++
+ tests/tests2/232_i386_asm.c        | 5 ++++-
+ tests/tests2/232_i386_asm.expect   | 3 +++
+ 5 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 9719839..376aaef 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1287,6 +1287,9 @@ again:
+ 	    else if ((opcode == TOK_ASM_push || opcode == TOK_ASM_pop) &&
+ 		     (ops[0].type & OP_EA))
+ 	        s = CODE64 ? 3 : CODE16 && !CODE16GCC ? 1 : 2;
++            else if (!(pa->instr_type & OPC_0F)
++                     && (pa->opcode == 0x8c || pa->opcode == 0x8e))
++                s = 1; /* mov between memory and a segment register */
+             else
+                 tcc_error("cannot infer opcode suffix");
+         }
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 5256d37..f5ba76b 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -168,7 +168,9 @@
+     I(par2, "mov (4)+8(%rsi,%rax,2),%eax") \
+     I(par3, "mov (12),%eax") \
+     I(trunc1, "andl $(~0xFF000000),%ecx") \
+-    I(trunc2, "andl $0xffffffff00ffffff,(%rax)")
++    I(trunc2, "andl $0xffffffff00ffffff,(%rax)") \
++    I(segm1, "mov 8(%rsp),%fs") \
++    I(segm2, "mov %gs,(%rax)")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 6ad7053..a6ba316 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -159,3 +159,5 @@ mov (4)+8(%rsi,%rax,2),%eax: 8b 44 46 0c
+ mov (12),%eax: 8b 04 25 0c 00 00 00
+ andl $(~0xFF000000),%ecx: 81 e1 ff ff ff 00
+ andl $0xffffffff00ffffff,(%rax): 81 20 ff ff ff 00
++mov 8(%rsp),%fs: 8e 64 24 08
++mov %gs,(%rax): 8c 28
+diff --git a/tests/tests2/232_i386_asm.c b/tests/tests2/232_i386_asm.c
+index e76cc7a..6eda2a0 100644
+--- a/tests/tests2/232_i386_asm.c
++++ b/tests/tests2/232_i386_asm.c
+@@ -109,7 +109,10 @@
+     I(idx1, "leal (,%ecx,4),%ecx") \
+     I(idx2, "lea 8(,%ecx,2),%edx") \
+     I(par1, "mov (1+2)*4(%esi),%eax") \
+-    I(par2, "mov (8-2)*(1+1)(%esi),%eax")
++    I(par2, "mov (8-2)*(1+1)(%esi),%eax") \
++    I(segm1, "mov 4(%esp),%fs") \
++    I(segm2, "mov %fs,4(%esp)") \
++    I(segm3, "mov (%eax),%ss")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/232_i386_asm.expect b/tests/tests2/232_i386_asm.expect
+index 4beaf59..538549d 100644
+--- a/tests/tests2/232_i386_asm.expect
++++ b/tests/tests2/232_i386_asm.expect
+@@ -106,3 +106,6 @@ leal (,%ecx,4),%ecx: 8d 0c 8d 00 00 00 00
+ lea 8(,%ecx,2),%edx: 8d 14 4d 08 00 00 00
+ mov (1+2)*4(%esi),%eax: 8b 46 0c
+ mov (8-2)*(1+1)(%esi),%eax: 8b 46 0c
++mov 4(%esp),%fs: 8e 64 24 04
++mov %fs,4(%esp): 8c 64 24 04
++mov (%eax),%ss: 8e 10

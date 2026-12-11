@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 13:41:37 +0200
+Subject: [PATCH] x86_64-asm: callq of a register has no REX.W prefix
+
+    callq *%rax
+
+was 48 ff d0; GNU as gives ff d0, as for "call *%rax": an indirect
+call has the 64-bit operand size by default.  callq joins call and
+jmp in the list of the default64 instructions.
+---
+ i386-asm.c                             | 3 ++-
+ tests/tests2/237_x86_code_modes.c      | 4 +++-
+ tests/tests2/237_x86_code_modes.expect | 2 ++
+ 3 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 5a2802c..73c04d7 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1598,7 +1598,8 @@ again:
+ 	      && opcode != TOK_ASM_pushw && opcode != TOK_ASM_pushl
+ 	      && opcode != TOK_ASM_pushq && opcode != TOK_ASM_popw
+ 	      && opcode != TOK_ASM_popl && opcode != TOK_ASM_popq
+-	      && opcode != TOK_ASM_call && opcode != TOK_ASM_jmp))
++	      && opcode != TOK_ASM_call && opcode != TOK_ASM_jmp
++	      && opcode != TOK_ASM_callq))
+ 	    && !default64)
+             rex64 = 1;
+         /* lar, lsl, mov to/from a segment register: as GNU as, no REX.W */
+diff --git a/tests/tests2/237_x86_code_modes.c b/tests/tests2/237_x86_code_modes.c
+index da34fb0..1add5c6 100644
+--- a/tests/tests2/237_x86_code_modes.c
++++ b/tests/tests2/237_x86_code_modes.c
+@@ -89,7 +89,9 @@
+     I(c20, "sldt %rax") \
+     I(c21, "verr %rax") \
+     I(c22, "smsw %ax") \
+-    I(c23, "smswq %rax")
++    I(c23, "smswq %rax") \
++    I(c24, "callq *%rax") \
++    I(c25, "callq *%r11")
+ 
+ #define INSNS INSNS16 INSNS32 INSNS64
+ 
+diff --git a/tests/tests2/237_x86_code_modes.expect b/tests/tests2/237_x86_code_modes.expect
+index 492cabe..d145db4 100644
+--- a/tests/tests2/237_x86_code_modes.expect
++++ b/tests/tests2/237_x86_code_modes.expect
+@@ -81,3 +81,5 @@ sldt %rax: 0f 00 c0
+ verr %rax: 0f 00 e0
+ smsw %ax: 66 0f 01 e0
+ smswq %rax: 48 0f 01 e0
++callq *%rax: ff d0
++callq *%r11: 41 ff d3

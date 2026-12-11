@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 14:23:13 +0200
+Subject: [PATCH] libtcc: a file that starts with "#!" is C
+
+A script for "tcc -run" whose name has another extension, as
+udhcpc's default.script, was "unrecognized file type".
+---
+ libtcc.c                           | 15 ++++++++++++++-
+ tests/tests2/194_run_script.c      |  9 +++++++++
+ tests/tests2/194_run_script.expect |  1 +
+ tests/tests2/Makefile              |  5 ++++-
+ 4 files changed, 28 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/194_run_script.c
+ create mode 100644 tests/tests2/194_run_script.expect
+
+diff --git a/libtcc.c b/libtcc.c
+index cf57183..1af69f0 100644
+--- a/libtcc.c
++++ b/libtcc.c
+@@ -1190,6 +1190,18 @@ static int tcc_glob_so(TCCState *s1, const char *pattern, char *buf, int size)
+ }
+ #endif
+ 
++/* "#!" first: a script for tcc -run, whatever its name */
++static int is_script(const char *filename)
++{
++    char buf[2];
++    int fd = open(filename, O_RDONLY | O_BINARY), n = 0;
++    if (fd >= 0) {
++        n = read(fd, buf, 2);
++        close(fd);
++    }
++    return n == 2 && buf[0] == '#' && buf[1] == '!';
++}
++
+ static int guess_filetype(const char *filename)
+ {
+     int filetype = 0;
+@@ -1204,7 +1216,8 @@ static int guess_filetype(const char *filename)
+                 filetype = AFF_TYPE_ASM;
+             else if (!PATHCMP(ext, "c")
+                      || !PATHCMP(ext, "h")
+-                     || !PATHCMP(ext, "i"))
++                     || !PATHCMP(ext, "i")
++                     || is_script(filename))
+                 filetype = AFF_TYPE_C;
+             else
+                 filetype |= AFF_TYPE_BIN;
+diff --git a/tests/tests2/194_run_script.c b/tests/tests2/194_run_script.c
+new file mode 100644
+index 0000000..5b5e262
+--- /dev/null
++++ b/tests/tests2/194_run_script.c
+@@ -0,0 +1,9 @@
++#!/usr/local/bin/tcc -run
++/* a file that starts with "#!" is C, whatever its name */
++#include <stdio.h>
++
++int main(void)
++{
++    printf("script\n");
++    return 0;
++}
+diff --git a/tests/tests2/194_run_script.expect b/tests/tests2/194_run_script.expect
+new file mode 100644
+index 0000000..84f7e31
+--- /dev/null
++++ b/tests/tests2/194_run_script.expect
+@@ -0,0 +1 @@
++script
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 98a16c0..2632bd3 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -178,6 +178,9 @@ GEN-ALWAYS =
+     $(TCC_LOCAL) -ar $*-b.a $*-3.o && \
+     $(TCC) $*-1.o -Wl,--start-group $*-a.a $*-b.a -Wl,--end-group -o $*.exe && ./$*.exe
+ 
++# a script named other than .c
++194_run_script.test: T1 = cp $1 $*.script && $(TCC) -run $*.script
++
+ # constructor/destructor
+ 108_constructor.test: NORUN = true
+ 
+@@ -289,4 +292,4 @@ $(sort $(GEN-ALWAYS) $(UPDATE)) : force
+ force:
+ 
+ clean :
+-	rm -f fred.txt *.output *.o *.a *.exe *.dll *.so *.def $(GEN-ALWAYS)
++	rm -f fred.txt *.output *.o *.a *.exe *.dll *.so *.def *.script $(GEN-ALWAYS)

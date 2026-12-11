@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 13:04:12 +0200
+Subject: [PATCH] tccgen: allow an attribute before a declarator of a list
+
+    int a, __attribute__((unused)) b, c;
+
+was "identifier expected": only the first declarator could have
+attributes before it, through the base type.
+---
+ tccgen.c                                |  1 +
+ tests/tests2/175_attr_declarator.c      | 12 ++++++++++++
+ tests/tests2/175_attr_declarator.expect |  1 +
+ 3 files changed, 14 insertions(+)
+ create mode 100644 tests/tests2/175_attr_declarator.c
+ create mode 100644 tests/tests2/175_attr_declarator.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 9031130..6bd95a9 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -8938,6 +8938,7 @@ static int decl(int l)
+         while (1) { /* iterate thru each declaration */
+             type = btype;
+ 	    ad = adbase;
++            parse_attribute(&ad); /* int a, __attribute__((x)) b; */
+             type_decl(&type, &ad, &v, l == VT_CMP ? TYPE_DIRECT | TYPE_PARAM : TYPE_DIRECT);
+             /*ptype("decl", &type, v);*/
+             if ((type.t & VT_BTYPE) == VT_FUNC) {
+diff --git a/tests/tests2/175_attr_declarator.c b/tests/tests2/175_attr_declarator.c
+new file mode 100644
+index 0000000..38baceb
+--- /dev/null
++++ b/tests/tests2/175_attr_declarator.c
+@@ -0,0 +1,12 @@
++#include <stdio.h>
++
++/* an attribute before a declarator of a declaration list */
++int a, __attribute__((unused)) b = 2, c = 3;
++char x, __attribute__((aligned(16))) y;
++
++int main(void)
++{
++    int i, __attribute__((unused)) j, k = 1;
++    printf("%d %d %d %d\n", b, c, k, (int)__alignof__(y));
++    return 0;
++}
+diff --git a/tests/tests2/175_attr_declarator.expect b/tests/tests2/175_attr_declarator.expect
+new file mode 100644
+index 0000000..6c0f53e
+--- /dev/null
++++ b/tests/tests2/175_attr_declarator.expect
+@@ -0,0 +1 @@
++2 3 1 16

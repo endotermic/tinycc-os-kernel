@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 12:33:58 +0200
+Subject: [PATCH] tccgen: a signed long long divided by a power of two is a
+ shift on 32-bit targets
+
+    long long f(long long x) { return x / 8; }
+
+called __divdi3 (x % 8 __moddi3) on a 32-bit target, which
+freestanding code such as the Linux kernel does not have.  As gcc
+does, with the bias b = (x >> 63) & (2^k - 1): x / 2^k is
+(x + b) >> k, and x % 2^k is ((x + b) & (2^k - 1)) - b.  (Unsigned
+ones are a shift or a mask already.)
+---
+ tccgen.c                                | 42 +++++++++++++++++++++++++
+ tests/tests2/310_i386_div64_pow2.c      | 42 +++++++++++++++++++++++++
+ tests/tests2/310_i386_div64_pow2.expect |  4 +++
+ tests/tests2/Makefile                   |  2 +-
+ 4 files changed, 89 insertions(+), 1 deletion(-)
+ create mode 100644 tests/tests2/310_i386_div64_pow2.c
+ create mode 100644 tests/tests2/310_i386_div64_pow2.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index cfb7663..a4b60eb 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -2291,6 +2291,45 @@ static int gen_mul128(void)
+ #endif
+ 
+ #ifdef VT_DWORD
++#if PTR_SIZE == 4
++/* a signed long long division or modulo by a constant 2^k, as with gcc:
++   with the bias b = (x >> 63) & (2^k - 1), q = (x + b) >> k and
++   r = ((x + b) & (2^k - 1)) - b, no call of __divdi3 or __moddi3 */
++static int gen_divw_pow2(int op)
++{
++    uint64_t m = vtop->c.i;
++    int t = vtop[-1].type.t, k;
++
++    if ((op != '/' && op != '%')
++        || (vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) != VT_CONST
++        || (int64_t)m < 2 || (m & (m - 1)))
++        return 0;
++    for (k = 0; m > 1; m >>= 1)
++        k++;
++    vpop();
++    gv_dup();                       /* x x */
++    vpushi(63);
++    gen_op(TOK_SAR);
++    vpush64(VT_LLONG, (1ULL << k) - 1);
++    gen_op('&');                    /* x b */
++    if (op == '/') {
++        gen_op('+');
++        vpushi(k);
++        gen_op(TOK_SAR);
++    } else {
++        gv_dup();                   /* x b b */
++        vrott(3);                   /* b x b */
++        gen_op('+');
++        vpush64(VT_LLONG, (1ULL << k) - 1);
++        gen_op('&');                /* b (x+b)&(2^k-1) */
++        vswap();
++        gen_op('-');
++    }
++    vtop->type.t = t;
++    return 1;
++}
++#endif
++
+ /* generate CPU independent two-word integer operations */
+ static void gen_opw(int op)
+ {
+@@ -2303,6 +2342,9 @@ static void gen_opw(int op)
+ #ifdef TCC_HAS_INT128
+     if (op == '*' && gen_mul128())
+         return;
++#elif PTR_SIZE == 4
++    if (gen_divw_pow2(op))
++        return;
+ #endif
+     switch(op) {
+     case '/':
+diff --git a/tests/tests2/310_i386_div64_pow2.c b/tests/tests2/310_i386_div64_pow2.c
+new file mode 100644
+index 0000000..2a88500
+--- /dev/null
++++ b/tests/tests2/310_i386_div64_pow2.c
+@@ -0,0 +1,42 @@
++/* a signed long long divided by a constant power of two is a shift with
++   gcc's bias on i386: the helpers are not called */
++#include <stdlib.h>
++#include <stdio.h>
++
++long long __divdi3(long long a, long long b) { abort(); return 0; }
++long long __moddi3(long long a, long long b) { abort(); return 0; }
++
++static void put(unsigned long long x, int last)
++{
++    char b[17];
++    int i;
++    for (i = 15; i >= 0; i--, x >>= 4)
++        b[i] = "0123456789abcdef"[x & 15];
++    b[16] = last ? '\n' : ' ';
++    fwrite(b, 1, 17, stdout);
++}
++
++static volatile long long v[] = {
++    0, 1, -1, 7, -7, 8, -8, 9, -9, 0x7fffffffffffffffLL,
++    -0x7fffffffffffffffLL - 1, 0x123456789abcdefLL, -0x123456789abcdefLL,
++    0x100000000LL, -0x100000000LL, -0x100000001LL,
++};
++
++int main(void)
++{
++    unsigned i;
++    unsigned long long h = 0;
++
++    for (i = 0; i < sizeof v / sizeof v[0]; i++) {
++        long long x = v[i];
++        h = h * 31 + (unsigned long long)(x / 2) + (unsigned long long)(x % 2) * 3;
++        h = h * 31 + (unsigned long long)(x / 8) + (unsigned long long)(x % 8) * 3;
++        h = h * 31 + (unsigned long long)(x / 0x80000000LL) + (unsigned long long)(x % 0x80000000LL) * 3;
++        h = h * 31 + (unsigned long long)(x / 0x100000000LL) + (unsigned long long)(x % 0x100000000LL) * 3;
++        h = h * 31 + (unsigned long long)(x / 0x4000000000000000LL) + (unsigned long long)(x % 0x4000000000000000LL) * 3;
++        if (i == 4 || i == 10 || i == 15)
++            put(x / 8, 0), put(x % 8, 0), put(x / 0x100000000LL, 0), put(x % 0x100000000LL, 1);
++    }
++    put(h, 1);
++    return 0;
++}
+diff --git a/tests/tests2/310_i386_div64_pow2.expect b/tests/tests2/310_i386_div64_pow2.expect
+new file mode 100644
+index 0000000..6d68532
+--- /dev/null
++++ b/tests/tests2/310_i386_div64_pow2.expect
+@@ -0,0 +1,4 @@
++0000000000000000 fffffffffffffff9 0000000000000000 fffffffffffffff9
++f000000000000000 0000000000000000 ffffffff80000000 0000000000000000
++ffffffffe0000000 ffffffffffffffff ffffffffffffffff ffffffffffffffff
++adb54a4597f0bf4a
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 5151faa..442fd0e 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -18,7 +18,7 @@ ifeq (,$(filter i386,$(ARCH)))
+  SKIP += 186_i386_regparm_stdcall.test 187_i386_regparm_ptr_call.test
+  SKIP += 229_i386_regparm.test 230_i386_mregparm.test 231_i386_mrtd.test 232_i386_asm.test 233_i386_code16.test 235_i386_code16gcc.test
+  SKIP += 250_i386_pic.test 251_i386_asm_got.test 270_i386_asm_nops.test 281_i386_asm_quad.test
+- SKIP += 282_i386_codesize.test 283_i386_relax.test 284_i386_relax_asm.test 285_i386_m16_abs.test 309_i386_shift64.test
++ SKIP += 282_i386_codesize.test 283_i386_relax.test 284_i386_relax_asm.test 285_i386_m16_abs.test 309_i386_shift64.test 310_i386_div64_pow2.test
+ endif
+ ifneq (,$(filter i386,$(ARCH)))
+  SKIP += 268_func_conv_ignored.test # other targets

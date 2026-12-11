@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 15:02:42 +0200
+Subject: [PATCH] tccgen: an alias to a target defined later in the unit
+
+It was "unsupported forward __alias__ attribute"; gcc takes it.  Such
+aliases are now kept and emitted at the end of the unit, or reported
+if the target is still not defined.
+---
+ tccgen.c                              | 42 ++++++++++++++++++++-------
+ tests/tests2/208_forward_alias.c      |  9 ++++++
+ tests/tests2/208_forward_alias.expect |  1 +
+ 3 files changed, 42 insertions(+), 10 deletions(-)
+ create mode 100644 tests/tests2/208_forward_alias.c
+ create mode 100644 tests/tests2/208_forward_alias.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 6e4dba9..a0c3a28 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -145,6 +145,7 @@ static void parse_expr_type(CType *type);
+ static void init_putv(init_params *p, CType *type, unsigned long c);
+ static void decl_initializer(init_params *p, CType *type, unsigned long c, int flags);
+ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r, int has_init, int v, int scope);
++static void put_alias(int v, int target, int last);
+ static int decl(int l);
+ static void expr_eq(void);
+ static void vpush_type_size(CType *type, int *a);
+@@ -400,8 +401,33 @@ ST_FUNC void tccgen_init(TCCState *s1)
+     cstr_new(&initstr);
+ }
+ 
++/* aliases whose target is defined later in the unit */
++typedef struct { int v, target; } Alias;
++static Alias **pending_aliases;
++static int nb_pending_aliases;
++
++static void put_alias(int v, int target, int last)
++{
++    ElfSym *esym = elfsym(sym_find(target));
++    Alias *a;
++
++    if (esym && esym->st_shndx != SHN_UNDEF) {
++        put_extern_sym2(sym_find(v), esym->st_shndx,
++                        esym->st_value, esym->st_size, 1);
++    } else if (last) {
++        tcc_error_noabort("alias target '%s' of '%s' is not defined",
++                          get_tok_str(target, NULL), get_tok_str(v, NULL));
++    } else {
++        a = tcc_malloc(sizeof *a);
++        a->v = v, a->target = target;
++        dynarray_add(&pending_aliases, &nb_pending_aliases, a);
++    }
++}
++
+ ST_FUNC int tccgen_compile(TCCState *s1)
+ {
++    int n;
++
+     funcname = "";
+     func_ind = -1;
+     anon_sym = SYM_FIRST_ANOM;
+@@ -421,6 +447,9 @@ ST_FUNC int tccgen_compile(TCCState *s1)
+     next();
+     decl(VT_CONST);
+     gen_inline_functions(s1);
++    for (n = 0; n < nb_pending_aliases; n++)
++        put_alias(pending_aliases[n]->v, pending_aliases[n]->target, 1);
++    dynarray_reset(&pending_aliases, &nb_pending_aliases);
+     check_vstack();
+     /* end of translation unit info */
+ #if TCC_EH_FRAME
+@@ -435,6 +464,7 @@ ST_FUNC void tccgen_finish(TCCState *s1)
+ {
+     tcc_debug_end(s1); /* just in case of errors: free memory */
+     free_inline_functions(s1);
++    dynarray_reset(&pending_aliases, &nb_pending_aliases);
+     sym_pop(&global_stack, NULL, 0);
+     sym_pop(&local_stack, NULL, 0);
+     /* free preprocessor macros */
+@@ -9031,7 +9061,6 @@ static int decl(int l)
+     CType type, btype;
+     Sym *sym, *sa;
+     AttributeDef ad, adbase;
+-    ElfSym *esym;
+ 
+     while (1) {
+ 
+@@ -9257,15 +9286,8 @@ static int decl(int l)
+ 
+                     if (ad.alias_target && l == VT_CONST) {
+                         /* Aliases need to be emitted when their target symbol
+-                           is emitted, even if perhaps unreferenced.
+-                           We only support the case where the base is already
+-                           defined, otherwise we would need deferring to emit
+-                           the aliases until the end of the compile unit.  */
+-                        esym = elfsym(sym_find(ad.alias_target));
+-                        if (!esym)
+-                            tcc_error("unsupported forward __alias__ attribute");
+-                        put_extern_sym2(sym_find(v), esym->st_shndx,
+-                                        esym->st_value, esym->st_size, 1);
++                           is emitted, even if perhaps unreferenced. */
++                        put_alias(v, ad.alias_target, 0);
+                     }
+                 }
+                 if (tok != ',') {
+diff --git a/tests/tests2/208_forward_alias.c b/tests/tests2/208_forward_alias.c
+new file mode 100644
+index 0000000..a68fdda
+--- /dev/null
++++ b/tests/tests2/208_forward_alias.c
+@@ -0,0 +1,9 @@
++/* __attribute__((alias)) to a target defined later in the unit */
++#include <stdio.h>
++int f(int) __attribute__((alias("g")));
++extern int v __attribute__((alias("w")));
++int h(int) __attribute__((alias("s")));
++int g(int x) { return x + 1; }
++int w = 5;
++static int s(int x) { return x * 2; }
++int main(void) { printf("%d %d %d\n", f(1), v, h(4)); return 0; }
+diff --git a/tests/tests2/208_forward_alias.expect b/tests/tests2/208_forward_alias.expect
+new file mode 100644
+index 0000000..026be0d
+--- /dev/null
++++ b/tests/tests2/208_forward_alias.expect
+@@ -0,0 +1 @@
++2 5 8

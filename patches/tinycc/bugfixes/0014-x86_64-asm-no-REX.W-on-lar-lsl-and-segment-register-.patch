@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 13:05:12 +0200
+Subject: [PATCH] x86_64-asm: no REX.W on lar, lsl and segment register moves
+
+"lar %ax,%rdx" and "mov %gs,%rax" got a REX.W prefix; GNU as emits
+none, the upper half of the destination is zeroed anyway.
+---
+ i386-asm.c                         | 4 ++++
+ tests/tests2/159_x86_64_asm.c      | 6 +++++-
+ tests/tests2/159_x86_64_asm.expect | 4 ++++
+ 3 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 86aceb1..db81621 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -923,6 +923,10 @@ again:
+ 	      && opcode != TOK_ASM_call && opcode != TOK_ASM_jmp))
+ 	    && !default64)
+             rex64 = 1;
++        /* lar, lsl, mov to/from a segment register: as GNU as, no REX.W */
++        if ((pa->instr_type & OPC_0F) ? pa->opcode == 0x02 || pa->opcode == 0x03
++            : pa->opcode == 0x8c || pa->opcode == 0x8e)
++            rex64 = 0;
+     }
+ #endif
+ 
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 619944d..f45a3a0 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -19,7 +19,11 @@
+     I(mov5, "movl $0x80000000,%edi") \
+     I(rip1, "lea 0(%rip),%rax") \
+     I(rip2, "lea 8(%rip),%rax") \
+-    I(rip3, "movl $1,16(%rip)")
++    I(rip3, "movl $1,16(%rip)") \
++    I(lar, "lar %ax,%rdx") \
++    I(lsl, "lsl (%r11),%rdx") \
++    I(seg1, "mov %gs,%rax") \
++    I(seg2, "mov %r9,%fs")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index fac4c05..8d22adb 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -9,3 +9,7 @@ movl $0x80000000,%edi: bf 00 00 00 80
+ lea 0(%rip),%rax: 48 8d 05 00 00 00 00
+ lea 8(%rip),%rax: 48 8d 05 08 00 00 00
+ movl $1,16(%rip): c7 05 10 00 00 00 01 00 00 00
++lar %ax,%rdx: 0f 02 d0
++lsl (%r11),%rdx: 41 0f 03 13
++mov %gs,%rax: 8c e8
++mov %r9,%fs: 41 8e e1

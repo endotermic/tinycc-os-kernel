@@ -1,0 +1,576 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 11:45:07 +0200
+Subject: [PATCH] tccgen: inline the calls of always_inline functions
+
+    static inline __attribute__((always_inline)) int f(int x)
+    {
+        if (x > 3)
+            undefined_fn(x);
+        return __builtin_constant_p(x);
+    }
+    ... f(2) ...
+
+referenced undefined_fn and gave 0: code relies on gcc compiling such
+a call in place, where a constant argument is a constant (an "i" asm
+operand taken from a parameter, a test of it that guards what exists
+only in another configuration).
+
+inline_call() compiles the saved body at the call: the parameters
+are locals of a scope of their own, set from the arguments, so a
+constant argument is a known local; a return stores to a result
+variable and jumps to the end, whose state is the join of the
+returns.  The caller's locals and labels are hidden from the body,
+which has its own label stack, __func__ and return type; the space
+of its locals is given back after it (not with -b, which registers
+the locals at the function entry).  The saved bodies are kept until
+the end of the unit.  Not inlined: variadic and old-style functions,
+VLA parameters, a body with a static local, a recursion, more than 24
+nested calls, and calls in code that is not generated.
+
+__builtin_constant_p of a non-constant no longer folds a call of the
+function (it may be 1 where the call is inlined), a cleanup in the
+body does not move the values of the expression around the call to
+temporaries, and the result variable is no debug symbol.
+---
+ tcc.h                                 |   5 +-
+ tccdbg.c                              |   3 +-
+ tccgen.c                              | 300 ++++++++++++++++++++++++--
+ tests/tests2/303_always_inline.c      |  87 ++++++++
+ tests/tests2/303_always_inline.expect |   6 +
+ 5 files changed, 382 insertions(+), 19 deletions(-)
+ create mode 100644 tests/tests2/303_always_inline.c
+ create mode 100644 tests/tests2/303_always_inline.expect
+
+diff --git a/tcc.h b/tcc.h
+index fa7fca5..562a7e8 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -697,9 +697,12 @@ typedef struct AttributeDef {
+ /* inline functions */
+ typedef struct InlineFunc {
+     TokenString *func_str;
+-    Sym *sym;
++    Sym *sym; /* until its code is generated */
++    Sym *fsym, *ftype; /* the function, its type at the definition */
+     struct Section *sec;
+     char is_static; /* not inline: emitted only if used */
++    char busy; /* being compiled or inlined */
++    signed char inl; /* inline_call(): 1 yes, -1 no, 0 not known yet */
+     char filename[1];
+ } InlineFunc;
+ 
+diff --git a/tccdbg.c b/tccdbg.c
+index 99f707c..20c9998 100644
+--- a/tccdbg.c
++++ b/tccdbg.c
+@@ -2406,7 +2406,8 @@ ST_FUNC void tcc_add_debug_info(TCCState *s1, Sym *s, Sym *e)
+     cstr_new (&debug_str);
+     param = !e;
+     for (; s != e; s = s->prev) {
+-        if (!s->v || (s->r & VT_VALMASK) != VT_LOCAL)
++        if (!s->v || s->v >= SYM_FIRST_ANOM /* inline_call()'s result */
++            || (s->r & VT_VALMASK) != VT_LOCAL)
+             continue;
+ 	if (s1->dwarf) {
+ 	    tcc_debug_stabs(s1, get_tok_str(s->v, NULL),
+diff --git a/tccgen.c b/tccgen.c
+index 134539f..7b32c92 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -157,6 +157,7 @@ static void block(int flags);
+ 
+ static void gen_cast(CType *type);
+ static void klabels_free(void);
++static int inline_call(int nb_args);
+ static void gen_cast_s(int t);
+ static inline CType *pointed_type(CType *type);
+ static int type_qualifiers(CType *type);
+@@ -4293,6 +4294,30 @@ static void known_and(struct known *a, struct known *b)
+     a->n = n;
+ }
+ 
++/* the call being inlined (inline_call()) */
++static struct inl {
++    struct inl *prev;
++    int rsym; /* the jumps of the returns to the end */
++    int top; /* local_scope of the parameters */
++    Sym *ret; /* the result variable */
++    Sym *hide; /* local_stack where the caller's locals were hidden */
++    SValue *vbase; /* the values of the expression around the call */
++    int nend; /* paths to the end so far, with the state kend */
++    struct known kend;
++} *cur_inl;
++static int inl_depth, inl_loc_min;
++
++/* a path to the end of the inlined body */
++static void inl_end(struct inl *c)
++{
++    if (nocode_wanted)
++        return;
++    if (c->nend++)
++        known_and(&c->kend, &known);
++    else
++        c->kend = known;
++}
++
+ /* what the gotos to a label not yet defined know */
+ static struct klabel {
+     struct klabel *next;
+@@ -6854,6 +6879,8 @@ ST_FUNC void unary(void)
+ 	        || vtop->c.i || !(vtop->sym->type.t & VT_ARRAY)
+ 	        || (pointed_type(&vtop->sym->type)->t & VT_BTYPE) != VT_BYTE)))
+ 	    n = 0;
++        if (!n && nocode_wanted == 1)
++            fold_pure = 0; /* may be 1 where the call is inlined */
+ 	vtop--;
+ 	vpushi(n);
+         break;
+@@ -7333,6 +7360,8 @@ special_math_val:
+                 vtop->type = s->type;
+                 goto folded;
+             }
++            if (inline_call(nb_args))
++                goto folded;
+             if (nocode_wanted == 1)
+                 fold_pure = 0;
+             gfunc_call(nb_args);
+@@ -8019,8 +8048,9 @@ static void end_switch(void)
+ /* protect symbol lvalues from further modification  */
+ static void save_lvalues(void)
+ {
+-    SValue *sv = vtop;
+-    while (sv >= vstack) {
++    /* in an inlined body, not those of the expression around the call */
++    SValue *sv = vtop, *stop = cur_inl ? cur_inl->vbase : vstack - 1;
++    while (sv > stop) {
+         if (sv->sym && (sv->r & VT_LVAL)) {
+             int align, size = type_size(&sv->type, &align);
+             int r2, l = get_temp_local_var(size, align, &r2);
+@@ -8508,6 +8538,223 @@ done:
+     next();
+ }
+ 
++/* the saved body of the function sym, if any */
++static InlineFunc *inline_find(Sym *sym)
++{
++    int i;
++    for (i = tcc_state->nb_inline_fns; i--; )
++        if (tcc_state->inline_fns[i]->fsym == sym)
++            return tcc_state->inline_fns[i];
++    return NULL;
++}
++
++/* A call of an always_inline function is compiled in place, as gcc
++   does: code relies on it where a parameter must be a constant (an "i"
++   asm operand) or where a test of it guards what exists only in another
++   configuration.  vtop[-nb_args] is the function, above it the
++   arguments (after the address of a structure result, if any).  The
++   parameters are locals of a scope of their own, set from the
++   arguments, so a constant argument is a known local in the body (see
++   kval()).  A return stores to the result variable and jumps to the end
++   of the body.  The caller's locals and labels are hidden from the body
++   while it is parsed, and the space of its locals is given back after
++   it.  Not for a variadic or old-style function, nor a body with a
++   static local (it would be one per call), nor a recursion.  Returns 1
++   with the result on vtop in place of the function and the arguments. */
++static int inline_call(int nb_args)
++{
++    SValue *fv = vtop - nb_args;
++    Sym *fs = fv->type.ref, *sa, *s, **pp, **hidden, *lab;
++    InlineFunc *fn;
++    struct { int v; Sym *s; } *labels;
++    int np, i, nh, nl, size, align, saved_loc, saved_ntlv;
++    int saved_func_var, saved_func_old;
++    const char *saved_funcname;
++    char saved_file[sizeof file->filename];
++    CType saved_func_vt;
++    struct scope o, *saved_root = root_scope, *saved_loop = loop_scope;
++    struct switch_t *saved_switch = cur_switch;
++    Sym *saved_glabels = global_label_stack, *saved_llabels = local_label_stack;
++    struct known saved_known;
++    struct inl c;
++    TokenString ts;
++
++    if (nocode_wanted || local_scope == 0 || !fs->f.func_alwinl
++        || fs->f.func_type != FUNC_NEW || inl_depth >= 24
++        || (fv->r & (VT_VALMASK | VT_LVAL | VT_SYM)) != (VT_CONST | VT_SYM)
++        || fv->sym->a.weak || !(fn = inline_find(fv->sym))
++        || fn->busy || fn->inl < 0)
++        return 0;
++    for (np = 0, sa = fn->ftype->next; sa; sa = sa->next, np++)
++        if ((sa->type.t & VT_BTYPE) == VT_PTR && (sa->type.ref->type.t & VT_VLA))
++            return 0;
++    if (np > nb_args || nb_args > np + 1)
++        return 0;
++    if (!fn->inl) {
++        /* a static local in the body: not inlined */
++        ts = *fn->func_str;
++        unget_tok(0);
++        begin_macro(&ts, 0);
++        for (fn->inl = 1, next(); tok != TOK_EOF; next())
++            if (tok == TOK_STATIC)
++                fn->inl = -1;
++        end_macro();
++        next();
++        if (fn->inl < 0)
++            return 0;
++    }
++
++    /* no value in a register across the body, as across a call */
++    save_regs(0);
++    memset(&c, 0, sizeof c);
++    /* the result variable */
++    if ((fs->type.t & VT_BTYPE) != VT_VOID) {
++        size = type_size(&fs->type, &align);
++        loc = (loc - size) & -align;
++        c.ret = sym_push2(&local_stack, SYM_FIELD, fs->type.t, loc);
++        c.ret->type.ref = fs->type.ref;
++        c.ret->r = VT_LOCAL | VT_LVAL;
++    }
++    saved_loc = loc, saved_ntlv = nb_temp_local_vars;
++
++    /* the caller's locals and labels are hidden (in a nested call, those
++       of the body around it); only those that are linked: the locals
++       of a statement expression stay on local_stack unlinked */
++    for (nh = 0, s = local_stack; s != (cur_inl ? cur_inl->hide : NULL); s = s->prev)
++        nh++;
++    hidden = tcc_malloc((nh + 1) * sizeof *hidden);
++    for (nh = 0, s = local_stack; s != (cur_inl ? cur_inl->hide : NULL); s = s->prev) {
++        if ((s->v & ~SYM_STRUCT) >= SYM_FIRST_ANOM)
++            continue;
++        pp = s->v & SYM_STRUCT
++            ? &table_ident[(s->v & ~SYM_STRUCT) - TOK_IDENT]->sym_struct
++            : &table_ident[s->v - TOK_IDENT]->sym_identifier;
++        if (*pp == s)
++            *pp = s->prev_tok, hidden[nh++] = s;
++    }
++    c.hide = local_stack;
++    for (nl = 0, i = 0; i < 2; i++)
++        for (lab = i ? local_label_stack : global_label_stack; lab; lab = lab->prev)
++            nl++;
++    labels = tcc_malloc((nl + 1) * sizeof *labels);
++    for (nl = 0, i = 0; i < 2; i++)
++        for (lab = i ? local_label_stack : global_label_stack; lab; lab = lab->prev) {
++            TokenSym *ts = table_ident[lab->v - TOK_IDENT];
++            if (ts->sym_label) {
++                labels[nl].v = lab->v, labels[nl++].s = ts->sym_label;
++                ts->sym_label = NULL;
++            }
++        }
++    global_label_stack = local_label_stack = NULL;
++
++    /* the parameters, set from the arguments (the last on vtop) */
++    new_scope(&o);
++    o.bsym = o.csym = NULL;
++    c.top = local_scope;
++    saved_known = known;
++    for (i = np; i-- > 0; ) {
++        CType t;
++        for (sa = fn->ftype->next, size = i; size--; sa = sa->next)
++            ;
++        t = sa->type;
++        size = type_size(&t, &align);
++        loc = (loc - size) & -align;
++        s = sym_push(sa->v & ~SYM_FIELD, &t, VT_LOCAL | VT_LVAL, loc);
++        t.t &= ~VT_CONSTANT;
++        vset(&t, VT_LOCAL | VT_LVAL, loc);
++        vtop->sym = s;
++        vswap();
++        vstore();
++        vpop();
++    }
++    /* the body knows only its parameters */
++    for (i = size = 0; i < known.n; i++)
++        if (known_find(&saved_known, known.e[i].s) < 0)
++            known.e[size++] = known.e[i];
++    known.n = size;
++    for (i = nb_args - np; i >= 0; i--)
++        vpop(); /* the function, the address of a structure result */
++    c.vbase = vtop;
++
++    /* the body */
++    c.prev = cur_inl, cur_inl = &c;
++    inl_depth++, fn->busy = 1;
++    saved_funcname = funcname, funcname = get_tok_str(fn->fsym->v, NULL);
++    saved_func_vt = func_vt, func_vt = fs->type;
++    saved_func_var = func_var, func_var = 0;
++    saved_func_old = func_old, func_old = 0;
++    root_scope = &o, loop_scope = NULL, cur_switch = NULL;
++    pstrcpy(saved_file, sizeof saved_file, file->filename);
++    tccpp_putfile(fn->filename);
++    ts = *fn->func_str;
++    unget_tok(0);
++    begin_macro(&ts, 0);
++    next();
++    block(0);
++    if (tok != TOK_EOF)
++        tcc_error("internal error: the inlined body of '%s'", funcname);
++    end_macro();
++
++    /* the end of the body: what falls to it, and the returns */
++    inl_end(&c);
++    gsym(c.rsym);
++    if (c.nend)
++        CODE_ON();
++    known = c.nend ? c.kend : saved_known;
++    prev_scope(&o, 0);
++    label_pop(&global_label_stack, NULL, 0);
++    while (nl--)
++        table_ident[labels[nl].v - TOK_IDENT]->sym_label = labels[nl].s;
++    while (nh--) { /* the oldest first */
++        s = hidden[nh];
++        pp = s->v & SYM_STRUCT
++            ? &table_ident[(s->v & ~SYM_STRUCT) - TOK_IDENT]->sym_struct
++            : &table_ident[s->v - TOK_IDENT]->sym_identifier;
++        s->prev_tok = *pp, *pp = s;
++    }
++    tcc_free(hidden), tcc_free(labels);
++    /* the caller's state, and what is known of the result */
++    i = c.ret ? known_find(&known, c.ret) : -1;
++    if (i >= 0 && known_find(&saved_known, c.ret) < 0
++        && saved_known.n < KNOWN_MAX)
++        saved_known.e[saved_known.n++] = known.e[i];
++    known = saved_known;
++#ifdef CONFIG_TCC_BCHECK
++    if (!tcc_state->do_bounds_check) /* registered at the function entry */
++#endif
++    {
++        if (loc < inl_loc_min)
++            inl_loc_min = loc;
++        loc = saved_loc, nb_temp_local_vars = saved_ntlv;
++    }
++    if (strcmp(file->filename, saved_file)) {
++        pstrcpy(file->filename, sizeof file->filename, saved_file);
++        tcc_debug_newfile(tcc_state);
++    }
++    funcname = saved_funcname, func_vt = saved_func_vt;
++    func_var = saved_func_var, func_old = saved_func_old;
++    root_scope = saved_root, loop_scope = saved_loop, cur_switch = saved_switch;
++    global_label_stack = saved_glabels, local_label_stack = saved_llabels;
++    cur_inl = c.prev;
++    inl_depth--, fn->busy = 0;
++    next();
++
++    /* the result */
++    if (c.ret) {
++        vset(&fs->type, VT_LOCAL | VT_LVAL, c.ret->c);
++        vtop->sym = c.ret;
++        if ((fs->type.t & VT_BTYPE) != VT_STRUCT) {
++            kval(vtop);
++            if (vtop->r & VT_LVAL)
++                gv(RC_TYPE(fs->type.t));
++        }
++    } else {
++        vpushi(0);
++        vtop->type.t = VT_VOID;
++    }
++    return 1;
++}
++
+ static void lblock(int *bsym, int *csym)
+ {
+     struct scope *lo = loop_scope, *co = cur_scope;
+@@ -8662,12 +8909,28 @@ again:
+             b = 0;
+         }
+         leave_scope(root_scope);
+-        if (b)
+-            gfunc_return(&func_vt);
+-        skip(';');
+-        /* jump unless last stmt in top-level block */
+-        if (tok != '}' || local_scope != 1)
+-            rsym = gjmp(rsym);
++        if (cur_inl) {
++            /* an inlined body: the value goes to the result variable */
++            if (b) {
++                vset(&func_vt, VT_LOCAL | VT_LVAL, cur_inl->ret->c);
++                vtop->sym = cur_inl->ret;
++                vswap();
++                vstore();
++                vpop();
++            }
++            skip(';');
++            inl_end(cur_inl);
++            /* to the end of the body, unless it follows */
++            if (tok != '}' || local_scope != cur_inl->top + 1)
++                cur_inl->rsym = gjmp(cur_inl->rsym);
++        } else {
++            if (b)
++                gfunc_return(&func_vt);
++            skip(';');
++            /* jump unless last stmt in top-level block */
++            if (tok != '}' || local_scope != 1)
++                rsym = gjmp(rsym);
++        }
+         if (debug_modes)
+ 	    tcc_tcov_block_end (tcc_state, -1);
+         CODE_OFF();
+@@ -10179,6 +10442,7 @@ static void gen_function(Sym *sym)
+     nb_temp_local_vars = 0;
+ 
+     gfunc_prolog(sym);
++    inl_loc_min = loc;
+     tcc_debug_prolog_epilog(tcc_state, 0);
+     func_vla_arg(sym);
+     block(0);
+@@ -10186,6 +10450,8 @@ static void gen_function(Sym *sym)
+     nocode_wanted = 0;
+     tcc_debug_end_scope(NULL, !func_var);
+     tcc_debug_prolog_epilog(tcc_state, 1);
++    if (loc > inl_loc_min)
++        loc = inl_loc_min; /* the frame has the inlined bodies too */
+     gfunc_epilog();
+ 
+     /* end of function */
+@@ -10232,13 +10498,16 @@ static void gen_inline_functions(TCCState *s)
+             if (sym && (sym->c || (!fn->is_static && !(sym->type.t & VT_INLINE)))) {
+                 /* the function was used or forced (and then not internal):
+                    generate its code and convert it to a normal function */
++                TokenString ts = *fn->func_str; /* kept for inline_call() */
+                 fn->sym = NULL;
+                 tccpp_putfile(fn->filename);
+-                begin_macro(fn->func_str, 1);
++                begin_macro(&ts, 0);
+                 next();
+                 if ((sym->type.t & VT_BTYPE) == VT_FUNC) {
+                     cur_text_section = fn->sec;
++                    fn->busy = 1;
+                     gen_function(sym);
++                    fn->busy = 0;
+                 } else {
+                     /* data (see defer_data()) */
+                     AttributeDef ad = {0};
+@@ -10288,12 +10557,8 @@ static int defer_data(CType *type, AttributeDef *ad, int r, int v)
+ static void free_inline_functions(TCCState *s)
+ {
+     int i;
+-    /* free tokens of unused inline functions */
+-    for (i = 0; i < s->nb_inline_fns; ++i) {
+-        struct InlineFunc *fn = s->inline_fns[i];
+-        if (fn->sym)
+-            tok_str_free(fn->func_str);
+-    }
++    for (i = 0; i < s->nb_inline_fns; ++i)
++        tok_str_free(s->inline_fns[i]->func_str);
+     dynarray_reset(&s->inline_fns, &s->nb_inline_fns);
+ }
+ 
+@@ -10493,9 +10758,10 @@ static int decl(int l)
+                     || ((sym->type.t & VT_STATIC)
+                         && !f->func_used && !f->func_ctor && !f->func_dtor)) {
+                     struct InlineFunc *fn;
+-                    fn = tcc_malloc(sizeof *fn + strlen(file->filename));
++                    fn = tcc_mallocz(sizeof *fn + strlen(file->filename));
+                     strcpy(fn->filename, file->filename);
+-                    fn->sym = sym;
++                    fn->sym = fn->fsym = sym;
++                    fn->ftype = sym->type.ref;
+                     fn->sec = sec;
+                     fn->is_static = !(sym->type.t & VT_INLINE);
+                     dynarray_add(&tcc_state->inline_fns,
+diff --git a/tests/tests2/303_always_inline.c b/tests/tests2/303_always_inline.c
+new file mode 100644
+index 0000000..1f3c0cd
+--- /dev/null
++++ b/tests/tests2/303_always_inline.c
+@@ -0,0 +1,87 @@
++/* a call of an always_inline function is compiled in place: a constant
++   argument is a constant in the body, as with gcc */
++#include <stdio.h>
++
++#define AI static inline __attribute__((always_inline))
++extern int undefined_fn(int);
++int v = 7, n = 2;
++
++AI int check(int x)
++{
++    if (x > 3)
++        undefined_fn(x); /* not for check(2) */
++    return __builtin_constant_p(x) * 10 + x;
++}
++
++AI int is_const(int x) { return __builtin_constant_p(x); }
++
++AI int global_v(void)
++{
++    int r = v; /* the global, not the caller's v */
++    goto out;
++out:
++    return r;
++}
++
++AI int mode(void)
++{
++    int on = 0;
++    if (on)
++        return 1;
++    return 0;
++}
++
++AI void count(int *p, int k)
++{
++    int i;
++    for (i = 0; i < k; i++) {
++        if (i == 5)
++            break;
++        ++*p;
++    }
++}
++
++AI const char *name(void)
++{
++    return __func__;
++}
++
++AI int twice(int x) { return check(x) + check(x); }
++
++struct pt { int x, y; };
++AI struct pt mkpt(int x) { struct pt p = { x, x + 1 }; return p; }
++AI char low(int x) { return x; }
++AI long double ld(long double x) { return x + 1; }
++
++static void cl(int *p) { printf("cleanup %d\n", *p); }
++AI int with_cleanup(int x)
++{
++    int __attribute__((cleanup(cl))) t = x;
++    return t * 2;
++}
++
++AI int fact(int x) { return x > 1 ? x * fact(x - 1) : 1; } /* a call */
++
++int main(void)
++{
++    int v = 3, c = 0, i, dst;
++    struct pt p;
++    long double r;
++
++    printf("%d %d %d %d\n", check(2), is_const(n), is_const(4), twice(1));
++    printf("%d %d\n", global_v(), v);
++    if (mode())
++        undefined_fn(0);
++    for (i = 0; i < 2; i++)
++        count(&c, 3);
++    count(&c, 9);
++    printf("%d %s\n", c, name());
++    p = mkpt(4);
++    r = ld(1.5);
++    printf("%d %d %d %.1Lf\n", p.x, p.y, low(300), r);
++    dst = 1;
++    dst = with_cleanup(5);
++    printf("%d %d\n", dst, fact(5));
++out:
++    return 0;
++}
+diff --git a/tests/tests2/303_always_inline.expect b/tests/tests2/303_always_inline.expect
+new file mode 100644
+index 0000000..faa9189
+--- /dev/null
++++ b/tests/tests2/303_always_inline.expect
+@@ -0,0 +1,6 @@
++12 0 1 22
++7 3
++11 name
++4 5 44 2.5
++cleanup 5
++10 120

@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 18:44:02 +0200
+Subject: [PATCH] tccdbg: the DWARF line table ends at the end of the code
+
+The line program ended (DW_LNE_end_sequence) at the address of its
+last row, so the code after that row, the epilogue of the last
+function, was outside the table:
+
+    int b(int x)
+    {
+        int y = x * 2;
+        return y;
+    }
+
+the last row (line 5) was at 0x29 and the table ended at 0x2b, the
+code of b at 0x33.  The address is now advanced to the end of .text
+before the end of the sequence, as gcc's tables end.
+---
+ tccdbg.c                               |   7 ++
+ tests/tests2/265_dwarf_line_end.c      | 107 +++++++++++++++++++++++++
+ tests/tests2/265_dwarf_line_end.expect |   1 +
+ tests/tests2/Makefile                  |   9 ++-
+ 4 files changed, 122 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/265_dwarf_line_end.c
+ create mode 100644 tests/tests2/265_dwarf_line_end.expect
+
+diff --git a/tccdbg.c b/tccdbg.c
+index 49aea38..b303cfa 100644
+--- a/tccdbg.c
++++ b/tccdbg.c
+@@ -1406,6 +1406,13 @@ ST_FUNC void tcc_debug_end(TCCState *s1)
+ 	    tcc_free(dwarf_line.filename_table[i].name);
+ 	tcc_free(dwarf_line.filename_table);
+ 
++	/* the sequence ends after the code: the end of the last function
++	   has no row of its own when its line is that of the row before */
++	if (text_section->data_offset > dwarf_line.last_pc) {
++	    dwarf_line_op(s1, DW_LNS_advance_pc);
++	    dwarf_uleb128_op(s1, (text_section->data_offset - dwarf_line.last_pc)
++				  / DWARF_MIN_INSTR_LEN);
++	}
+ 	dwarf_line_op(s1, 0); // extended
+ 	dwarf_uleb128_op(s1, 1); // extended size
+ 	dwarf_line_op(s1, DW_LNE_end_sequence);
+diff --git a/tests/tests2/265_dwarf_line_end.c b/tests/tests2/265_dwarf_line_end.c
+new file mode 100644
+index 0000000..4cc21ad
+--- /dev/null
++++ b/tests/tests2/265_dwarf_line_end.c
+@@ -0,0 +1,107 @@
++#ifdef READER
++/* the DWARF line table of an ELF object ends at the end of .text, after
++   the epilogue of the last function */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <elf.h>
++
++#if defined __x86_64__ || defined __aarch64__ || defined __riscv
++typedef Elf64_Ehdr Ehdr; typedef Elf64_Shdr Shdr;
++#else
++typedef Elf32_Ehdr Ehdr; typedef Elf32_Shdr Shdr;
++#endif
++
++static unsigned long uleb(unsigned char **pp)
++{
++    unsigned long v = 0;
++    int shift = 0;
++    unsigned char c;
++    do {
++        c = *(*pp)++;
++        v |= (unsigned long)(c & 0x7f) << shift;
++        shift += 7;
++    } while (c & 0x80);
++    return v;
++}
++
++int main(int argc, char **argv)
++{
++    FILE *f = fopen(argv[1], "rb");
++    Ehdr *eh;
++    Shdr *sh, *text = NULL, *line = NULL;
++    unsigned char *buf, *p, *end, *lengths;
++    char *shstr;
++    unsigned long addr = 0, text_end;
++    int i, version, min_len, line_range, opcode_base;
++    long size;
++
++    fseek(f, 0, SEEK_END), size = ftell(f), rewind(f);
++    buf = malloc(size), fread(buf, 1, size, f), fclose(f);
++    eh = (Ehdr *)buf;
++    sh = (Shdr *)(buf + eh->e_shoff);
++    shstr = (char *)buf + sh[eh->e_shstrndx].sh_offset;
++    for (i = 0; i < eh->e_shnum; i++) {
++        if (!strcmp(shstr + sh[i].sh_name, ".text"))
++            text = &sh[i];
++        if (!strcmp(shstr + sh[i].sh_name, ".debug_line"))
++            line = &sh[i];
++    }
++    text_end = text->sh_size;
++    p = buf + line->sh_offset;
++    end = p + 4 + *(unsigned int *)p; /* one unit */
++    version = p[4] | p[5] << 8;
++    p += 6 + (version >= 5) * 2;
++    p += 4 + *(unsigned int *)p; /* header_length: the program */
++    min_len = buf[line->sh_offset + 10 + (version >= 5) * 2];
++    lengths = buf + line->sh_offset + 10 + (version >= 5) * 2 + 1 + (version >= 4) + 1;
++    line_range = lengths[1];
++    opcode_base = lengths[2];
++    lengths += 3; /* standard_opcode_lengths */
++    while (p < end) {
++        int op = *p++;
++        if (op >= opcode_base) {
++            addr += (op - opcode_base) / line_range * min_len;
++        } else if (op == 0) {
++            unsigned long len = uleb(&p);
++            if (*p == 1) { /* DW_LNE_end_sequence */
++                printf("the line table ends %s .text\n",
++                       addr == text_end ? "at the end of"
++                       : addr < text_end ? "before the end of" : "after");
++                return 0;
++            }
++            if (*p == 2) /* DW_LNE_set_address: 0 + relocation */
++                addr = 0;
++            p += len;
++        } else if (op == 2) { /* DW_LNS_advance_pc */
++            addr += uleb(&p) * min_len;
++        } else if (op == 8) { /* DW_LNS_const_add_pc */
++            addr += (255 - opcode_base) / line_range * min_len;
++        } else if (op == 9) { /* DW_LNS_fixed_advance_pc */
++            addr += p[0] | p[1] << 8, p += 2;
++        } else {
++            int n = lengths[op - 1];
++            while (n--)
++                uleb(&p);
++        }
++    }
++    printf("no end_sequence\n");
++    return 0;
++}
++#else
++int a(int x)
++{
++    return x + 1;
++}
++
++int b(int x)
++{
++    int y = x * 2;
++    return y;
++}
++
++int main(void)
++{
++    return a(1) + b(2) != 6;
++}
++#endif
+diff --git a/tests/tests2/265_dwarf_line_end.expect b/tests/tests2/265_dwarf_line_end.expect
+new file mode 100644
+index 0000000..593b648
+--- /dev/null
++++ b/tests/tests2/265_dwarf_line_end.expect
+@@ -0,0 +1 @@
++the line table ends at the end of .text
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index ebf2b3b..6734ef0 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -84,7 +84,8 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 212_builtin_trap.test # fork
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+- SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test # ELF sections
++ SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
++ SKIP += 265_dwarf_line_end.test # ELF sections
+  SKIP += 257_int128.test # no __int128
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+@@ -98,7 +99,8 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 148_linker_symbols.test # ELF linker tests
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+- SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test # ELF sections
++ SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
++ SKIP += 265_dwarf_line_end.test # ELF sections
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+ endif
+ ifeq ($(CONFIG_pie),yes)
+@@ -275,6 +277,9 @@ GEN-ALWAYS =
+     $(TCC) -c $1 -o $*.o && $(TCC) -DREADER -run $1 $*.o
+ 220_pragma_visibility.test: T1 = \
+     $(TCC) -c $1 -o $*.o && $(TCC) -DREADER -run $(SRC)/219_hidden_direct.c $*.o
++265_dwarf_line_end.test: T1 = ( \
++    $(TCC) -gdwarf -c $1 -o $*.o && $(TCC) -DREADER $1 -o $*-r.exe && \
++    ./$*-r.exe $*.o && rm -f $*.o $*-r.exe )
+ 242_rela_debug.test: T1 = ( \
+     $(TCC) -gdwarf -c $1 -o $*.o && $(TCC) -DREADER -run $1 $*.o && \
+     $(TCC) -gstabs -c $1 -o $*.o && $(TCC) -DREADER -run $1 $*.o )

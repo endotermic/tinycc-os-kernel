@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 13:43:24 +0200
+Subject: [PATCH] i386-gen: calls through a pointer to a regparm function
+
+    int __attribute__((regparm(3))) (*p)(int, int, int, int);
+    p(1, 2, 3, 4);
+
+The arguments were popped into eax, edx and ecx, then the pointer was
+loaded into eax for "call *%eax", over the first argument.  The
+pointer now stays in memory and the call is "call *c(%ebp)".
+---
+ i386-gen.c                                    |  7 +++++++
+ tests/tests2/187_i386_regparm_ptr_call.c      | 16 ++++++++++++++++
+ tests/tests2/187_i386_regparm_ptr_call.expect |  1 +
+ tests/tests2/99_fastcall.output               |  1 +
+ tests/tests2/Makefile                         |  2 +-
+ 5 files changed, 26 insertions(+), 1 deletion(-)
+ create mode 100644 tests/tests2/187_i386_regparm_ptr_call.c
+ create mode 100644 tests/tests2/187_i386_regparm_ptr_call.expect
+ create mode 100644 tests/tests2/99_fastcall.output
+
+diff --git a/i386-gen.c b/i386-gen.c
+index cc17728..111888f 100644
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -495,6 +495,9 @@ static void gcall_or_jmp(int is_jmp)
+ #endif
+         oad(0xe8 + is_jmp, vtop->c.i - 4); /* call/jmp im */
+         greloc(cur_text_section, vtop->sym, ind - 4, R_386_PC32);
++    } else if ((vtop->r & (VT_VALMASK|VT_LVAL)) == (VT_LOCAL|VT_LVAL)) {
++        /* call/jmp *c(%ebp) */
++        gen_modrm(0xff, 2 + 2 * is_jmp, VT_LOCAL, NULL, vtop->c.i);
+     } else {
+         /* otherwise, indirect call */
+         r = gv(RC_INT);
+@@ -625,6 +628,10 @@ ST_FUNC void gfunc_call(int nb_args)
+             fastcall_regs_ptr = fastcall_regs;
+             fastcall_nb_regs = func_call - FUNC_FASTCALL1 + 1;
+         }
++        /* a function pointer in a register would take an argument's */
++        if ((vtop->r & (VT_VALMASK|VT_LVAL|VT_SYM)) != (VT_CONST|VT_SYM)
++            && (vtop->r & (VT_VALMASK|VT_LVAL)) != (VT_LOCAL|VT_LVAL))
++            save_reg(gv(RC_INT));
+         for(i = 0;i < fastcall_nb_regs; i++) {
+             if (args_size <= 0)
+                 break;
+diff --git a/tests/tests2/187_i386_regparm_ptr_call.c b/tests/tests2/187_i386_regparm_ptr_call.c
+new file mode 100644
+index 0000000..5360024
+--- /dev/null
++++ b/tests/tests2/187_i386_regparm_ptr_call.c
+@@ -0,0 +1,16 @@
++#include <stdio.h>
++
++/* calls through pointers to functions with register arguments */
++typedef int __attribute__((regparm(3))) fn(int, int, int, int);
++int __attribute__((regparm(3))) k(int a, int b, int c, int d) { return a * 1000 + b * 100 + c * 10 + d; }
++int __attribute__((fastcall)) w(int a, int b, int c) { return a * 100 + b * 10 + c; }
++fn *tab[2] = { k, k };
++struct s { fn *f; } gs = { k };
++fn *get(void) { return k; }
++int main(void)
++{
++    int __attribute__((fastcall)) (*pw)(int, int, int) = w;
++    struct s *ps = &gs;
++    printf("%d %d %d %d %d\n", tab[1](1, 2, 3, 4), ps->f(4, 3, 2, 1), get()(5, 6, 7, 8), (*tab[0])(9, 8, 7, 6), pw(1, 2, 3));
++    return 0;
++}
+diff --git a/tests/tests2/187_i386_regparm_ptr_call.expect b/tests/tests2/187_i386_regparm_ptr_call.expect
+new file mode 100644
+index 0000000..43a58ac
+--- /dev/null
++++ b/tests/tests2/187_i386_regparm_ptr_call.expect
+@@ -0,0 +1 @@
++1234 4321 5678 9876 123
+diff --git a/tests/tests2/99_fastcall.output b/tests/tests2/99_fastcall.output
+new file mode 100644
+index 0000000..e7d8232
+--- /dev/null
++++ b/tests/tests2/99_fastcall.output
+@@ -0,0 +1 @@
++99_fastcall.c:40: error: bad operand with opcode 'pushl'
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index c475594..2182833 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -15,7 +15,7 @@ endif
+ ifeq (,$(filter i386,$(ARCH)))
+  SKIP += 98_al_ax_extend.test 99_fastcall.test
+  SKIP += 183_i386_addend_wrap.test 185_i386_asm_regvar_pair.test
+- SKIP += 186_i386_regparm_stdcall.test
++ SKIP += 186_i386_regparm_stdcall.test 187_i386_regparm_ptr_call.test
+ endif
+ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 159_x86_64_asm.test # x86_64 asm

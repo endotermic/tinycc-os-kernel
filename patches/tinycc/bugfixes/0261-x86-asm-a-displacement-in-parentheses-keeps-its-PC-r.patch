@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 15:08:00 +0200
+Subject: [PATCH] x86-asm: a displacement in parentheses keeps its PC-relative
+ form
+
+    movl (val - get)(%rcx), %eax
+
+where get is a label of the current section and val one of another
+gave R_X86_64_32S against val, as if the difference were val: the
+expression lost its PC-relative flag when it began with a
+parenthesis.  Without them it was right.  The Linux kernel's
+compressed head_64.S ("leal rva(gdt)(%ebp), %eax") then failed its
+-pie link.
+---
+ i386-asm.c                             |  8 ++-----
+ tests/tests2/319_asm_paren_disp.c      | 30 ++++++++++++++++++++++++++
+ tests/tests2/319_asm_paren_disp.expect |  1 +
+ 3 files changed, 33 insertions(+), 6 deletions(-)
+ create mode 100644 tests/tests2/319_asm_paren_disp.c
+ create mode 100644 tests/tests2/319_asm_paren_disp.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 6c50f9b..96ad099 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -517,18 +517,14 @@ static void parse_operand(TCCState *s1, Operand *op)
+                 unget_tok('(');
+                 op->e.v = 0;
+                 op->e.sym = NULL;
+-                op->e.reloc = op->e.late = 0;
++                op->e.reloc = op->e.late = op->e.pcrel = 0;
+             } else {
+                 /* an offset expression that starts with a parenthesis:
+                    (12), (1+2)*4 */
+                 unget_tok('(');
+                 asm_expr(s1, &e);
+-                op->e.v = e.v;
+-                op->e.sym = e.sym;
+-                op->e.reloc = e.reloc;
+-                op->e.late = e.late;
++                op->e = e;
+             }
+-	    op->e.pcrel = 0;
+         }
+         if (tok == '(') {
+ 	    unsigned int type = 0, type2 = 0;
+diff --git a/tests/tests2/319_asm_paren_disp.c b/tests/tests2/319_asm_paren_disp.c
+new file mode 100644
+index 0000000..c95242a
+--- /dev/null
++++ b/tests/tests2/319_asm_paren_disp.c
+@@ -0,0 +1,30 @@
++/* "(sym - label)(%reg)", a displacement in parentheses that subtracts a
++   label of the current section from a symbol of another, is PC-relative
++   like the same expression without them, as with GNU as */
++#include <stdio.h>
++
++int get(void);
++__asm__(".text\n"
++        ".globl get\n"
++        "get:\n"
++#ifdef __x86_64__
++        "  lea get(%rip), %rcx\n"
++        "  movl (val - get)(%rcx), %eax\n"
++        "  addl val - get + 4(%rcx), %eax\n"
++#else
++        "  call 1f\n"
++        "1: pop %ecx\n"
++        "  sub $(1b - get), %ecx\n"
++        "  movl (val - get)(%ecx), %eax\n"
++        "  addl val - get + 4(%ecx), %eax\n"
++#endif
++        "  ret\n"
++        ".data\n"
++        "val: .long 40, 2\n"
++        ".text\n");
++
++int main(void)
++{
++    printf("%d\n", get());
++    return 0;
++}
+diff --git a/tests/tests2/319_asm_paren_disp.expect b/tests/tests2/319_asm_paren_disp.expect
+new file mode 100644
+index 0000000..d81cc07
+--- /dev/null
++++ b/tests/tests2/319_asm_paren_disp.expect
+@@ -0,0 +1 @@
++42

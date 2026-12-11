@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 22:22:59 +0200
+Subject: [PATCH] i386-gen: a jump to the next instruction removed
+
+A jmp or jcc whose target is the next instruction (an empty branch, a
+break at the end of a switch, a goto to the following label) does
+nothing.  relax_function() now removes it.  Nothing comes between a
+removed jump and its target, so the iteration still only shrinks
+displacements.
+---
+ i386-gen.c                         | 23 ++++++++++++++---------
+ tests/tests2/283_i386_relax.c      | 24 +++++++++++++++++++++++-
+ tests/tests2/283_i386_relax.expect |  5 +++++
+ 3 files changed, 42 insertions(+), 10 deletions(-)
+
+diff --git a/i386-gen.c b/i386-gen.c
+index b2408c9..44d5d8a 100644
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -969,9 +969,9 @@ ST_FUNC void gfunc_call(int nb_args)
+    known yet, but most displacements fit a rel8 (2 bytes).  The jumps of
+    a function are recorded, and when it is complete (gfunc_epilog())
+    relax_function() shortens those whose displacement fits once the
+-   jumps before them have shrunk, moves the code, and patches the
+-   displacements and the relocations and symbols of the function.  The
+-   short jumps of gjmp_addr() are recorded too, for their displacements,
++   jumps before them have shrunk, removes those to the next instruction,
++   moves the code, and patches the displacements and the relocations and
++   symbols of the function.  The short jumps of gjmp_addr() are recorded too, for their displacements,
+    and the prologue's "sub $frame, %esp", whose immediate, known only at
+    the end, usually fits a byte or is 0.  tccdbg.c and label_pop() map
+    their addresses with gen_relax_map().  Not done for a function with
+@@ -1131,21 +1131,24 @@ static void relax_function(int frame)
+         rj->ti = rj_index(rj->target);
+     }
+     /* a jump shrinks when its displacement fits a rel8 with what the
+-       jumps before it save; that brings other targets closer: until
+-       nothing changes (displacements only shrink) */
++       jumps before it save, and goes away when it jumps to the next
++       instruction; that brings other targets closer: until nothing
++       changes (displacements only shrink) */
+     do {
+         changed = 0;
+         rj_saved();
+         for (i = 0; i < n; i++) {
+             rj = &rjumps[i];
+-            if (rj->kind == RJ_SHORT || rj->kind == RJ_SUB || rj->nlen == 2)
++            if (rj->kind == RJ_SHORT || rj->kind == RJ_SUB || rj->nlen == 0)
+                 continue;
++            k = rj->nlen;
+             rj->nlen = 2;
+             disp = rj_disp(rj);
+-            if (disp == (signed char)disp)
+-                changed = 1;
+-            else
++            if (disp == 0)
++                rj->nlen = 0;
++            else if (disp != (signed char)disp)
+                 rj->nlen = rj->len;
++            changed |= rj->nlen != k;
+         }
+     } while (changed);
+     rj_saved();
+@@ -1169,6 +1172,8 @@ static void relax_function(int frame)
+                 d[k++] = 0xec;
+                 d[k++] = frame;
+             }
++        } else if (rj->nlen == 0) {
++            /* removed */
+         } else if (rj->nlen == 2) {
+             disp = rj_disp(rj);
+             d[k++] = rj->kind == RJ_JCC ? rj->cc - 0x10 : 0xeb;
+diff --git a/tests/tests2/283_i386_relax.c b/tests/tests2/283_i386_relax.c
+index 6a2fd5a..e1d9325 100644
+--- a/tests/tests2/283_i386_relax.c
++++ b/tests/tests2/283_i386_relax.c
+@@ -2,7 +2,8 @@
+    blocks of every size near the 127-byte limit, forward and backward,
+    chains of jumps, labels whose address is taken, relocations and
+    symbols after shrunk jumps, a switch, and the prologue's
+-   "sub $frame, %esp" for frames of 0, near 128 and large; the results compared with gcc's,
++   "sub $frame, %esp" for frames of 0, near 128 and large, jumps to the
++   next instruction; the results compared with gcc's,
+    and the forms of the code */
+ #include <stdio.h>
+ 
+@@ -131,6 +132,23 @@ static int relocs_after_jumps(int x)
+     return s + k;
+ }
+ 
++/* jumps to the next instruction, removed */
++static int next_insn(int x)
++{
++    int r = 0;
++    if (x) {} else {}
++    if (x > 1) { r += 1; } else {}
++    switch (x) { case 1: r += 10; break; default: break; }
++    do { } while (0);
++    for (;;) { break; }
++    goto l1;
++l1:
++    if (x == 3) goto l2;
++l2:
++    while (x-- > 5) { continue; }
++    return r + x;
++}
++
+ static int leaf_nolocals(int a, int b) { return a * b + 1; }
+ static int frame_n(int a, int n)
+ {
+@@ -171,11 +189,14 @@ static int spill(int a, int b, int c, int d, int e, int f, int g, int h)
+ 
+ static int form_branch(int x) { if (x) x = 3; else x = 4; return x; }
+ static int form_leaf(int x) { return x + 1; }
++static int form_empty_else(int x) { if (x > 2) x++; else {} return x; }
+ 
+ static void forms(void)
+ {
+     printf("near jumps: %d\n", NEAR_JUMPS(form_branch));
+     printf("sub $0, %%esp: %d\n", COUNT(form_leaf, "\x81\xec", "\xff\xff") + COUNT(form_leaf, "\x83\xec", "\xff\xff"));
++    printf("jumps to the next instruction: %d\n", COUNT(form_empty_else, "\xeb\x00", "\xff\xff")
++               + COUNT(form_empty_else, "\xe9\0\0\0\0", "\xff\xff\xff\xff\xff"));
+ }
+ 
+ int main(void)
+@@ -195,6 +216,7 @@ int main(void)
+                computed(i & 7));
+     P(label_addrs(0)); P(label_addrs(2));
+     P(relocs_after_jumps(0)); P(relocs_after_jumps(2)); P(relocs_after_jumps(5));
++    P(next_insn(0)); P(next_insn(1)); P(next_insn(3)); P(next_insn(9));
+     P(leaf_nolocals(6, 7)); P(frame_n(3, 200)); P(frame_128(5)); P(frame_big(2));
+     P(frame_vla(10)); P(spill(1, 2, 3, 4, 5, 6, 7, 8)); P(spill(8, 7, 6, 5, 4, 3, 2, 1));
+     return 0;
+diff --git a/tests/tests2/283_i386_relax.expect b/tests/tests2/283_i386_relax.expect
+index 9bc2dac..690f075 100644
+--- a/tests/tests2/283_i386_relax.expect
++++ b/tests/tests2/283_i386_relax.expect
+@@ -1,5 +1,6 @@
+ near jumps: 0
+ sub $0, %esp: 0
++jumps to the next instruction: 0
+ blk 0: 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7
+ blk 1: 10 13 15 18 19 22 23 26 26 29 29 32 39 42 48 48 61 99 196
+ loop_sizes(0): 11
+@@ -22,6 +23,10 @@ two
+ relocs_after_jumps(2): 635
+ two
+ relocs_after_jumps(5): 6466
++next_insn(0): -1
++next_insn(1): 10
++next_insn(3): 3
++next_insn(9): 5
+ leaf_nolocals(6, 7): 43
+ frame_n(3, 200): 7018
+ frame_128(5): 1071

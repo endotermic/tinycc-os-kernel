@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 12:21:22 +0200
+Subject: [PATCH] tccpp: don't macro-expand the variable argument of ", ##
+ args"
+
+The GNU form ", ## __VA_ARGS__" substituted the macro-expanded
+argument.  As an operand of "##" it must be taken as written, as with
+gcc, and is expanded when the result is rescanned.  The difference
+shows when the result is pasted again:
+
+  #define FALSE 0
+  #define CAT(a, b) a ## _ ## b
+  #define X(a, ...) CAT(a , ## __VA_ARGS__)
+  X(p, FALSE)
+
+gave p_0 instead of p_FALSE.
+---
+ tccpp.c            | 5 ++---
+ tests/pp/24.c      | 8 ++++++++
+ tests/pp/24.expect | 2 ++
+ 3 files changed, 12 insertions(+), 3 deletions(-)
+ create mode 100644 tests/pp/24.c
+ create mode 100644 tests/pp/24.expect
+
+diff --git a/tccpp.c b/tccpp.c
+index 1dfce97..05be26b 100644
+--- a/tccpp.c
++++ b/tccpp.c
+@@ -3163,18 +3163,17 @@ static int *macro_arg_subst(Sym **nested_list, const int *macro_str, Sym *args)
+                         if (*st == TOK_EOF) {
+                             /* suppress ',' '##' */
+                         } else {
+-                            /* suppress '##' and add variable */
++                            /* suppress '##' and add variable, not
++                               macro-expanded since it is an operand of '##' */
+                             str.len++;
+                             if (c == ' ')
+                                 str.str[str.len++] = c;
+-                            goto add_var;
+                         }
+                     } else {
+                         if (*st == TOK_EOF)
+                             tok_str_add(&str, TOK_PLCHLDR);
+                     }
+                 } else {
+-            add_var:
+                     st = arg_expanded(nested_list, s);
+                 }
+                 while (*st != TOK_EOF) {
+diff --git a/tests/pp/24.c b/tests/pp/24.c
+new file mode 100644
+index 0000000..28a912f
+--- /dev/null
++++ b/tests/pp/24.c
+@@ -0,0 +1,8 @@
++/* GNU ", ## __VA_ARGS__": the argument is pasted as written and
++   expanded only when the result is rescanned */
++#define FALSE 0
++#define CAT(a, b) a ## _ ## b
++#define X(a, ...) CAT(a , ## __VA_ARGS__)
++#define P(fmt, ...) printf(fmt , ## __VA_ARGS__)
++X(p, FALSE)
++P("%d", FALSE)
+diff --git a/tests/pp/24.expect b/tests/pp/24.expect
+new file mode 100644
+index 0000000..09cfb9c
+--- /dev/null
++++ b/tests/pp/24.expect
+@@ -0,0 +1,2 @@
++p_FALSE
++printf("%d" , 0)

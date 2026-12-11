@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 12:55:09 +0200
+Subject: [PATCH] tccgen: drop a statement expression without an effect
+
+    #define rounddown(x, y) ({ typeof(x) __x = (x); __x - __x % (y); })
+    rounddown(s, 1 << shift);
+
+compiled the unused 64-bit modulo, on i386 a call to __umoddi3,
+which the Linux kernel does not have; gcc drops the statement.  A
+statement expression used as a statement is now parsed first without
+code, as fold_function() parses a call: when it stores only to its own
+locals, reads nothing volatile and calls nothing, it is skipped.
+Statements with asm, jumps, labels or case are not probed, nor any
+with -ftest-coverage.  An atomic operation and a cleanup function
+count as calls.
+---
+ tccgen.c                               | 100 +++++++++++++++++++++++--
+ tests/tests2/316_dead_stmt_expr.c      |  35 +++++++++
+ tests/tests2/316_dead_stmt_expr.expect |   1 +
+ 3 files changed, 128 insertions(+), 8 deletions(-)
+ create mode 100644 tests/tests2/316_dead_stmt_expr.c
+ create mode 100644 tests/tests2/316_dead_stmt_expr.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index a7e875d..e168df1 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -202,6 +202,7 @@ ST_FUNC void gsym(int t)
+ 
+ static int nocode_loop; /* in a loop that stays without code (dead_loop()) */
+ static int fold_pure; /* fold_function(): no side effect yet */
++static int stmt_probe, stmt_probe_loc; /* dead_stmt_expr() */
+ 
+ /* Clear 'nocode_wanted' if current pc is a label */
+ static int gind()
+@@ -3832,6 +3833,9 @@ static void gen_cast(CType *type)
+     int dbt_bt, sbt_bt, ds, ss, bits, trunc;
+ 
+     kval(vtop);
++    if (nocode_wanted == 1 && (vtop->r & VT_LVAL)
++        && (vtop->type.t & VT_VOLATILE))
++        fold_pure = 0; /* a volatile read is an effect */
+     /* special delayed cast for char/short */
+     if (vtop->r & VT_MUSTCAST)
+         force_charshort_cast();
+@@ -4617,7 +4621,10 @@ ST_FUNC void vstore(void)
+ {
+     int sbt, dbt, ft, r, size, align, bit_size, bit_pos, delayed_cast;
+ 
+-    if (nocode_wanted == 1)
++    if (nocode_wanted == 1
++        && !(stmt_probe /* a local of the statement probed */
++             && (vtop[-1].r & (VT_VALMASK | VT_LVAL | VT_SYM)) == (VT_LOCAL | VT_LVAL)
++             && (int)vtop[-1].c.i < stmt_probe_loc))
+         fold_pure = 0;
+     kval(vtop);
+     known_store();
+@@ -6722,6 +6729,8 @@ static void parse_atomic(int atok)
+     }
+ 
+     sprintf(buf, "%s_%d", get_tok_str(atok, 0), size);
++    if (nocode_wanted == 1)
++        fold_pure = 0;
+     vpush_helper_func(tok_alloc_const(buf));
+     vrott(arg - save + 1);
+     gfunc_call(arg - save);
+@@ -8298,6 +8307,8 @@ static void try_call_scope_cleanup(Sym *stop)
+     for (; cls != stop; cls = cls->next) {
+ 	Sym *fs = cls->cleanup_func;
+ 	Sym *vs = cls->cleanup_sym;
++        if (nocode_wanted == 1)
++            fold_pure = 0;
+ 	save_lvalues();
+ 	vpushsym(&fs->type, fs);
+ 	vset(&vs->type, vs->r, vs->c);
+@@ -9148,6 +9159,73 @@ static void gexpr_decl(void)
+     }
+ }
+ 
++/* A statement expression used as a statement and without an effect is
++   dropped, as gcc drops it: "rounddown(x, y);" in the Linux kernel is
++   "({ typeof(x) __x = (x); __x - __x % (y); });", whose 64-bit modulo
++   calls __umoddi3 on i386.  Called with the "(" read and tok the "{".
++   The tokens to the ")" are read ahead (refused: asm, jumps, labels,
++   case) and, when a ";" follows, parsed without code as fold_function()
++   does: no store but to the statement's own locals, no volatile read,
++   no call (an atomic operation and a cleanup are calls; a helper of an
++   arithmetic operation is not).  Returns
++   ';' with tok the ";" when the statement is dropped, else 0 with the
++   tokens given back and tok the "(". */
++static int dead_stmt_expr(void)
++{
++    TokenString *str = tok_str_alloc();
++    int level = 1, quest = 0, ok = 1, len, saved_nocode, saved_loc, saved_warn;
++    struct known saved_known;
++
++    tok_str_add(str, '(');
++    while (level) {
++        if (tok == TOK_EOF)
++            break;
++        if (tok == TOK_ASM1 || tok == TOK_ASM2 || tok == TOK_ASM3
++            || tok == TOK_GOTO || tok == TOK_RETURN || tok == TOK_BREAK
++            || tok == TOK_CONTINUE || tok == TOK_CASE || tok == TOK_DEFAULT
++            || tok == TOK_LABEL || (tok == ':' && !quest)
++#ifdef TCC_TARGET_ARM64
++            || tok == TOK_builtin_va_start || tok == TOK___arm64_clear_cache
++#endif
++            )
++            ok = 0;
++        level += (tok == '(') - (tok == ')');
++        quest += (tok == '?') - (tok == ':');
++        tok_str_add_tok(str);
++        next();
++    }
++    tok_str_add(str, TOK_EOF);
++    len = str->len;
++    if (ok && tok == ';') {
++        unget_tok(0);
++        begin_macro(str, 0);
++        next();
++        saved_nocode = nocode_wanted, saved_loc = loc, saved_known = known;
++        saved_warn = tcc_state->warn_none, tcc_state->warn_none = 1;
++        nocode_wanted = 1, fold_pure = 1;
++        stmt_probe = 1, stmt_probe_loc = loc;
++        gexpr();
++        vpop();
++        ok = fold_pure && tok == TOK_EOF;
++        stmt_probe = 0, fold_pure = 0;
++        nocode_wanted = saved_nocode, loc = saved_loc, known = saved_known;
++        tcc_state->warn_none = saved_warn;
++        end_macro();
++        next();
++        if (ok) {
++            tok_str_free(str);
++            return ';';
++        }
++    }
++    /* the tokens again, then the one after them */
++    str->len = len;
++    str->str[len - 1] = 0;
++    unget_tok(0);
++    begin_macro(str, 1);
++    next();
++    return 0;
++}
++
+ static void block(int flags)
+ {
+     int a, b, c, d, e, f, t;
+@@ -9585,14 +9663,20 @@ again:
+         } else {
+             /* expression case */
+             if (t != ';') {
+-                unget_tok(t);
++                if (t == '(' && tok == '{' && !(flags & STMT_EXPR)
++                    && !nocode_wanted && !tcc_state->test_coverage)
++                    t = dead_stmt_expr();
++                else
++                    unget_tok(t), t = 0;
++                if (t != ';') {
+     expr:
+-                if (flags & STMT_EXPR) {
+-                    vpop();
+-                    gexpr();
+-                } else {
+-                    gexpr();
+-                    vpop();
++                    if (flags & STMT_EXPR) {
++                        vpop();
++                        gexpr();
++                    } else {
++                        gexpr();
++                        vpop();
++                    }
+                 }
+                 skip(';');
+             }
+diff --git a/tests/tests2/316_dead_stmt_expr.c b/tests/tests2/316_dead_stmt_expr.c
+new file mode 100644
+index 0000000..69f249b
+--- /dev/null
++++ b/tests/tests2/316_dead_stmt_expr.c
+@@ -0,0 +1,35 @@
++/* a statement expression used as a statement and without an effect is
++   dropped, as with gcc: what it reads need not exist */
++#include <stdio.h>
++
++extern int undefined_var;
++int n = 3;
++
++#define rounddown(x, y) ({ int __x = (x); __x - __x % (y); })
++
++static int calls;
++static int f(void) { return ++calls; }
++
++static void done(int *p) { calls += 10; }
++
++static void drop(void)
++{
++    rounddown(n, undefined_var); /* no local before it */
++}
++
++int main(void)
++{
++    int k = 0, a[2] = { 5, 6 };
++
++    rounddown(n, undefined_var); /* dropped */
++    drop();
++    ({ int t = undefined_var; t ? a[1] : a[0]; }); /* dropped */
++    ({ k++; });                 /* kept: an effect */
++    ({ int t = n; if (t) k += 2; k; });
++    ({ f(); });                 /* a call */
++    ({ int t = f(); t; });
++    ({ a[0] = 7; });            /* a store */
++    ({ int t __attribute__((cleanup(done))) = 0; t; }); /* a cleanup */
++    printf("%d %d %d\n", k, calls, a[0]);
++    return 0;
++}
+diff --git a/tests/tests2/316_dead_stmt_expr.expect b/tests/tests2/316_dead_stmt_expr.expect
+new file mode 100644
+index 0000000..3aedcf4
+--- /dev/null
++++ b/tests/tests2/316_dead_stmt_expr.expect
+@@ -0,0 +1 @@
++3 12 7

@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 18:35:20 +0200
+Subject: [PATCH] i386-asm: .code16gcc
+
+GCC's -m16 output and the Linux boot code use it: 16-bit code in which
+call, lcall, ret, lret, push, pop, pushf, popf, pusha, popa, enter and
+leave without a size suffix are 32-bit, as with GNU as, so that the
+stack frames of 32-bit C code work.
+---
+ i386-asm.c                             | 12 ++++--
+ libtcc.c                               |  1 +
+ tcc.h                                  |  1 +
+ tccasm.c                               | 15 +++----
+ tcctok.h                               |  1 +
+ tests/tests2/235_i386_code16gcc.c      | 60 ++++++++++++++++++++++++++
+ tests/tests2/235_i386_code16gcc.expect | 33 ++++++++++++++
+ tests/tests2/Makefile                  |  2 +-
+ 8 files changed, 113 insertions(+), 12 deletions(-)
+ create mode 100644 tests/tests2/235_i386_code16gcc.c
+ create mode 100644 tests/tests2/235_i386_code16gcc.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 8317a2d..cd21570 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -137,11 +137,13 @@ enum {
+ #endif
+ #define OP_EA32  (OP_EA << 1) /* 32-bit address registers */
+ 
+-/* 16-bit code (.code16) */
++/* 16-bit code (.code16), with 32-bit stack operations (.code16gcc) */
+ #ifdef TCC_TARGET_I386
+ # define CODE16 (tcc_state->seg_size == 16)
++# define CODE16GCC (CODE16 && tcc_state->code16gcc)
+ #else
+ # define CODE16 0
++# define CODE16GCC 0
+ #endif
+ 
+ #define OP_EA     0x40000000u
+@@ -628,6 +630,10 @@ static int mnemonic_size(int opcode)
+     case TOK_ASM_lgdtl: case TOK_ASM_lidtl: case TOK_ASM_sgdtl:
+     case TOK_ASM_sidtl:
+         return 2;
++    case TOK_ASM_call: case TOK_ASM_lcall: case TOK_ASM_ret: case TOK_ASM_lret:
++    case TOK_ASM_pushf: case TOK_ASM_popf: case TOK_ASM_pusha: case TOK_ASM_popa:
++    case TOK_ASM_enter: case TOK_ASM_leave:
++        return CODE16GCC ? 2 : 0;
+     }
+ #endif
+     return 0;
+@@ -1062,10 +1068,10 @@ again:
+         if (s == autosize) {
+             if ((opcode == TOK_ASM_push || opcode == TOK_ASM_pop) &&
+                 (ops[0].type & (OP_SEG | OP_IM8S | OP_IM32)))
+-                s = CODE16 ? 1 : 2;
++                s = CODE16 && !CODE16GCC ? 1 : 2;
+ 	    else if ((opcode == TOK_ASM_push || opcode == TOK_ASM_pop) &&
+ 		     (ops[0].type & OP_EA))
+-	        s = CODE16 ? 1 : NBWLX - 2;
++	        s = CODE16 && !CODE16GCC ? 1 : NBWLX - 2;
+             else
+                 tcc_error("cannot infer opcode suffix");
+         }
+diff --git a/libtcc.c b/libtcc.c
+index 171ade5..7fb8cc1 100644
+--- a/libtcc.c
++++ b/libtcc.c
+@@ -830,6 +830,7 @@ static int tcc_compile(TCCState *s1, int filetype, const char *str, int fd)
+             tccelf_begin_file(s1);
+ #ifdef TCC_TARGET_I386
+             s1->seg_size = 32; /* each file starts in 32-bit code */
++            s1->code16gcc = 0;
+ #endif
+             if (filetype & (AFF_TYPE_ASM | AFF_TYPE_ASMPP)) {
+                 tcc_assemble(s1, !!(filetype & AFF_TYPE_ASMPP));
+diff --git a/tcc.h b/tcc.h
+index 352e495..8266631 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -821,6 +821,7 @@ struct TCCState {
+     unsigned section_align; /* section alignment */
+ #ifdef TCC_TARGET_I386
+     int seg_size; /* 32. Can be 16 with i386 assembler (.code16) */
++    unsigned char code16gcc; /* .code16gcc: 32-bit call, ret, push, pop */
+ #endif
+ 
+     char *tcc_lib_path; /* CONFIG_TCCDIR or -B option */
+diff --git a/tccasm.c b/tccasm.c
+index c2bddc6..e303e86 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -1062,16 +1062,15 @@ static void asm_parse_directive(TCCState *s1, int global)
+ 	break;
+ #ifdef TCC_TARGET_I386
+     case TOK_ASMDIR_code16:
+-        {
+-            next();
+-            s1->seg_size = 16;
+-        }
++    case TOK_ASMDIR_code16gcc:
++        s1->seg_size = 16;
++        s1->code16gcc = tok == TOK_ASMDIR_code16gcc;
++        next();
+         break;
+     case TOK_ASMDIR_code32:
+-        {
+-            next();
+-            s1->seg_size = 32;
+-        }
++        s1->seg_size = 32;
++        s1->code16gcc = 0;
++        next();
+         break;
+ #endif
+ #if PTR_SIZE == 8
+diff --git a/tcctok.h b/tcctok.h
+index 8ca94cf..b01dc85 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -439,6 +439,7 @@
+  DEF_ASMDIR(octa)
+ #if PTR_SIZE == 4
+  DEF_ASMDIR(code16)
++ DEF_ASMDIR(code16gcc)
+  DEF_ASMDIR(code32)
+ #else
+  DEF_ASMDIR(code64)
+diff --git a/tests/tests2/235_i386_code16gcc.c b/tests/tests2/235_i386_code16gcc.c
+new file mode 100644
+index 0000000..3f16b9b
+--- /dev/null
++++ b/tests/tests2/235_i386_code16gcc.c
+@@ -0,0 +1,60 @@
++/* i386 instruction encodings in .code16gcc, compared with GNU as */
++
++#include <stdio.h>
++
++#define INSNS \
++    I(gcc0, "nop") \
++    I(g0, "call *%eax") \
++    I(g1, "call *(%esi)") \
++    I(g2, "ret") \
++    I(g3, "ret $4") \
++    I(g4, "lret") \
++    I(g5, "iret") \
++    I(g6, "push %eax") \
++    I(g7, "push $1") \
++    I(g8, "push $0x1234") \
++    I(g9, "push (%eax)") \
++    I(g10, "pop (%eax)") \
++    I(g11, "push %ds") \
++    I(g12, "pop %es") \
++    I(g13, "pushw %ax") \
++    I(g14, "pushf") \
++    I(g15, "popf") \
++    I(g16, "pusha") \
++    I(g17, "popa") \
++    I(g18, "enter $8,$0") \
++    I(g19, "leave") \
++    I(g20, "jmp *%eax") \
++    I(g21, "lgdt (%eax)") \
++    I(g22, "mov %eax,%ebx") \
++    I(g23, "mov %ax,%bx") \
++    I(g24, "cwtl") \
++    I(g25, "movsl") \
++    I(g26, "int $0x10") \
++    I(g27, "ljmp $0x10,$0x1000") \
++    I(g28, "lcall $0x10,$0x1000") \
++    I(g29, "1: call 1b") \
++    I(g30, "1: jmp 1b") \
++    I(g31, "1: je 1b")
++
++#define I(n, s) extern unsigned char n[], n##_end[];
++INSNS
++#undef I
++#define I(n, s) #n ":" s "\n" #n "_end:\n"
++__asm__(".data\n.code16gcc\n" INSNS ".code32\n.text\n");
++#undef I
++
++static void dump(const char *s, unsigned char *p, unsigned char *e)
++{
++    printf("%s:", s);
++    while (p < e)
++        printf(" %02x", *p++);
++    printf("\n");
++}
++
++int main(void)
++{
++#define I(n, s) dump(s, n, n##_end);
++    INSNS
++    return 0;
++}
+diff --git a/tests/tests2/235_i386_code16gcc.expect b/tests/tests2/235_i386_code16gcc.expect
+new file mode 100644
+index 0000000..dbb8125
+--- /dev/null
++++ b/tests/tests2/235_i386_code16gcc.expect
+@@ -0,0 +1,33 @@
++nop: 90
++call *%eax: 66 ff d0
++call *(%esi): 67 66 ff 16
++ret: 66 c3
++ret $4: 66 c2 04 00
++lret: 66 cb
++iret: cf
++push %eax: 66 50
++push $1: 66 6a 01
++push $0x1234: 66 68 34 12 00 00
++push (%eax): 67 66 ff 30
++pop (%eax): 67 66 8f 00
++push %ds: 66 1e
++pop %es: 66 07
++pushw %ax: 50
++pushf: 66 9c
++popf: 66 9d
++pusha: 66 60
++popa: 66 61
++enter $8,$0: 66 c8 08 00 00
++leave: 66 c9
++jmp *%eax: 66 ff e0
++lgdt (%eax): 67 0f 01 10
++mov %eax,%ebx: 66 89 c3
++mov %ax,%bx: 89 c3
++cwtl: 66 98
++movsl: 66 a5
++int $0x10: cd 10
++ljmp $0x10,$0x1000: ea 00 10 10 00
++lcall $0x10,$0x1000: 66 9a 00 10 00 00 10 00
++1: call 1b: 66 e8 fa ff ff ff
++1: jmp 1b: eb fe
++1: je 1b: 74 fe
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 732d9fe..0367e89 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -16,7 +16,7 @@ ifeq (,$(filter i386,$(ARCH)))
+  SKIP += 98_al_ax_extend.test 99_fastcall.test
+  SKIP += 183_i386_addend_wrap.test 185_i386_asm_regvar_pair.test
+  SKIP += 186_i386_regparm_stdcall.test 187_i386_regparm_ptr_call.test
+- SKIP += 229_i386_regparm.test 230_i386_mregparm.test 231_i386_mrtd.test 232_i386_asm.test 233_i386_code16.test
++ SKIP += 229_i386_regparm.test 230_i386_mregparm.test 231_i386_mrtd.test 232_i386_asm.test 233_i386_code16.test 235_i386_code16gcc.test
+ endif
+ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 159_x86_64_asm.test # x86_64 asm

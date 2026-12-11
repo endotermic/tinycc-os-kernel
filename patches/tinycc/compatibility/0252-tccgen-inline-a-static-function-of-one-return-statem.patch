@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 12:46:38 +0200
+Subject: [PATCH] tccgen: inline a static function of one return statement
+ given a constant
+
+    static u64 tu_to_usec(u64 tu) { return tu * 1024; }
+    ... x / tu_to_usec(SLOT_TU) ...
+
+called the function, and on i386 then __udivdi3, which the Linux
+kernel does not have: gcc inlines such an accessor and divides by a
+constant.  inline_call() takes a static function of at most 192
+token words whose body is "{ return ...; }" when an argument is a
+constant, so its value folds.
+
+Static functions are now inlined in the body of such a small one
+(only a body of more than 192 token words, inlined for a constant
+that it tests, inlines no static function in it): test 304's
+twice(4) is inlined now, and its alloc(0, a) has to be too.
+---
+ tcc.h                                     |  1 +
+ tccgen.c                                  | 26 +++++++++++++++--------
+ tests/tests2/315_inline_one_return.c      | 24 +++++++++++++++++++++
+ tests/tests2/315_inline_one_return.expect |  1 +
+ 4 files changed, 43 insertions(+), 9 deletions(-)
+ create mode 100644 tests/tests2/315_inline_one_return.c
+ create mode 100644 tests/tests2/315_inline_one_return.expect
+
+diff --git a/tcc.h b/tcc.h
+index ced7b58..561a4fa 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -706,6 +706,7 @@ typedef struct InlineFunc {
+     unsigned cond; /* bit i: the body tests parameter i (inline_call()) */
+     unsigned named; /* bit i: the body names parameter i */
+     char kcond; /* the body has an if of constant condition */
++    char sret; /* the body is "{ return ...; }" */
+     char filename[1];
+ } InlineFunc;
+ 
+diff --git a/tccgen.c b/tccgen.c
+index 7cd3456..a7e875d 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -8858,7 +8858,7 @@ static int inline_call(int nb_args)
+     Sym *fs = fv->type.ref, *sa, *s, **pp, **hidden, *lab;
+     InlineFunc *fn;
+     struct { int v; Sym *s; } *labels;
+-    int np, i, nh, nl, size, align, saved_loc, saved_ntlv;
++    int np, i, nh, nl, size, align, saved_loc, saved_ntlv, big;
+     unsigned cst = 0;
+     int saved_func_var, saved_func_old;
+     const char *saved_funcname;
+@@ -8885,8 +8885,8 @@ static int inline_call(int nb_args)
+     if (!fs->f.func_alwinl) {
+         /* a static function given a constant for a parameter that its
+            body tests: gcc inlines it, and the dead branch goes; not a
+-           long one, nor from the body of one (that would inline more
+-           than code needs) */
++           long one, nor from the body of one of more than 192 token
++           words (that would inline more than code needs) */
+         if (!(fv->sym->type.t & VT_STATIC) || inl_static
+             || fn->func_str->len > 1024)
+             return 0;
+@@ -8902,13 +8902,16 @@ static int inline_call(int nb_args)
+         /* the parameters the body tests (bit i: in a condition, next to
+            ! ? && || == or !=); a static local in it: not inlined */
+         int prev = 0, prev2 = 0, cond = 0, clevel = 0, plevel = 0, v;
+-        int kc = 0, kn = 0;
++        int kc = 0, kn = 0, ntok = 0, nsemi = 0, nbrace = 0;
+         ts = *fn->func_str;
+         unget_tok(0);
+         begin_macro(&ts, 0);
+         for (fn->inl = 1, next(); tok != TOK_EOF; prev2 = prev, prev = tok, next()) {
+             if (tok == TOK_STATIC)
+                 fn->inl = -1;
++            if (ntok++ == 1)
++                fn->sret = tok == TOK_RETURN;
++            nsemi += tok == ';', nbrace += tok == '{';
+             plevel += (tok == '(') - (tok == ')');
+             if (cond && plevel < clevel) {
+                 /* the condition of an if without names: constant */
+@@ -8938,18 +8941,23 @@ static int inline_call(int nb_args)
+                     fn->named |= 1u << i;
+             }
+         }
++        if (nsemi != 1 || nbrace != 1)
++            fn->sret = 0;
+         end_macro();
+         next();
+     }
+     /* or a small one with an if of constant condition (a helper of a
+-       configuration: what it guards may not exist in this one), or given
++       configuration: what it guards may not exist in this one), given
+        a constant or an address that it ignores (a stub: the address
+-       must not keep what it points to) */
++       must not keep what it points to), or given a constant and of one
++       return statement (an accessor: its value folds) */
+     if (fn->inl < 0 || (!fs->f.func_alwinl && !(cst & fn->cond)
+-                        && !((fn->kcond || (cst & ~fn->named))
++                        && !((fn->kcond || (cst & ~fn->named)
++                              || (cst && fn->sret))
+                              && fn->func_str->len <= 192)))
+         return 0;
+ 
++    big = !fs->f.func_alwinl && fn->func_str->len > 192;
+     /* no value in a register across the body, as across a call */
+     save_regs(0);
+     memset(&c, 0, sizeof c);
+@@ -9030,7 +9038,7 @@ static int inline_call(int nb_args)
+     /* the body */
+     c.prev = cur_inl, cur_inl = &c;
+     inl_depth++, fn->busy = 1;
+-    inl_static += !fs->f.func_alwinl;
++    inl_static += big;
+     saved_funcname = funcname, funcname = get_tok_str(fn->fsym->v, NULL);
+     saved_func_vt = func_vt, func_vt = fs->type;
+     saved_func_var = func_var, func_var = 0;
+@@ -9089,7 +9097,7 @@ static int inline_call(int nb_args)
+     global_label_stack = saved_glabels, local_label_stack = saved_llabels;
+     cur_inl = c.prev;
+     inl_depth--, fn->busy = 0;
+-    inl_static -= !fs->f.func_alwinl;
++    inl_static -= big;
+     next();
+ 
+     /* the result */
+diff --git a/tests/tests2/315_inline_one_return.c b/tests/tests2/315_inline_one_return.c
+new file mode 100644
+index 0000000..8872c4b
+--- /dev/null
++++ b/tests/tests2/315_inline_one_return.c
+@@ -0,0 +1,24 @@
++/* a small static function of one return statement given a constant is
++   compiled in place, as with gcc: its value folds */
++#include <stdio.h>
++
++extern int undefined_fn(void);
++
++static unsigned long long tu_to_usec(unsigned long long tu)
++{
++    return tu * 1024;
++}
++
++static int twice(int x) { return x + x; }
++
++int main(int argc, char **argv)
++{
++    unsigned long long t = 1000000 + argc;
++
++    if (tu_to_usec(9) != 9216)
++        undefined_fn();
++    if (twice(4) != 8)
++        undefined_fn();
++    printf("%llu %d %llu\n", t / tu_to_usec(9), twice(argc), tu_to_usec(argc));
++    return 0;
++}
+diff --git a/tests/tests2/315_inline_one_return.expect b/tests/tests2/315_inline_one_return.expect
+new file mode 100644
+index 0000000..d66c8f0
+--- /dev/null
++++ b/tests/tests2/315_inline_one_return.expect
+@@ -0,0 +1 @@
++108 2 1024

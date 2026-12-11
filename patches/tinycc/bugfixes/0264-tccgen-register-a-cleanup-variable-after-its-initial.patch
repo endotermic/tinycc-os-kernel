@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 12:10:46 +0200
+Subject: [PATCH] tccgen: register a cleanup variable after its initializer
+
+The cleanup was registered before the initializer was parsed, so a
+goto out of a statement expression in the initializer ran the cleanup
+of a variable whose lifetime had not begun.  gcc does not.
+---
+ tccgen.c                                  | 23 ++++++++++++---------
+ tests/tests2/164_cleanup_init_goto.c      | 25 +++++++++++++++++++++++
+ tests/tests2/164_cleanup_init_goto.expect |  3 +++
+ 3 files changed, 41 insertions(+), 10 deletions(-)
+ create mode 100644 tests/tests2/164_cleanup_init_goto.c
+ create mode 100644 tests/tests2/164_cleanup_init_goto.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index bca82c2..ff8f264 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -10486,7 +10486,7 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
+ 
+     Section *sec;
+     Sym *flexible_array;
+-    Sym *sym = NULL;
++    Sym *sym = NULL, *cleanup_sym = NULL;
+     int saved_nocode_wanted = nocode_wanted;
+ #ifdef CONFIG_TCC_BCHECK
+     int bcheck = tcc_state->do_bounds_check && !NODATA_WANTED;
+@@ -10638,15 +10638,8 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
+ #endif
+             sym = sym_push(v, type, r, addr);
+             p.sym = sym;
+-	    if (ad->cleanup_func) {
+-		Sym *cls = sym_push2(&all_cleanups,
+-                    SYM_FIELD | ++cur_scope->cl.n, 0, 0);
+-		cls->cleanup_sym = sym;
+-		cls->cleanup_func = ad->cleanup_func;
+-		cls->next = cur_scope->cl.s;
+-		cur_scope->cl.s = cls;
+-	    }
+-
++            if (ad->cleanup_func)
++                cleanup_sym = sym;
+             sym->a = ad->a;
+         } else {
+             /* push local reference */
+@@ -10778,6 +10771,16 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
+     }
+ 
+  no_alloc:
++    /* the lifetime of a cleanup variable begins after its initializer */
++    if (cleanup_sym) {
++        Sym *cls = sym_push2(&all_cleanups,
++            SYM_FIELD | ++cur_scope->cl.n, 0, 0);
++        cls->cleanup_sym = cleanup_sym;
++        cls->cleanup_func = ad->cleanup_func;
++        cls->next = cur_scope->cl.s;
++        cur_scope->cl.s = cls;
++    }
++
+     /* restore parse state if needed */
+     if (init_str) {
+         end_macro();
+diff --git a/tests/tests2/164_cleanup_init_goto.c b/tests/tests2/164_cleanup_init_goto.c
+new file mode 100644
+index 0000000..9f94d92
+--- /dev/null
++++ b/tests/tests2/164_cleanup_init_goto.c
+@@ -0,0 +1,25 @@
++/* a goto out of the initializer of a cleanup variable does not run
++   its cleanup */
++
++#include <stdio.h>
++
++static void cl(int *p)
++{
++    printf("cleanup %d\n", *p);
++}
++
++int main(void)
++{
++    int i = 0;
++again:
++    if (i++ < 2) {
++        int c __attribute__((cleanup(cl))) = ({
++            if (i == 1)
++                goto again;
++            i;
++        });
++        printf("body %d\n", c);
++    }
++    printf("end %d\n", i);
++    return 0;
++}
+diff --git a/tests/tests2/164_cleanup_init_goto.expect b/tests/tests2/164_cleanup_init_goto.expect
+new file mode 100644
+index 0000000..ac7c83e
+--- /dev/null
++++ b/tests/tests2/164_cleanup_init_goto.expect
+@@ -0,0 +1,3 @@
++body 2
++cleanup 2
++end 2

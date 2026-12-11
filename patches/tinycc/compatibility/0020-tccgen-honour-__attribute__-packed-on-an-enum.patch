@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 13:21:36 +0200
+Subject: [PATCH] tccgen: honour __attribute__((packed)) on an enum
+
+    enum e { A, B = 200 } __attribute__((packed));
+
+was ignored and the enum stayed 4 bytes.  As gcc, a packed enum gets
+the smallest integer type that holds its values, unsigned when none
+is negative.
+---
+ tccgen.c                            |  6 ++++++
+ tests/tests2/181_packed_enum.c      | 20 ++++++++++++++++++++
+ tests/tests2/181_packed_enum.expect |  2 ++
+ 3 files changed, 28 insertions(+)
+ create mode 100644 tests/tests2/181_packed_enum.c
+ create mode 100644 tests/tests2/181_packed_enum.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 489b64e..0a8f314 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -4632,6 +4632,7 @@ do_decl:
+                     break;
+             }
+             skip('}');
++            parse_attribute(&ad);
+ 
+             if (bt) {
+                 t.t = bt;
+@@ -4644,9 +4645,14 @@ do_decl:
+             if (nl >= 0) {
+                 if (pl != (unsigned)pl)
+                     t.t = (LONG_SIZE==8 ? VT_LLONG|VT_LONG : VT_LLONG);
++                else if (ad.a.packed)
++                    t.t = pl > 0xffff ? VT_INT : pl > 0xff ? VT_SHORT : VT_BYTE;
+                 t.t |= VT_UNSIGNED;
+             } else if (pl != (int)pl || nl != (int)nl)
+                 t.t = (LONG_SIZE==8 ? VT_LLONG|VT_LONG : VT_LLONG);
++            else if (ad.a.packed)
++                t.t = nl < -0x8000 || pl > 0x7fff ? VT_INT
++                    : nl < -0x80 || pl > 0x7f ? VT_SHORT : VT_BYTE | VT_DEFSIGN;
+ 
+             /* set type for enum members */
+             for (ss = s->next; ss; ss = ss->next) {
+diff --git a/tests/tests2/181_packed_enum.c b/tests/tests2/181_packed_enum.c
+new file mode 100644
+index 0000000..999b01f
+--- /dev/null
++++ b/tests/tests2/181_packed_enum.c
+@@ -0,0 +1,20 @@
++#include <stdio.h>
++
++/* a packed enum has the smallest integer type that holds its values */
++enum a { A1, A2 = 200 } __attribute__((packed));
++enum b { B1 = -1, B2 = 100 } __attribute__((packed));
++enum __attribute__((packed)) c { C1 = 300 };
++enum d { D1 = -200 } __attribute__((packed));
++enum e { E1 = 70000 } __attribute__((packed));
++struct s { char c; enum __attribute__((packed)) { X = 5 } e; char d; };
++
++int main(void)
++{
++    enum a x = A2;
++    enum b y = B1;
++    printf("%d %d %d %d %d %d\n", (int)sizeof(enum a), (int)sizeof(enum b),
++           (int)sizeof(enum c), (int)sizeof(enum d), (int)sizeof(enum e),
++           (int)sizeof(struct s));
++    printf("%d %d\n", x, y);
++    return 0;
++}
+diff --git a/tests/tests2/181_packed_enum.expect b/tests/tests2/181_packed_enum.expect
+new file mode 100644
+index 0000000..f8eda20
+--- /dev/null
++++ b/tests/tests2/181_packed_enum.expect
+@@ -0,0 +1,2 @@
++1 1 2 2 4 3
++200 -1

@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 13:36:24 +0200
+Subject: [PATCH] tccasm: parse binary constants without strtoull()
+
+    .byte 0b1010
+
+strtoull() takes the 0b prefix with glibc 2.38 and later, not with
+musl: there tcc read 0 and then "b", a reference to local label 0
+("local label '0' not found backward").  The test fails only with a
+tcc linked against such a libc.
+---
+ tccasm.c                                 |  6 +++++-
+ tests/tests2/184_asm_binary_const.c      | 16 ++++++++++++++++
+ tests/tests2/184_asm_binary_const.expect |  1 +
+ tests/tests2/Makefile                    |  1 +
+ 4 files changed, 23 insertions(+), 1 deletion(-)
+ create mode 100644 tests/tests2/184_asm_binary_const.c
+ create mode 100644 tests/tests2/184_asm_binary_const.expect
+
+diff --git a/tccasm.c b/tccasm.c
+index 2304482..a9929fb 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -149,7 +149,11 @@ static void asm_expr_unary(TCCState *s1, ExprValue *pe)
+     switch(tok) {
+     case TOK_PPNUM:
+         p = tokc.str.data;
+-        n = strtoull(p, (char **)&p, 0);
++        /* 0b1010; not left to strtoull(), only some libcs take it */
++        if (p[0] == '0' && (p[1] | 0x20) == 'b' && (p[2] == '0' || p[2] == '1'))
++            n = strtoull(p + 2, (char **)&p, 2);
++        else
++            n = strtoull(p, (char **)&p, 0);
+         if (*p == 'b' || *p == 'f') {
+             /* backward or forward label */
+             label = asm_get_local_label_name(s1, n);
+diff --git a/tests/tests2/184_asm_binary_const.c b/tests/tests2/184_asm_binary_const.c
+new file mode 100644
+index 0000000..bc71248
+--- /dev/null
++++ b/tests/tests2/184_asm_binary_const.c
+@@ -0,0 +1,16 @@
++#include <stdio.h>
++
++/* binary constants in the assembler, and "0b" still a label reference */
++extern unsigned char bin[];
++extern int off;
++__asm__(".data\n"
++        "bin: .byte 0b1010, 0B11111010, 0b0\n"
++        "0: .byte 7\n"
++        ".p2align 2\n"
++        "off: .long 0b - bin\n");
++
++int main(void)
++{
++    printf("%d %d %d %d\n", bin[0], bin[1], bin[2], bin[off]);
++    return 0;
++}
+diff --git a/tests/tests2/184_asm_binary_const.expect b/tests/tests2/184_asm_binary_const.expect
+new file mode 100644
+index 0000000..b75cdaa
+--- /dev/null
++++ b/tests/tests2/184_asm_binary_const.expect
+@@ -0,0 +1 @@
++10 250 0 7
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 950b51a..b175d41 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -30,6 +30,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 171_asm_array_mem.test # x86 asm
+  SKIP += 178_asm_out_reload.test # x86 asm
+  SKIP += 182_asm_align_max.test # x86 asm
++ SKIP += 184_asm_binary_const.test # x86 asm
+ endif
+ ifeq ($(CONFIG_backtrace),no)
+  SKIP += 113_btdll.test

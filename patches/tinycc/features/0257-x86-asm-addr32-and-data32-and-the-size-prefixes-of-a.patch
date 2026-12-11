@@ -1,0 +1,305 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 13:44:32 +0200
+Subject: [PATCH] x86-asm: addr32 and data32, and the size prefixes of an
+ instruction
+
+    .code16
+    addr32 movl foo, %eax
+    data32 push $0x1234
+
+addr32 and data32 were unknown, and addr16 and data16 were emitted as
+they stand, before the prefix the instruction may need anyway (67 67
+for "addr16 lea (%bx),%ax" in 32-bit code).  As with GNU as, such a
+prefix before an instruction now gives its address or operand size:
+
+- 0x67 or 0x66 once;
+- the address size of a displacement-only operand and of a moffs (in
+  64-bit code addr32 gives the moffs form and a zero-extended
+  displacement), none for a relative jump;
+- the operand size of an instruction that has none of its own: an
+  immediate pushed, the displacement of a jump or call, lret, iret.
+
+A prefix that would not change the size is an error, as with GNU as
+("redundant"); alone on its line it is emitted as it is.
+---
+ i386-asm.c                             | 69 ++++++++++++++++++--------
+ i386-asm.h                             |  2 +
+ tests/tests2/237_x86_code_modes.c      | 19 +++++--
+ tests/tests2/237_x86_code_modes.expect | 13 +++++
+ 4 files changed, 79 insertions(+), 24 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index b576307..6c50f9b 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -727,12 +727,17 @@ static void gen_disp16(ExprValue *pe, int jump)
+ 
+ /* the lock or rep prefix of the next instruction */
+ static int lock_rep_prefix;
++/* its address size (16 or 32) and operand size (1: 16-bit, 2: 32-bit)
++   given by addr16, addr32, data16 or data32, 0 if none */
++static int addr_size, data_size;
++#define ADDR16 (addr_size ? addr_size == 16 : CODE16)
++#define DEFAULT_SIZE (data_size ? data_size : CODE16 && !CODE16GCC ? 1 : 2)
+ 
+ /* the operand size prefix of a 16-bit (size 1) or 32-bit (size 2)
+    operation, and then a lock or rep prefix */
+ static void gen_opsize(int size)
+ {
+-    if (size == (CODE16 ? 2 : 1))
++    if (size == (CODE16 ? 2 : 1) || data_size)
+         g(0x66);
+     if (lock_rep_prefix)
+         g(lock_rep_prefix), lock_rep_prefix = 0;
+@@ -783,14 +788,14 @@ static inline int asm_modrm(int reg, Operand *op)
+         if (CODE64) {
+             g(0x04 + (reg << 3));
+             g(0x25);
+-        } else if (CODE16) {
++        } else if (ADDR16) {
+             g(0x06 + (reg << 3));
+             gen_expr16(&op->e);
+             return 0;
+         } else {
+             g(0x05 + (reg << 3));
+         }
+-	gen_expr32_ext(&op->e, 1);
++	gen_expr32_ext(&op->e, !addr_size); /* addr32: zero-extended */
+     } else if (op->reg == -2) {
+         ExprValue *pe = &op->e;
+         g(0x05 + (reg << 3));
+@@ -1132,6 +1137,10 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+ #else
+     asm_opcode1(s1, opcode);
+ #endif
++    /* the size prefixes are for the instruction after them */
++    if ((opcode < TOK_ASM_wait || opcode > TOK_ASM_repnz)
++        && (opcode < TOK_ASM_es || opcode > TOK_ASM_gs))
++        addr_size = data_size = 0;
+ }
+ 
+ static void asm_opcode1(TCCState *s1, int opcode)
+@@ -1163,6 +1172,21 @@ static void asm_opcode1(TCCState *s1, int opcode)
+         unget_tok(';');
+         return;
+     }
++    /* an address or operand size prefix before its instruction: the
++       size of that instruction, as GNU as (not the one it has already) */
++    if (opcode >= TOK_ASM_aword && opcode <= TOK_ASM_data32
++        && tok != ';' && tok != TOK_LINEFEED && tok != TOK_EOF) {
++        i = opcode == TOK_ASM_addr32 || opcode == TOK_ASM_data32 ? 32 : 16;
++        /* it must change the size; no addr16 in 64-bit code */
++        if (opcode < TOK_ASM_data16 && CODE64 ? i == 16 : i == (CODE16 ? 16 : 32))
++            tcc_error("invalid '%s' prefix here", get_tok_str(opcode, NULL));
++        if (opcode >= TOK_ASM_data16)
++            data_size = i / 16;
++        else
++            addr_size = i;
++        unget_tok(';');
++        return;
++    }
+     /* force synthetic ';' after prefix instruction, so we can handle */
+     /* one-line things like "rep stosb" instead of only "rep\nstosb" */
+     if (opcode >= TOK_ASM_wait && opcode <= TOK_ASM_repnz)
+@@ -1268,7 +1292,9 @@ again:
+        !) */
+     for(pa = asm_instrs; pa->sym != 0; pa++) {
+ 	int it = pa->instr_type & OPCT_MASK;
+-        if ((pa->instr_type & OPC_NO64) && CODE64)
++        /* in 64-bit code the moffs forms only with addr32 (moffs32) */
++        if ((pa->instr_type & OPC_NO64) && CODE64 && !(addr_size
++            && (pa->op_type[0] == OPT_ADDR || pa->op_type[1] == OPT_ADDR)))
+             continue;
+         if ((pa->instr_type & (OPC_ONLY64 | OPC_48)) && !CODE64)
+             continue;
+@@ -1398,7 +1424,7 @@ again:
+                 && (ops[j].type & (OP_IM32 | OP_IM64))) {
+                 k = s;
+                 if (opcode == TOK_ASM_push)
+-                    k = CODE64 ? 3 : CODE16 && !CODE16GCC ? 1 : 2;
++                    k = CODE64 && !data_size ? 3 : DEFAULT_SIZE;
+                 else if (opcode == TOK_ASM_pushw || opcode == TOK_ASM_pushl)
+                     k = opcode == TOK_ASM_pushw ? 1 : 2;
+                 else if (k == NBWLX - 1 && (ops[nb_ops - 1].type & OP_REG))
+@@ -1455,7 +1481,7 @@ again:
+                 b &= 0xff;
+             if (seg_prefix)
+                 g(seg_prefix); /* xlat %es:(%bx) */
+-            if (addr_prefix)
++            if (addr_prefix || addr_size)
+                 g(0x67);
+             gen_opsize(v);
+             if (b & 0xff00)
+@@ -1558,10 +1584,10 @@ again:
+         if (s == autosize) {
+             if ((opcode == TOK_ASM_push || opcode == TOK_ASM_pop) &&
+                 (ops[0].type & (OP_SEG | OP_IM8S | OP_IM32)))
+-                s = CODE16 && !CODE16GCC ? 1 : 2;
++                s = DEFAULT_SIZE;
+ 	    else if ((opcode == TOK_ASM_push || opcode == TOK_ASM_pop) &&
+ 		     (ops[0].type & OP_EA))
+-	        s = CODE64 ? 3 : CODE16 && !CODE16GCC ? 1 : 2;
++	        s = CODE64 && !data_size ? 3 : DEFAULT_SIZE;
+             else if (!(pa->instr_type & OPC_0F)
+                      && (pa->opcode == 0x8c || pa->opcode == 0x8e))
+                 s = 1; /* mov between memory and a segment register */
+@@ -1573,7 +1599,7 @@ again:
+                 /* a memory operand and no register: as GNU as */
+                 tcc_warning("no instruction mnemonic suffix given and no register operands; using default for '%s'",
+                             get_tok_str(opcode, NULL));
+-                s = CODE16 && !CODE16GCC ? 1 : 2;
++                s = DEFAULT_SIZE;
+             }
+         }
+     }
+@@ -1623,15 +1649,14 @@ again:
+         g(seg_prefix);
+     /* the address size prefix: 32-bit address registers in 64- or
+        16-bit code, 16-bit ones in 32-bit code */
+-    if (addr_prefix)
++    /* or given before the instruction, not a relative jump */
++    j = addr_prefix || (addr_size && pa->op_type[0] != OPT_DISP
++                        && pa->op_type[0] != OPT_DISP8);
++    for (i = 0; !j && i < nb_ops; i++)
++        j = ((ops[i].type & OP_EA32) && (CODE64 || CODE16))
++            || ((ops[i].type & OP_EA) && ops[i].ea16 && !CODE16);
++    if (j)
+         g(0x67);
+-    for(i = 0; i < nb_ops; i++) {
+-        if (((ops[i].type & OP_EA32) && (CODE64 || CODE16))
+-            || ((ops[i].type & OP_EA) && ops[i].ea16 && !CODE16)) {
+-	    g(0x67);
+-	    break;
+-        }
+-    }
+     /* and the size of the counter of jcxz and jecxz */
+     if (opcode == TOK_ASM_jcxz ? !CODE16
+         : opcode == TOK_ASM_jecxz && (CODE16 || CODE64))
+@@ -1649,7 +1674,7 @@ again:
+     if (pa->op_type[0] == OPT_INDIR && (ops[0].type & (OP_REG16 | OP_REG32)))
+         opsize = ops[0].type & OP_REG16 ? 1 : 2; /* jmp *%ax */
+     if (!opsize)
+-        opsize = mnemonic_size(opcode);
++        opsize = data_size ? data_size : mnemonic_size(opcode);
+     /* none for a move to a segment register or one to memory, as
+        GNU as */
+     if (!(pa->instr_type & OPC_0F) && (pa->opcode == 0x8e
+@@ -1996,7 +2021,8 @@ again:
+ #endif
+ 	    } else if (pa->op_type[i] == OPT_DISP || pa->op_type[i] == OPT_DISP8) {
+                 /* rel16 in 16-bit code, unless calll or jmpl */
+-                int disp16 = CODE16 ? opsize != 2 : opsize == 1 && !CODE64;
++                int disp16 = CODE16 ? opsize != 2
++                    : opsize == 1 && (!CODE64 || data_size);
+                 if (rel8)
+                     gen_rel8(ops[i].e.sym, ops[i].e.v);
+                 else if (jump_target >= 0) /* a label of the section */
+@@ -2006,10 +2032,11 @@ again:
+                     gen_disp16(&ops[i].e, pa->op_type[i] == OPT_DISP8);
+                 else
+                     gen_disp32(&ops[i].e, pa->op_type[i] == OPT_DISP8);
+-            } else if (pa->op_type[i] == OPT_ADDR && CODE16) {
++            } else if (pa->op_type[i] == OPT_ADDR && ADDR16) {
+                 gen_expr16(&ops[i].e); /* moffs16 */
+             } else {
+-                gen_expr32_ext(&ops[i].e, sext);
++                /* (a moffs32 of 64-bit code is zero-extended) */
++                gen_expr32_ext(&ops[i].e, sext && pa->op_type[i] != OPT_ADDR);
+             }
+         }
+     }
+diff --git a/i386-asm.h b/i386-asm.h
+index e74e390..466fb0a 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -123,8 +123,10 @@ ALT(DEF_ASM_OP2(lzcntw, 0xf30fbd, 0, OPC_MODRM | OPC_WLX, OPT_REGW | OPT_EA, OPT
+      DEF_ASM_OP0(fwait, 0x9b)
+      DEF_ASM_OP0(aword, 0x67)
+      DEF_ASM_OP0(addr16, 0x67)
++     DEF_ASM_OP0(addr32, 0x67)
+      ALT(DEF_ASM_OP0(word, 0x66))
+      DEF_ASM_OP0(data16, 0x66)
++     DEF_ASM_OP0(data32, 0x66)
+      DEF_ASM_OP0(lock, 0xf0)
+      DEF_ASM_OP0(rep, 0xf3)
+      DEF_ASM_OP0(repe, 0xf3)
+diff --git a/tests/tests2/237_x86_code_modes.c b/tests/tests2/237_x86_code_modes.c
+index 746b725..08f8aa3 100644
+--- a/tests/tests2/237_x86_code_modes.c
++++ b/tests/tests2/237_x86_code_modes.c
+@@ -21,7 +21,13 @@
+     I(a15, "pshufb %xmm1,%xmm2") \
+     I(a16, "str %eax") \
+     I(a17, "lldt %eax") \
+-    I(a18, "smsw %ax")
++    I(a18, "smsw %ax") \
++    I(a19, "addr32 movl 0x1234,%eax") \
++    I(a20, "addr32 lgdtl 0x1234") \
++    I(a21, "addr32 rep movsb") \
++    I(a22, "data32 push $0x1234") \
++    I(a23, "data32 lret") \
++    I(a24, "data32 addw $0x1234,%ax")
+ 
+ #define INSNS32 \
+     I(b0, "mov %eax,%ebx") \
+@@ -63,7 +69,11 @@
+     I(b35, "sldt %ax") \
+     I(b36, "ltrl %ecx") \
+     I(b37, "lmsww %ax") \
+-    I(b38, "arplw %ax,%bx")
++    I(b38, "arplw %ax,%bx") \
++    I(b39, "addr16 movl 0x1234,%eax") \
++    I(b40, "addr16 lea (%bx),%ax") \
++    I(b41, "data16 push $0x1234") \
++    I(b42, "data16 iret")
+ 
+ #define INSNS64 \
+     I(c0, "mov %rax,%rbx") \
+@@ -96,7 +106,10 @@
+     I(c27, "cdqe") \
+     I(c28, "cqo") \
+     I(c29, "jmpq *%rax") \
+-    I(c30, "jmpq *8(%rax)")
++    I(c30, "jmpq *8(%rax)") \
++    I(c31, "addr32 movl 0x1234,%eax") \
++    I(c32, "addr32 movl 0x1234,%ebx") \
++    I(c33, "data16 push $0x1234")
+ 
+ #define INSNS INSNS16 INSNS32 INSNS64
+ 
+diff --git a/tests/tests2/237_x86_code_modes.expect b/tests/tests2/237_x86_code_modes.expect
+index 29fdcff..9dfa5ab 100644
+--- a/tests/tests2/237_x86_code_modes.expect
++++ b/tests/tests2/237_x86_code_modes.expect
+@@ -17,6 +17,12 @@ pshufb %xmm1,%xmm2: 66 0f 38 00 d1
+ str %eax: 66 0f 00 c8
+ lldt %eax: 0f 00 d0
+ smsw %ax: 0f 01 e0
++addr32 movl 0x1234,%eax: 67 66 a1 34 12 00 00
++addr32 lgdtl 0x1234: 67 66 0f 01 15 34 12 00 00
++addr32 rep movsb: 67 f3 a4
++data32 push $0x1234: 66 68 34 12 00 00
++data32 lret: 66 cb
++data32 addw $0x1234,%ax: 66 05 34 12
+ mov %eax,%ebx: 89 c3
+ mov %ax,%bx: 66 89 c3
+ push %eax: 50
+@@ -57,6 +63,10 @@ sldt %ax: 66 0f 00 c0
+ ltrl %ecx: 0f 00 d9
+ lmsww %ax: 0f 01 f0
+ arplw %ax,%bx: 63 c3
++addr16 movl 0x1234,%eax: 67 a1 34 12
++addr16 lea (%bx),%ax: 67 66 8d 07
++data16 push $0x1234: 66 68 34 12
++data16 iret: 66 cf
+ mov %rax,%rbx: 48 89 c3
+ mov %eax,%ebx: 89 c3
+ mov %r8d,%r15d: 45 89 c7
+@@ -88,3 +98,6 @@ cdqe: 48 98
+ cqo: 48 99
+ jmpq *%rax: ff e0
+ jmpq *8(%rax): ff 60 08
++addr32 movl 0x1234,%eax: 67 a1 34 12 00 00
++addr32 movl 0x1234,%ebx: 67 8b 1c 25 34 12 00 00
++data16 push $0x1234: 66 68 34 12

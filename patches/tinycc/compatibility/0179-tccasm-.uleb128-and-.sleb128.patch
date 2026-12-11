@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 18:05:37 +0200
+Subject: [PATCH] tccasm: .uleb128 and .sleb128
+
+As GNU as, for 64-bit constants.
+---
+ tccasm.c                               | 33 ++++++++++++++++++++++++++
+ tcctok.h                               |  2 ++
+ tests/tests2/260_asm_directives.c      |  6 ++++-
+ tests/tests2/260_asm_directives.expect |  2 ++
+ 4 files changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/tccasm.c b/tccasm.c
+index 1a134b1..e0f617b 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -633,6 +633,15 @@ static void asm_gen_small(ExprValue *pe, int size)
+ #endif
+ }
+ 
++/* a byte of data, or of space in a NOBITS section */
++static void asm_gen8(int c)
++{
++    if (cur_text_section->sh_type == SHT_NOBITS)
++        ind++;
++    else
++        g(c);
++}
++
+ /* the conditionals opened by .if and not yet closed by .endif */
+ static int asm_if_depth;
+ 
+@@ -1169,6 +1178,30 @@ static void asm_parse_directive(TCCState *s1, int global)
+         }
+         ind += size;
+         break;
++    case TOK_ASMDIR_uleb128:
++    case TOK_ASMDIR_sleb128:
++        /* LEB128: 7 bits a byte, the low ones first, bit 7 set but in
++           the last byte */
++        tok1 = tok;
++        do {
++            ExprValue e;
++            int64_t val;
++            next();
++            asm_expr(s1, &e);
++            if (e.sym)
++                expect("constant");
++            val = e.v;
++            for (;;) {
++                c = val & 0x7f;
++                val = tok1 == TOK_ASMDIR_sleb128 ? val >> 7 : (uint64_t)val >> 7;
++                if (tok1 == TOK_ASMDIR_sleb128
++                    ? val == -(c >> 6) : val == 0)
++                    break;
++                asm_gen8(c | 0x80);
++            }
++            asm_gen8(c);
++        } while (tok == ',');
++        break;
+     case TOK_ASMDIR_quad:
+ #if PTR_SIZE == 8
+ 	size = 8;
+diff --git a/tcctok.h b/tcctok.h
+index c410855..20e1af6 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -424,6 +424,8 @@
+  DEF_ASMDIR(skip)
+  DEF_ASMDIR(space)
+  DEF_ASMDIR(zero)
++ DEF_ASMDIR(uleb128)
++ DEF_ASMDIR(sleb128)
+  DEF_ASMDIR(string)
+  DEF_ASMDIR(asciz)
+  DEF_ASMDIR(ascii)
+diff --git a/tests/tests2/260_asm_directives.c b/tests/tests2/260_asm_directives.c
+index 48e20f6..d01d301 100644
+--- a/tests/tests2/260_asm_directives.c
++++ b/tests/tests2/260_asm_directives.c
+@@ -9,7 +9,11 @@
+ #endif
+ 
+ #define ITEMS \
+-    I(zero, ".zero 3\n.byte 1\n.zero 1")
++    I(zero, ".zero 3\n.byte 1\n.zero 1") \
++    I(uleb, ".uleb128 0, 1, 127, 128, 300, 16383, 16384\n.uleb128 0xffffffff\n" \
++            ".uleb128 0x8000000000000000\n.uleb128 -1") \
++    I(sleb, ".sleb128 0, 1, -1, 63, 64, -64, -65, 300, -300\n" \
++            ".sleb128 0x7fffffffffffffff\n.sleb128 -0x8000000000000000")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ ITEMS
+diff --git a/tests/tests2/260_asm_directives.expect b/tests/tests2/260_asm_directives.expect
+index 57f594b..bdd5112 100644
+--- a/tests/tests2/260_asm_directives.expect
++++ b/tests/tests2/260_asm_directives.expect
+@@ -1 +1,3 @@
+ zero: 00 00 00 01 00
++uleb: 00 01 7f 80 01 ac 02 ff 7f 80 80 01 ff ff ff ff 0f 80 80 80 80 80 80 80 80 80 01 ff ff ff ff ff ff ff ff ff 01
++sleb: 00 01 7f 3f c0 00 40 bf 7f ac 02 d4 7d ff ff ff ff ff ff ff ff ff 00 80 80 80 80 80 80 80 80 80 7f

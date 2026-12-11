@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 12:27:48 +0200
+Subject: [PATCH] x86_64-asm: an immediate a 64-bit operation would not
+ sign-extend
+
+add $0xffffff80,%rax was assembled as add $-128,%rax, push $0xffffff80
+as push $-128.  An error now, as with GNU as.
+---
+ i386-asm.c                             |  7 +++++++
+ tests/tests2/240_x86_asm_errors.c      | 12 ++++++++++++
+ tests/tests2/240_x86_asm_errors.expect |  6 ++++++
+ 3 files changed, 25 insertions(+)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index c866e66..1b50b07 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1516,6 +1516,13 @@ again:
+             if ((v & (OP_IM8 | OP_IM8S | (CODE64 ? OP_IM16 : 0)))
+                 && ops[i].e.sym)
+                 tcc_error("cannot relocate");
++            /* a 64-bit operation sign-extends its 32-bit immediate */
++            if (v == OP_IM32 && !ops[i].e.sym
++                && (rex64 || (CODE64 && (opcode == TOK_ASM_push
++                                         || opcode == TOK_ASM_pushq)))
++                && ops[i].e.v != (int32_t)ops[i].e.v)
++                tcc_error("operand out of range with opcode '%s'",
++                          get_tok_str(opcode, NULL));
+ 
+             if (v & (OP_IM8 | OP_IM8S)) {
+                 g(ops[i].e.v);
+diff --git a/tests/tests2/240_x86_asm_errors.c b/tests/tests2/240_x86_asm_errors.c
+index 26f0af3..0f78917 100644
+--- a/tests/tests2/240_x86_asm_errors.c
++++ b/tests/tests2/240_x86_asm_errors.c
+@@ -65,4 +65,16 @@ void f(void)
+ {
+     __asm__("vpternlogd $1,%xmm1,%ymm2,%ymm3");
+ }
++
++#elif defined test_imm32_not_sign_extended
++void f(void)
++{
++    __asm__("add $0xffffff80,%rax");
++}
++
++#elif defined test_push_imm32_not_sign_extended
++void f(void)
++{
++    __asm__("push $0xffffff80");
++}
+ #endif
+diff --git a/tests/tests2/240_x86_asm_errors.expect b/tests/tests2/240_x86_asm_errors.expect
+index 43a7068..5058cd4 100644
+--- a/tests/tests2/240_x86_asm_errors.expect
++++ b/tests/tests2/240_x86_asm_errors.expect
+@@ -30,3 +30,9 @@
+ 
+ [test_evex_xmm_and_ymm]
+ 240_x86_asm_errors.c:65: error: bad operand with opcode 'vpternlogd'
++
++[test_imm32_not_sign_extended]
++240_x86_asm_errors.c:71: error: operand out of range with opcode 'add'
++
++[test_push_imm32_not_sign_extended]
++240_x86_asm_errors.c:77: error: operand out of range with opcode 'push'

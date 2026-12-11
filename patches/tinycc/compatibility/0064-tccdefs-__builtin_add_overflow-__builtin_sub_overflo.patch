@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 15:16:21 +0200
+Subject: [PATCH] tccdefs: __builtin_add_overflow, __builtin_sub_overflow,
+ __builtin_mul_overflow
+
+Statement-expression macros: the exact result is computed as sign and
+magnitude in 64 bits and compared with the range of the result type.
+The operands are evaluated once, into copies of their promoted type,
+so bit-fields work too.  The multiplication needs no division, which
+would be a call to __udivdi3 on 32-bit targets.  Operands wider than
+64 bits are not supported (tcc has none).
+
+The test compares with gcc's builtins on a few edge cases and on all
+three operations over a table of values and types.
+---
+ include/tccdefs.h                        | 44 +++++++++++++
+ tests/tests2/213_builtin_overflow.c      | 80 ++++++++++++++++++++++++
+ tests/tests2/213_builtin_overflow.expect | 18 ++++++
+ 3 files changed, 142 insertions(+)
+ create mode 100644 tests/tests2/213_builtin_overflow.c
+ create mode 100644 tests/tests2/213_builtin_overflow.expect
+
+diff --git a/include/tccdefs.h b/include/tccdefs.h
+index 227d6a2..b95b874 100644
+--- a/include/tccdefs.h
++++ b/include/tccdefs.h
+@@ -217,6 +217,50 @@
+ #if defined __i386__ || defined __x86_64__
+     #define __builtin_trap() __asm__ __volatile__ ("ud2")
+ #endif
++    /* __builtin_{add,sub,mul}_overflow: the exact result as sign and
++       magnitude in 64 bits, compared with the range of *r */
++    #define __tcc_ovf_neg(x) ((__typeof__(x))-1 < 0 && (x) < 0)
++    #define __tcc_ovf_mag(x) (__tcc_ovf_neg(x) ? 0ULL - (unsigned long long)(x) : (unsigned long long)(x))
++    #define __tcc_ovf_store(neg, mag, big, r) __extension__ ({ \
++        __typeof__(*(r)) __t = 0; int __ts = (__typeof__(*(r)))-1 < 0; \
++        unsigned long long __tmax = __ts ? (1ULL << (sizeof __t * 8 - 1)) - 1 \
++                                         : (unsigned long long)(__typeof__(*(r)))-1; \
++        *(r) = (__typeof__(*(r)))((neg) ? 0ULL - (mag) : (mag)); \
++        (big) || ((neg) ? !__ts || (mag) > __tmax + 1 : (mag) > __tmax); })
++    #define __builtin_add_overflow(a, b, r) __extension__ ({ \
++        __typeof__((a) + 0) __a = (a); __typeof__((b) + 0) __b = (b); \
++        int __na = __tcc_ovf_neg(__a), __nb = __tcc_ovf_neg(__b), __n, __big = 0; \
++        unsigned long long __ma = __tcc_ovf_mag(__a), __mb = __tcc_ovf_mag(__b), __m; \
++        if (__na == __nb) { __m = __ma + __mb; __big = __m < __ma; __n = __na; } \
++        else if (__ma >= __mb) { __m = __ma - __mb; __n = __na; } \
++        else { __m = __mb - __ma; __n = __nb; } \
++        if (__m == 0) __n = 0; \
++        __tcc_ovf_store(__n, __m, __big, r); })
++    #define __builtin_sub_overflow(a, b, r) __extension__ ({ \
++        __typeof__((a) + 0) __a = (a); __typeof__((b) + 0) __b = (b); \
++        int __na = __tcc_ovf_neg(__a), __nb = !__tcc_ovf_neg(__b), __n, __big = 0; \
++        unsigned long long __ma = __tcc_ovf_mag(__a), __mb = __tcc_ovf_mag(__b), __m; \
++        if (__mb == 0) __nb = __na; \
++        if (__na == __nb) { __m = __ma + __mb; __big = __m < __ma; __n = __na; } \
++        else if (__ma >= __mb) { __m = __ma - __mb; __n = __na; } \
++        else { __m = __mb - __ma; __n = __nb; } \
++        if (__m == 0) __n = 0; \
++        __tcc_ovf_store(__n, __m, __big, r); })
++    /* without a division, which would be a libtcc1 call on 32-bit targets */
++    #define __builtin_mul_overflow(a, b, r) __extension__ ({ \
++        __typeof__((a) + 0) __a = (a); __typeof__((b) + 0) __b = (b); \
++        unsigned long long __ma = __tcc_ovf_mag(__a), __mb = __tcc_ovf_mag(__b), __m, __mx; \
++        int __big = 0, __n; \
++        if (sizeof(__a) + sizeof(__b) > 8 && ((__ma | __mb) >> 32)) { \
++            __mx = (__ma >> 32) * (unsigned)__mb + (unsigned)__ma * (__mb >> 32); \
++            __m = (unsigned long long)(unsigned)__ma * (unsigned)__mb; \
++            __big = ((__ma >> 32) && (__mb >> 32)) || (__mx >> 32) != 0 \
++                    || __m + (__mx << 32) < __m; \
++            __m += __mx << 32; \
++        } else \
++            __m = __ma * __mb; \
++        __n = __m != 0 && (__tcc_ovf_neg(__a) != __tcc_ovf_neg(__b)); \
++        __tcc_ovf_store(__n, __m, __big, r); })
+ #if !defined __linux__ && !defined _WIN32
+     /* used by math.h */
+     #define __builtin_huge_val() 1e500
+diff --git a/tests/tests2/213_builtin_overflow.c b/tests/tests2/213_builtin_overflow.c
+new file mode 100644
+index 0000000..589627b
+--- /dev/null
++++ b/tests/tests2/213_builtin_overflow.c
+@@ -0,0 +1,80 @@
++#include <stdio.h>
++#include <limits.h>
++
++static unsigned long long h = 0;
++
++#define MIX(o, r) (h = (h ^ (unsigned long long)(o)) * 1099511628211ULL, \
++                   h = (h ^ (unsigned long long)(r)) * 1099511628211ULL)
++
++#define OPS(ta, a, tb, b, tr) do { \
++    ta x = (ta)(a); tb y = (tb)(b); tr r; int o; \
++    o = __builtin_add_overflow(x, y, &r); MIX(o, r); \
++    o = __builtin_sub_overflow(x, y, &r); MIX(o, r); \
++    o = __builtin_mul_overflow(x, y, &r); MIX(o, r); \
++} while (0)
++
++#define RES(ta, a, tb, b) do { \
++    OPS(ta, a, tb, b, signed char); OPS(ta, a, tb, b, unsigned char); \
++    OPS(ta, a, tb, b, short); OPS(ta, a, tb, b, int); \
++    OPS(ta, a, tb, b, unsigned); OPS(ta, a, tb, b, long long); \
++    OPS(ta, a, tb, b, unsigned long long); \
++} while (0)
++
++static const long long vals[] = {
++    0, 1, -1, 2, -2, 127, -128, 255, 32767, -32768, 65535,
++    INT_MAX, INT_MIN, UINT_MAX, 0x100000000LL, -0x100000000LL,
++    0x7fffffffffLL, 3037000499LL, 3037000500LL, -3037000500LL,
++    LLONG_MAX, LLONG_MIN, (long long)ULLONG_MAX - 1,
++};
++#define N (int)(sizeof vals / sizeof vals[0])
++
++#define TYPES(ta) do { \
++    for (i = 0; i < N; i++) for (j = 0; j < N; j++) { \
++        RES(ta, vals[i], int, vals[j]); \
++        RES(ta, vals[i], unsigned, vals[j]); \
++        RES(ta, vals[i], long long, vals[j]); \
++        RES(ta, vals[i], unsigned long long, vals[j]); \
++        RES(ta, vals[i], short, vals[j]); \
++    } \
++} while (0)
++
++struct bf { unsigned u : 5; int s : 7; };
++
++int main(void)
++{
++    int i, j, r, o;
++    unsigned u;
++    long long ll;
++    unsigned long long ull;
++    unsigned char uc;
++    struct bf b = { 31, -60 };
++
++    o = __builtin_add_overflow(INT_MAX, 1, &r); printf("%d %d\n", o, r);
++    o = __builtin_sub_overflow(INT_MIN, 1, &r); printf("%d %d\n", o, r);
++    o = __builtin_sub_overflow(0u, 1u, &u); printf("%d %u\n", o, u);
++    o = __builtin_sub_overflow(0u, 1u, &r); printf("%d %d\n", o, r);
++    o = __builtin_add_overflow(-1, 1u, &u); printf("%d %u\n", o, u);
++    o = __builtin_mul_overflow(65536, 65536, &r); printf("%d %d\n", o, r);
++    o = __builtin_mul_overflow(65536, 65536, &ll); printf("%d %lld\n", o, ll);
++    o = __builtin_mul_overflow(-1LL, LLONG_MIN, &ll); printf("%d %lld\n", o, ll);
++    o = __builtin_mul_overflow(-1LL, LLONG_MIN, &ull); printf("%d %llu\n", o, ull);
++    o = __builtin_mul_overflow(0x100000000ULL, 0xffffffffULL, &ull); printf("%d %llx\n", o, ull);
++    o = __builtin_mul_overflow(0x100000001ULL, 0xffffffffULL, &ull); printf("%d %llx\n", o, ull);
++    o = __builtin_mul_overflow(0x100000000ULL, 0x100000000ULL, &ull); printf("%d %llx\n", o, ull);
++    o = __builtin_add_overflow(200, 55, &uc); printf("%d %d\n", o, uc);
++    o = __builtin_add_overflow(200, 56, &uc); printf("%d %d\n", o, uc);
++    /* bit-field operands take their promoted type */
++    o = __builtin_mul_overflow(b.u, 2, &r); printf("%d %d\n", o, r);
++    o = __builtin_add_overflow(b.s, b.s, &uc); printf("%d %d\n", o, uc);
++    /* the operands are evaluated once */
++    i = 1, j = 2;
++    o = __builtin_add_overflow(i++, j++, &r); printf("%d %d %d %d\n", o, r, i, j);
++
++    TYPES(int);
++    TYPES(unsigned);
++    TYPES(long long);
++    TYPES(unsigned long long);
++    TYPES(signed char);
++    printf("%016llx\n", h);
++    return 0;
++}
+diff --git a/tests/tests2/213_builtin_overflow.expect b/tests/tests2/213_builtin_overflow.expect
+new file mode 100644
+index 0000000..b317c1f
+--- /dev/null
++++ b/tests/tests2/213_builtin_overflow.expect
+@@ -0,0 +1,18 @@
++1 -2147483648
++1 2147483647
++1 4294967295
++0 -1
++0 0
++1 0
++0 4294967296
++1 -9223372036854775808
++0 9223372036854775808
++0 ffffffff00000000
++0 ffffffffffffffff
++1 0
++0 255
++1 0
++0 62
++1 136
++0 3 2 3
++7f29c7d724294e2c

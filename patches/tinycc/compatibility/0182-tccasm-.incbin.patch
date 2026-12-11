@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 18:09:54 +0200
+Subject: [PATCH] tccasm: .incbin
+
+As GNU as: the bytes of a file, from an offset and up to a count if
+given; the file is searched in the current directory, then in the -I
+directories.
+---
+ tccasm.c                                     | 50 ++++++++++++++++++++
+ tcctok.h                                     |  1 +
+ tests/tests2/260_asm_directives.c            |  3 +-
+ tests/tests2/260_asm_directives.expect       |  1 +
+ tests/tests2/261_asm_directive_errors.c      |  3 ++
+ tests/tests2/261_asm_directive_errors.expect |  3 ++
+ 6 files changed, 60 insertions(+), 1 deletion(-)
+
+diff --git a/tccasm.c b/tccasm.c
+index b22b943..72ce303 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -698,6 +698,53 @@ static void asm_comm(TCCState *s1, int lcomm)
+     esym->st_info = ELFW(ST_INFO)(ELFW(ST_BIND)(esym->st_info), STT_OBJECT);
+ }
+ 
++/* .incbin "file"[, skip[, count]]: the file is searched in the current
++   directory, then in the -I directories (GNU as) */
++static void asm_incbin(TCCState *s1)
++{
++    char buf[1024], *name;
++    int fd, i, skip = 0, count = -1, n;
++    Section *sec = cur_text_section;
++
++    next();
++    if (tok != TOK_STR)
++        expect("file name");
++    name = tcc_strdup(tokc.str.data);
++    next();
++    if (tok == ',') {
++        next();
++        skip = asm_int_expr(s1);
++        if (tok == ',') {
++            next();
++            count = asm_int_expr(s1);
++        }
++    }
++    fd = open(name, O_RDONLY | O_BINARY);
++    for (i = 0; fd < 0 && i < s1->nb_include_paths; i++) {
++        snprintf(buf, sizeof buf, "%s/%s", s1->include_paths[i], name);
++        fd = open(buf, O_RDONLY | O_BINARY);
++    }
++    if (fd < 0)
++        tcc_error("cannot open '%s'", name);
++    tcc_free(name);
++    n = lseek(fd, 0, SEEK_END);
++    if (skip < 0 || skip > n)
++        skip = n;
++    n -= skip;
++    if (count >= 0 && count < n)
++        n = count;
++    lseek(fd, skip, SEEK_SET);
++    if (sec->sh_type != SHT_NOBITS) {
++        sec->data_offset = ind;
++        if (read(fd, section_ptr_add(sec, n), n) != n) {
++            close(fd);
++            tcc_error("cannot read the file of .incbin");
++        }
++    }
++    ind += n;
++    close(fd);
++}
++
+ /* a byte of data, or of space in a NOBITS section */
+ static void asm_gen8(int c)
+ {
+@@ -1665,6 +1712,9 @@ static void asm_parse_directive(TCCState *s1, int global)
+ 	if (tok == ',')
+ 	    set_symbol(s1, tok1);
+ 	break;
++    case TOK_ASMDIR_incbin:
++        asm_incbin(s1);
++        break;
+     case TOK_ASMDIR_comm:
+     case TOK_ASMDIR_lcomm:
+         asm_comm(s1, tok == TOK_ASMDIR_lcomm);
+diff --git a/tcctok.h b/tcctok.h
+index 784a80b..55ccbe4 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -436,6 +436,7 @@
+  DEF_ASMDIR(local)
+  DEF_ASMDIR(comm)
+  DEF_ASMDIR(lcomm)
++ DEF_ASMDIR(incbin)
+  DEF_ASMDIR(global)
+  DEF_ASMDIR(weak)
+  DEF_ASMDIR(hidden)
+diff --git a/tests/tests2/260_asm_directives.c b/tests/tests2/260_asm_directives.c
+index 60458cb..e051d6c 100644
+--- a/tests/tests2/260_asm_directives.c
++++ b/tests/tests2/260_asm_directives.c
+@@ -15,7 +15,8 @@
+     I(sleb, ".sleb128 0, 1, -1, 63, 64, -64, -65, 300, -300\n" \
+             ".sleb128 0x7fffffffffffffff\n.sleb128 -0x8000000000000000") \
+     I(equ, ".equ eq_a, 5\n.byte eq_a\n.equ eq_a, eq_a + 1\n.byte eq_a\n" \
+-           ".equiv eq_b, 7\n.byte eq_b\n.long eq_u\n.equiv eq_u, 3")
++           ".equiv eq_b, 7\n.byte eq_b\n.long eq_u\n.equiv eq_u, 3") \
++    I(incbin, ".incbin \"" __FILE__ "\", 0, 2\n.incbin \"" __FILE__ "\", 3, 4")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ ITEMS
+diff --git a/tests/tests2/260_asm_directives.expect b/tests/tests2/260_asm_directives.expect
+index 31550df..b07cae6 100644
+--- a/tests/tests2/260_asm_directives.expect
++++ b/tests/tests2/260_asm_directives.expect
+@@ -2,3 +2,4 @@ zero: 00 00 00 01 00
+ uleb: 00 01 7f 80 01 ac 02 ff 7f 80 80 01 ff ff ff ff 0f 80 80 80 80 80 80 80 80 80 01 ff ff ff ff ff ff ff ff ff 01
+ sleb: 00 01 7f 3f c0 00 40 bf 7f ac 02 d4 7d ff ff ff ff ff ff ff ff ff 00 80 80 80 80 80 80 80 80 80 7f
+ equ: 05 06 07 03 00 00 00
++incbin: 2f 2a 74 68 65 20
+diff --git a/tests/tests2/261_asm_directive_errors.c b/tests/tests2/261_asm_directive_errors.c
+index 962e92e..97a7a72 100644
+--- a/tests/tests2/261_asm_directive_errors.c
++++ b/tests/tests2/261_asm_directive_errors.c
+@@ -6,4 +6,7 @@ __asm__(".set eqv, 1\n.equiv eqv, 2");
+ #elif defined test_equiv_label
+ __asm__("eqv: .equiv eqv, 2");
+ 
++#elif defined test_incbin_missing
++__asm__(".incbin \"no such file\"");
++
+ #endif
+diff --git a/tests/tests2/261_asm_directive_errors.expect b/tests/tests2/261_asm_directive_errors.expect
+index fb0460d..d81729a 100644
+--- a/tests/tests2/261_asm_directive_errors.expect
++++ b/tests/tests2/261_asm_directive_errors.expect
+@@ -3,3 +3,6 @@
+ 
+ [test_equiv_label]
+ 261_asm_directive_errors.c:7: error: symbol 'eqv' is already defined
++
++[test_incbin_missing]
++261_asm_directive_errors.c:9: error: cannot open 'no such file'

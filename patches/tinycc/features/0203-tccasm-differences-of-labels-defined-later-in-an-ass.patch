@@ -1,0 +1,281 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 19:50:14 +0200
+Subject: [PATCH] tccasm: differences of labels defined later in an assembler
+ file
+
+        .byte 2f-1f
+1:      .skip N
+2:
+
+in a .s or .S file gave "invalid operation with label".  As an asm
+statement, the file is now assembled again while it needs labels
+defined later: the input is read again from the start, a file
+seeked back, an input in memory (tcc_compile_string()) from a copy
+kept before the first pass.  New is preprocess_restart(): it closes
+the include files, forgets the defines the file has made and the
+include-once cache, and starts the preprocessor again, so that each
+pass sees the input as the first one.  A pipe cannot be read again:
+"cannot read '-' again, for labels defined later".
+---
+ tcc.h                                         |  1 +
+ tccasm.c                                      | 35 +++++++++++---
+ tccpp.c                                       | 48 +++++++++++++++++--
+ tests/tests2/272+_asm_file_later_labels.S     | 29 +++++++++++
+ tests/tests2/272+_asm_file_later_labels.h     |  2 +
+ tests/tests2/272_asm_file_later_labels.c      | 14 ++++++
+ tests/tests2/272_asm_file_later_labels.expect |  2 +
+ tests/tests2/Makefile                         | 10 +++-
+ 8 files changed, 131 insertions(+), 10 deletions(-)
+ create mode 100644 tests/tests2/272+_asm_file_later_labels.S
+ create mode 100644 tests/tests2/272+_asm_file_later_labels.h
+ create mode 100644 tests/tests2/272_asm_file_later_labels.c
+ create mode 100644 tests/tests2/272_asm_file_later_labels.expect
+
+diff --git a/tcc.h b/tcc.h
+index 6206770..a66f6e8 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -1440,6 +1440,7 @@ ST_FUNC void preprocess(int is_bof);
+ ST_FUNC void next(void);
+ ST_INLN void unget_tok(int last_tok);
+ ST_FUNC void preprocess_start(TCCState *s1, int filetype);
++ST_FUNC void preprocess_restart(TCCState *s1, int filetype, Sym *defs, const char *str, int len);
+ ST_FUNC void preprocess_end(TCCState *s1);
+ ST_FUNC void tccpp_new(TCCState *s);
+ ST_FUNC void tccpp_delete(TCCState *s);
+diff --git a/tccasm.c b/tccasm.c
+index d5b9005..d6557c6 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -1006,6 +1006,7 @@ static struct {
+     Sym **old_pushed;   /* those of the pass before, made again */
+     int nb_old_pushed;
+     AsmMacro *macros;   /* the macros before */
++    char *str;          /* an input file in memory, as at the start */
+     /* the state at the start, for the next pass */
+     unsigned long *offsets, *data_ends;
+     int nb_sections, nb_syms, ind, macro_count, dbg[8];
+@@ -1246,6 +1247,7 @@ static void asm_pass_free(void)
+     tcc_free(asm_pass.pushed);
+     tcc_free(asm_pass.old_pushed);
+     tcc_free(asm_pass.offsets);
++    tcc_free(asm_pass.str);
+     memset(&asm_pass, 0, sizeof asm_pass);
+ }
+ /* ------------------------------------------------------------------ */
+@@ -2617,19 +2619,40 @@ static int tcc_assemble_internal(TCCState *s1, int do_preprocess, int global)
+ }
+ 
+ /* Assemble the current file */
++/* Assemble the current file.  As an asm statement, it is assembled
++   again while labels defined later are needed (see asm_pass): then
++   the input is read again from the start. */
+ ST_FUNC int tcc_assemble(TCCState *s1, int do_preprocess)
+ {
+-    int ret;
++    int ret, len = 0;
++    Sym *defs = define_stack;
++    BufferedFile *bf;
++
+     tcc_debug_start(s1);
+     /* default section is text */
+     cur_text_section = text_section;
+     ind = cur_text_section->data_offset;
+     nocode_wanted = 0;
+-    asm_if_depth = 0;
+-    ret = tcc_assemble_internal(s1, do_preprocess, 1);
+-    if (asm_if_depth)
+-        tcc_error("missing .endif");
+-    cur_text_section->data_offset = ind;
++    asm_pass_start(s1);
++    /* an input in memory: kept as at the start, for another pass */
++    for (bf = file; bf->prev; bf = bf->prev)
++        ;
++    if (bf->fd < 0) {
++        len = bf->buf_end - bf->buffer;
++        asm_pass.str = tcc_malloc(len);
++        memcpy(asm_pass.str, bf->buffer, len);
++    }
++    for (;;) {
++        asm_if_depth = 0;
++        ret = tcc_assemble_internal(s1, do_preprocess, 1);
++        if (asm_if_depth)
++            tcc_error("missing .endif");
++        cur_text_section->data_offset = ind;
++        if (!asm_pass_next(s1))
++            break;
++        preprocess_restart(s1, do_preprocess ? AFF_TYPE_ASMPP : AFF_TYPE_ASM,
++                           defs, asm_pass.str, len);
++    }
+     tcc_debug_end(s1);
+     return ret;
+ }
+diff --git a/tccpp.c b/tccpp.c
+index 9ceaba7..7dcae87 100644
+--- a/tccpp.c
++++ b/tccpp.c
+@@ -3824,12 +3824,10 @@ static void tcc_predefs(TCCState *s1, CString *cs, int is_asm)
+     cstr_printf(cs, "#define __BASE_FILE__ \"%s\"\n", file->filename);
+ }
+ 
+-ST_FUNC void preprocess_start(TCCState *s1, int filetype)
++static void preprocess_init(TCCState *s1, int filetype)
+ {
+     int is_asm = !!(filetype & (AFF_TYPE_ASM|AFF_TYPE_ASMPP));
+ 
+-    tccpp_new(s1);
+-
+     s1->include_stack_ptr = s1->include_stack;
+     s1->ifdef_stack_ptr = s1->ifdef_stack;
+     file->ifdef_stack_ptr = s1->ifdef_stack_ptr;
+@@ -3861,6 +3859,50 @@ ST_FUNC void preprocess_start(TCCState *s1, int filetype)
+     parse_flags = is_asm ? PARSE_FLAG_ASM_FILE : 0;
+ }
+ 
++ST_FUNC void preprocess_start(TCCState *s1, int filetype)
++{
++    tccpp_new(s1);
++    preprocess_init(s1, filetype);
++}
++
++/* read the input again from the start, for another pass of the
++   assembler: the defines since 'defs' and the include-once cache go.
++   An input in memory is 'str'. */
++ST_FUNC void preprocess_restart(TCCState *s1, int filetype, Sym *defs, const char *str, int len)
++{
++    BufferedFile *bf;
++
++    while (macro_stack)
++        end_macro();
++    macro_ptr = NULL;
++    while (file->prev)
++        tcc_close();
++    bf = file;
++    if (bf->fd >= 0) {
++        if (lseek(bf->fd, 0, SEEK_SET) != 0)
++            tcc_error("cannot read '%s' again, for labels defined later",
++                      bf->true_filename);
++        len = 0;
++    } else
++        memcpy(bf->buffer, str, len);
++    bf->buf_ptr = bf->buffer;
++    bf->buf_end = bf->buffer + len;
++    *bf->buf_end = CH_EOB;
++    if (bf->true_filename != bf->filename) {
++        /* a #line before */
++        pstrcpy(bf->filename, sizeof bf->filename, bf->true_filename);
++        tcc_free(bf->true_filename);
++        bf->true_filename = bf->filename;
++    }
++    bf->line_num = 1;
++    bf->ifndef_macro = bf->ifndef_macro_saved = 0;
++    tok_flags = TOK_FLAG_BOL | TOK_FLAG_BOF;
++    free_defines(defs);
++    dynarray_reset(&s1->cached_includes, &s1->nb_cached_includes);
++    memset(s1->cached_includes_hash, 0, sizeof s1->cached_includes_hash);
++    preprocess_init(s1, filetype);
++}
++
+ /* cleanup from error/setjmp */
+ ST_FUNC void preprocess_end(TCCState *s1)
+ {
+diff --git a/tests/tests2/272+_asm_file_later_labels.S b/tests/tests2/272+_asm_file_later_labels.S
+new file mode 100644
+index 0000000..ef71a9d
+--- /dev/null
++++ b/tests/tests2/272+_asm_file_later_labels.S
+@@ -0,0 +1,29 @@
++/* each pass reads the file again: the defines, the macros, \@, the
++   include-once file and the labels are those of the first */
++#define N 3
++        .data
++        .globl t272, t272_end
++#ifdef __leading_underscore
++# define t272 _t272
++# define t272_end _t272_end
++#endif
++t272:
++#include "272+_asm_file_later_labels.h"
++#include "272+_asm_file_later_labels.h"
++        .macro m272 a
++        .byte \a, \@
++        .endm
++        m272 N
++        .byte 2f-1f
++1:      .skip N
++2:      m272 4
++        .long .Lend272 - .Lstart272
++.Lstart272:
++        .skip 5
++.Lend272:
++x272 = 1
++x272 = x272 + (4f-3f)
++        .byte x272
++3:      .skip 2
++4:
++t272_end:
+diff --git a/tests/tests2/272+_asm_file_later_labels.h b/tests/tests2/272+_asm_file_later_labels.h
+new file mode 100644
+index 0000000..4ad2246
+--- /dev/null
++++ b/tests/tests2/272+_asm_file_later_labels.h
+@@ -0,0 +1,2 @@
++#pragma once
++        .byte 0x55
+diff --git a/tests/tests2/272_asm_file_later_labels.c b/tests/tests2/272_asm_file_later_labels.c
+new file mode 100644
+index 0000000..86edcdc
+--- /dev/null
++++ b/tests/tests2/272_asm_file_later_labels.c
+@@ -0,0 +1,14 @@
++/* differences of labels defined later in an assembler file, as GNU as
++   computes them: the file is assembled again (272+_*.S) */
++#include <stdio.h>
++
++extern unsigned char t272[], t272_end[];
++
++int main(void)
++{
++    unsigned char *p;
++    for (p = t272; p < t272_end; p++)
++        printf(" %02x", *p);
++    printf("\n");
++    return 0;
++}
+diff --git a/tests/tests2/272_asm_file_later_labels.expect b/tests/tests2/272_asm_file_later_labels.expect
+new file mode 100644
+index 0000000..89c109f
+--- /dev/null
++++ b/tests/tests2/272_asm_file_later_labels.expect
+@@ -0,0 +1,2 @@
++ 55 03 00 03 00 00 00 04 01 05 00 00 00 00 00 00 00 00 03 00 00
++ 55 03 00 03 00 00 00 04 01 05 00 00 00 00 00 00 00 00 03 00 00
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 850044d..1c8ac13 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -36,7 +36,7 @@ endif
+ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 85_asm-outside-function.test # x86 asm
+  SKIP += 127_asm_goto.test    # hardcodes x86 asm
+- SKIP += 161_asm_hash_comment.test # x86 asm
++ SKIP += 161_asm_hash_comment.test 272_asm_file_later_labels.test # x86 asm
+  SKIP += 170_asm_regvar_twice.test # x86 asm
+  SKIP += 171_asm_array_mem.test # x86 asm
+  SKIP += 178_asm_out_reload.test # x86 asm
+@@ -179,6 +179,14 @@ GEN-ALWAYS =
+ # this test assembles a second file, 161+_asm_hash_comment.S
+ 161_asm_hash_comment.test : FLAGS += $(basename $(subst 161,161+,$1)).S
+ 
++# this test assembles a second file, 272+_asm_file_later_labels.S, also
++# from stdin
++272_asm_file_later_labels.test : T1 = ( \
++    $(TCC) $(basename $(subst 272,272+,$1)).S -run $1 && \
++    $(TCC) -c -x assembler-with-cpp - -o $*+.o \
++        < $(basename $(subst 272,272+,$1)).S && \
++    $(TCC) $*+.o -run $1 && rm -f $*+.o )
++
+ # this test needs pthread
+ 197_short_wchar.test: FLAGS += -fshort-wchar
+ 200_gnu_macros.test: T1 = ( $(TCC) $1 -o $*.exe && ./$*.exe && \

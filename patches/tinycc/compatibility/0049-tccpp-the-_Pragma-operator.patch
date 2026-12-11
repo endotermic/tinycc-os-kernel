@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 14:41:26 +0200
+Subject: [PATCH] tccpp: the _Pragma operator
+
+_Pragma("...") was not known ("identifier expected").  Its string is
+parsed as the line of a #pragma, so _Pragma("pack(1)") and the others
+work as #pragma does.  tcc -E writes a #pragma line, as gcc, and in
+assembler files the operator is dropped.
+---
+ tccpp.c                                 | 87 ++++++++++++++++++++++++-
+ tcctok.h                                |  1 +
+ tests/pp/25.c                           |  5 ++
+ tests/pp/25.expect                      |  6 ++
+ tests/tests2/198_pragma_operator.c      | 22 +++++++
+ tests/tests2/198_pragma_operator.expect |  1 +
+ 6 files changed, 121 insertions(+), 1 deletion(-)
+ create mode 100644 tests/pp/25.c
+ create mode 100644 tests/pp/25.expect
+ create mode 100644 tests/tests2/198_pragma_operator.c
+ create mode 100644 tests/tests2/198_pragma_operator.expect
+
+diff --git a/tccpp.c b/tccpp.c
+index 4fbf8fe..ead8ed0 100644
+--- a/tccpp.c
++++ b/tccpp.c
+@@ -3465,7 +3465,7 @@ static int macro_subst(
+ }
+ 
+ /* return next token with macro substitution */
+-ST_FUNC void next(void)
++static void next1(void)
+ {
+     int t;
+     while (macro_ptr) {
+@@ -3522,6 +3522,91 @@ convert:
+     }
+ }
+ 
++static void next_nospace(void)
++{
++    do
++        next1();
++    while (is_space(tok) || tok == TOK_LINEFEED);
++}
++
++/* _Pragma("...") is "#pragma ..." */
++static void pragma_operator(TCCState *s1)
++{
++    CString cs;
++    TokenString *str;
++    const int *saved_macro_ptr;
++    int saved_parse_flags = parse_flags;
++    const char *p;
++
++    parse_flags &= ~PARSE_FLAG_TOK_STR;
++    next_nospace();
++    if (tok != '(')
++        expect("'('");
++    next_nospace();
++    if (tok != TOK_PPSTR)
++        expect("string constant");
++    /* destringize */
++    cstr_new(&cs);
++    p = tokc.str.data;
++    if (*p == 'L')
++        p++;
++    for (p++; p[1]; p++) {
++        if (*p == '\\' && (p[1] == '"' || p[1] == '\\'))
++            p++;
++        cstr_ccat(&cs, *p);
++    }
++    cstr_cat(&cs, "\n", 2); /* with the 0 */
++    next_nospace();
++    if (tok != ')')
++        expect("')'");
++    parse_flags = saved_parse_flags;
++    if (parse_flags & PARSE_FLAG_ASM_FILE) {
++        cstr_free(&cs);
++        return;
++    }
++
++    tcc_open_bf(s1, ":pragma:", cs.size);
++    memcpy(file->buffer, cs.data, cs.size);
++    cstr_free(&cs);
++    tok_flags = 0; /* no directives */
++    /* for #pragma once and messages */
++    pstrcpy(file->filename, sizeof file->filename, file->prev->true_filename);
++    file->line_num = file->prev->line_num;
++    saved_macro_ptr = macro_ptr;
++    macro_ptr = NULL;
++    str = NULL;
++    if (s1->output_type == TCC_OUTPUT_PREPROCESS) {
++        /* tcc -E writes the #pragma line, as gcc */
++        str = tok_str_alloc();
++        tok_str_add(str, TOK_LINEFEED);
++        tok_str_add(str, '#');
++        tok_str_add(str, TOK_PRAGMA);
++        tok_str_add(str, ' ');
++        while (*file->buf_ptr) {
++            next_nomacro();
++            tok_str_add2(str, tok, &tokc);
++        }
++        tok_str_add(str, 0);
++    } else {
++        parse_flags |= PARSE_FLAG_LINEFEED;
++        pragma_parse(s1);
++        parse_flags = saved_parse_flags;
++    }
++    tcc_close();
++    macro_ptr = saved_macro_ptr;
++    if (str)
++        begin_macro(str, 1);
++}
++
++ST_FUNC void next(void)
++{
++    next1();
++    while (tok == TOK__Pragma && (parse_flags & PARSE_FLAG_PREPROCESS)) {
++        pragma_operator(tcc_state);
++        next1();
++    }
++}
++
+ /* push back current token and set current token to 'last_tok'. Only
+    identifier case handled for labels. */
+ ST_INLN void unget_tok(int last_tok)
+diff --git a/tcctok.h b/tcctok.h
+index ad428cf..5752dd2 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -87,6 +87,7 @@
+      DEF(TOK_WARNING, "warning")
+      DEF(TOK_LINE, "line")
+      DEF(TOK_PRAGMA, "pragma")
++     DEF(TOK__Pragma, "_Pragma")
+      DEF(TOK___LINE__, "__LINE__")
+      DEF(TOK___FILE__, "__FILE__")
+      DEF(TOK___DATE__, "__DATE__")
+diff --git a/tests/pp/25.c b/tests/pp/25.c
+new file mode 100644
+index 0000000..0bd2ad4
+--- /dev/null
++++ b/tests/pp/25.c
+@@ -0,0 +1,5 @@
++#define DO_PRAGMA(x) _Pragma (#x)
++_Pragma("GCC diagnostic push")
++int a;
++DO_PRAGMA(GCC diagnostic ignored "-Wformat")
++int b; _Pragma("weak c") int c;
+diff --git a/tests/pp/25.expect b/tests/pp/25.expect
+new file mode 100644
+index 0000000..7e7e193
+--- /dev/null
++++ b/tests/pp/25.expect
+@@ -0,0 +1,6 @@
++#pragma GCC diagnostic push
++int a;
++#pragma GCC diagnostic ignored "-Wformat"
++int b;
++#pragma weak c
++ int c;
+diff --git a/tests/tests2/198_pragma_operator.c b/tests/tests2/198_pragma_operator.c
+new file mode 100644
+index 0000000..793f06a
+--- /dev/null
++++ b/tests/tests2/198_pragma_operator.c
+@@ -0,0 +1,22 @@
++/* _Pragma("...") is #pragma ... */
++#include <stdio.h>
++
++#define PACK(n) _Pragma("pack(push, 1)") struct n { char c; int i; }; _Pragma("pack(pop)")
++PACK(p1)
++struct p4 { char c; int i; };
++
++#define X 1
++_Pragma("push_macro(\"X\")")
++#undef X
++#define X 2
++int x2 = X;
++_Pragma("pop_macro(\"X\")")
++
++#define QUIET(s) _Pragma("GCC diagnostic push") s _Pragma("GCC diagnostic pop")
++
++int main(void)
++{
++    QUIET(int q = 3;)
++    printf("%d %d %d %d %d\n", (int)sizeof(struct p1), (int)sizeof(struct p4), x2, X, q);
++    return 0;
++}
+diff --git a/tests/tests2/198_pragma_operator.expect b/tests/tests2/198_pragma_operator.expect
+new file mode 100644
+index 0000000..5f0c35d
+--- /dev/null
++++ b/tests/tests2/198_pragma_operator.expect
+@@ -0,0 +1 @@
++5 8 2 1 3

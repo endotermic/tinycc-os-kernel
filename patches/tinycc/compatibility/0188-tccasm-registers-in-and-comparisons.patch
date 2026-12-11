@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 18:16:11 +0200
+Subject: [PATCH] tccasm: registers in == and != comparisons
+
+As GNU as on x86: a register operand is equal to the same register
+only, as in ".if \base == %rsp" (Linux kernel unwind hints).  Other
+uses of a register in an expression are errors.
+---
+ tccasm.c                               | 43 +++++++++++++++++++++++---
+ tests/tests2/189_asm_data.c            |  5 ++-
+ tests/tests2/189_asm_data.expect       | 12 +++++++
+ tests/tests2/240_x86_asm_errors.c      |  6 ++++
+ tests/tests2/240_x86_asm_errors.expect |  6 ++++
+ 5 files changed, 67 insertions(+), 5 deletions(-)
+
+diff --git a/tccasm.c b/tccasm.c
+index a2ae5b4..889b5a4 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -395,20 +395,53 @@ cannot_relocate:
+     }
+ }
+ 
++/* a register as an operand of == or != (".if \base == %rsp"): GNU as
++   compares registers by name; 0 if not a register */
++static int asm_expr_reg(void)
++{
++#if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
++    int reg;
++
++    if (tok != '%')
++        return 0;
++    next();
++    if (tok < TOK_IDENT)
++        expect("register name");
++    reg = tok;
++    next();
++    return reg;
++#else
++    return 0;
++#endif
++}
++
+ static inline void asm_expr_cmp(TCCState *s1, ExprValue *pe)
+ {
+-    int op;
++    int op, reg, reg2;
+     ExprValue e2;
+ 
+-    asm_expr_sum(s1, pe);
++    reg = asm_expr_reg();
++    if (!reg)
++        asm_expr_sum(s1, pe);
+     for(;;) {
+         op = tok;
+ 	if (op != TOK_EQ && op != TOK_NE
+ 	    && (op > TOK_GT || op < TOK_ULE))
+             break;
+         next();
+-        asm_expr_sum(s1, &e2);
+-        if (pe->sym || e2.sym)
++        reg2 = asm_expr_reg();
++        if (!reg2)
++            asm_expr_sum(s1, &e2);
++        if (reg || reg2) {
++            /* equal to the same register only */
++            if (op != TOK_EQ && op != TOK_NE)
++                tcc_error("invalid operation with register");
++            pe->v = (reg == reg2) == (op == TOK_EQ);
++            pe->sym = NULL;
++            pe->pcrel = pe->reloc = 0;
++            reg = 0;
++            op = 0;
++        } else if (pe->sym || e2.sym)
+             tcc_error("invalid operation with label");
+         switch(op) {
+ 	case TOK_EQ:
+@@ -435,6 +468,8 @@ static inline void asm_expr_cmp(TCCState *s1, ExprValue *pe)
+ 	/* GAS compare results are -1/0 not 1/0.  */
+ 	pe->v = -(int64_t)pe->v;
+     }
++    if (reg)
++        tcc_error("register in expression");
+ }
+ 
+ /* && and ||, the lowest, || below &&; 1 or 0 as with GNU as */
+diff --git a/tests/tests2/189_asm_data.c b/tests/tests2/189_asm_data.c
+index 42bf473..de137bf 100644
+--- a/tests/tests2/189_asm_data.c
++++ b/tests/tests2/189_asm_data.c
+@@ -34,7 +34,10 @@
+     I(octa3, ".octa 0b101, 017, -0x10000000000000000") \
+     I(land, ".byte 1 && 2, 0 && 1, 2 > 1 && 3, 5 == 5 && 2 == 2, -1 && 1") \
+     I(lor, ".byte 1 || 0, 0 || 0, 0 && 1 || 1, 1 || 0 && 0, (3 && 4) + 1") \
+-    I(prev, ".section .text.p\n.previous\n.text\n.previous\n.byte 1")
++    I(prev, ".section .text.p\n.previous\n.text\n.previous\n.byte 1") \
++    I(regcmp, ".if %eax == %eax\n.byte 1\n.endif\n.if %eax != %ax\n.byte 2\n.endif\n" \
++              ".if %esp == %ebp\n.byte 3\n.else\n.byte 4\n.endif\n" \
++              ".byte (%esp == %esp), (%esp != %esp) + 5, %eax == 1, 1 != %eax")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ ITEMS
+diff --git a/tests/tests2/189_asm_data.expect b/tests/tests2/189_asm_data.expect
+index ac61c93..b564d04 100644
+--- a/tests/tests2/189_asm_data.expect
++++ b/tests/tests2/189_asm_data.expect
+@@ -30,3 +30,15 @@ sall %cl, %ebx: d3 e3
+ .text
+ .previous
+ .byte 1: 01
++.if %eax == %eax
++.byte 1
++.endif
++.if %eax != %ax
++.byte 2
++.endif
++.if %esp == %ebp
++.byte 3
++.else
++.byte 4
++.endif
++.byte (%esp == %esp), (%esp != %esp) + 5, %eax == 1, 1 != %eax: 01 02 04 ff 05 00 ff
+diff --git a/tests/tests2/240_x86_asm_errors.c b/tests/tests2/240_x86_asm_errors.c
+index 03e1d67..f6769cf 100644
+--- a/tests/tests2/240_x86_asm_errors.c
++++ b/tests/tests2/240_x86_asm_errors.c
+@@ -191,4 +191,10 @@ void f(void)
+ {
+     __asm__("hlt $1");
+ }
++
++#elif defined test_reg_in_expr
++__asm__(".byte %eax");
++
++#elif defined test_reg_cmp_lt
++__asm__(".if %eax < %ebx\n.endif");
+ #endif
+diff --git a/tests/tests2/240_x86_asm_errors.expect b/tests/tests2/240_x86_asm_errors.expect
+index c86277a..26399a8 100644
+--- a/tests/tests2/240_x86_asm_errors.expect
++++ b/tests/tests2/240_x86_asm_errors.expect
+@@ -93,3 +93,9 @@
+ 
+ [test_op0_operand2]
+ 240_x86_asm_errors.c:191: error: bad operand with opcode 'hlt'
++
++[test_reg_in_expr]
++240_x86_asm_errors.c:195: error: register in expression
++
++[test_reg_cmp_lt]
++240_x86_asm_errors.c:198: error: invalid operation with register

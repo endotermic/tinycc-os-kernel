@@ -1,0 +1,541 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 16:01:45 +0200
+Subject: [PATCH] i386: -fPIC and -fPIE
+
+The position-independent code of a tcc configured with CONFIG_TCC_PIC
+is now generated for -fpic/-fPIC/-fpie/-fPIE (-fno-pic/-fno-pie turn
+it off): %ebx is saved by the prologue, symbols are reached through
+__x86.get_pc_thunk.* and the GOT, calls through the PLT.  On i386 and
+x86_64 __PIC__/__pic__ and __PIE__/__pie__ are defined as with gcc.
+---
+ i386-gen.c                       | 149 ++++++++++++++-----------------
+ libtcc.c                         |  19 ++++
+ tcc.h                            |   3 +
+ tccpp.c                          |   6 ++
+ tests/tests2/250_i386_pic.c      |  87 ++++++++++++++++++
+ tests/tests2/250_i386_pic.expect |   8 ++
+ tests/tests2/Makefile            |   4 +
+ 7 files changed, 194 insertions(+), 82 deletions(-)
+ create mode 100644 tests/tests2/250_i386_pic.c
+ create mode 100644 tests/tests2/250_i386_pic.expect
+
+diff --git a/i386-gen.c b/i386-gen.c
+index 94f81d9..e8ae911 100644
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -93,11 +93,7 @@ ST_DATA const char * const target_machine_defs =
+     "__i386\0"
+     ;
+ 
+-#if defined CONFIG_TCC_PIC
+-# define USE_EBX 2
+-#else
+-# define USE_EBX 0 /* define to 1 to have EBX as 4th register */
+-#endif
++#define USE_EBX 0 /* define to 1 to have EBX as 4th register */
+ 
+ ST_DATA const int reg_classes[NB_REGS] = {
+     /* eax */ RC_INT | RC_EAX,
+@@ -115,6 +111,15 @@ static int func_ret_sub;
+    address size prefix, as with GNU as' .code16gcc */
+ #define M16 tcc_state->m16
+ 
++/* -fPIC/-fPIE (not with -m16): symbols are addressed relative to the
++   code, through __x86.get_pc_thunk.*, or through the GOT; %ebx is saved
++   by the prologue */
++#ifdef TCC_TARGET_PE
++#define PIC 0
++#else
++#define PIC (tcc_state->pic && !M16)
++#endif
++
+ static void o66(void)
+ {
+     if (M16)
+@@ -199,7 +204,6 @@ ST_FUNC void gen_fill_nops(int bytes)
+       g(0x90);
+ }
+ 
+-#if defined CONFIG_TCC_PIC
+ static void gen_static_call(int v);
+ static void get_pc_thunk(int r, int add)
+ {
+@@ -237,7 +241,6 @@ ST_FUNC void gen_gotpcrel(int r, Sym *sym, int c)
+             oad(0xc081 + r * 0x100, c);
+     }
+ }
+-#endif
+ 
+ /* generate jmp to a label */
+ #define gjmp2(instr,lbl) oad(instr,lbl)
+@@ -294,8 +297,7 @@ static void gen_modrm(int opc, int op_r2, int r, Sym *sym, int c)
+         o(opc), oad(0x05 | op_reg, c);
+         greloc(cur_text_section, sym, ind - 4, R_386_TLS_LE);
+ #endif
+-#if defined CONFIG_TCC_PIC
+-    } else if ((r & (VT_VALMASK|VT_SYM)) == (VT_CONST|VT_SYM)) {
++    } else if (PIC && (r & (VT_VALMASK|VT_SYM)) == (VT_CONST|VT_SYM)) {
+         int is_got = (op_r2 & TREG_MEM) && !(sym->type.t & VT_STATIC);
+         int here = ind;
+         get_pc_thunk(TREG_EBX, is_got);
+@@ -314,7 +316,6 @@ static void gen_modrm(int opc, int op_r2, int r, Sym *sym, int c)
+         } else {
+             g(0x00 | op_reg | REG_VALUE(r));
+         }
+-#endif
+     } else if ((r & VT_VALMASK) == VT_CONST) {
+         /* constant memory reference */
+         o(opc);
+@@ -348,9 +349,8 @@ ST_FUNC void load(int r, SValue *sv)
+     ft &= ~VT_QUAL;
+     v = fr & VT_VALMASK;
+ 
+-#if defined CONFIG_TCC_PIC
+     /* we use indirect access via got */
+-    if ((fr & (VT_VALMASK|VT_SYM|VT_LVAL)) == (VT_CONST|VT_SYM|VT_LVAL)
++    if (PIC && (fr & (VT_VALMASK|VT_SYM|VT_LVAL)) == (VT_CONST|VT_SYM|VT_LVAL)
+         && !(sv->sym->type.t & (VT_STATIC|VT_TLS))) {
+         /* use the result register as a temporal register */
+         int tr = r | TREG_MEM;
+@@ -362,7 +362,6 @@ ST_FUNC void load(int r, SValue *sv)
+         /* load from the temporal register */
+         fr = tr | VT_LVAL;
+     }
+-#endif
+ 
+     if (fr & VT_LVAL) {
+         if (v == VT_LLOCAL) {
+@@ -408,8 +407,7 @@ ST_FUNC void load(int r, SValue *sv)
+             oad(0xC081 | REG_VALUE(r) << 8, fc); /* add tpoffs,r */
+             greloc(cur_text_section, sv->sym, ind - 4, R_386_TLS_LE);
+ #endif
+-#if defined CONFIG_TCC_PIC
+-        } else if ((fr & (VT_VALMASK|VT_SYM)) == (VT_CONST|VT_SYM)) {
++        } else if (PIC && (fr & (VT_VALMASK|VT_SYM)) == (VT_CONST|VT_SYM)) {
+             if (sv->sym->type.t & VT_STATIC) {
+                 get_pc_thunk(r, 0);
+                 o(0x808d | REG_VALUE(r) * 0x900); /* lea $xx(r), r */
+@@ -419,7 +417,6 @@ ST_FUNC void load(int r, SValue *sv)
+                 o(0x808b | REG_VALUE(r) * 0x900); /* mov $xx(r), r */
+                 gen_gotpcrel(r, sv->sym, fc);
+             }
+-#endif
+         } else if (v == VT_CONST) {
+             o66();
+             o(0xb8 + r); /* mov $xx, r */
+@@ -484,19 +481,15 @@ ST_FUNC void store(int r, SValue *v)
+     fc = v->c.i;
+     fr = v->r & VT_VALMASK;
+ 
+-#if defined CONFIG_TCC_PIC
+     /* we need to access the variable via got */
+-    if ((v->r & (VT_VALMASK|VT_SYM)) == (VT_CONST|VT_SYM)
++    if (PIC && (v->r & (VT_VALMASK|VT_SYM)) == (VT_CONST|VT_SYM)
+         && !(v->sym->type.t & (VT_STATIC|VT_TLS))) {
+ 	get_pc_thunk(TREG_EBX, 1);
+ 	o(0x9b8b); /* mov xx(%ebx),%ebx */
+ 	gen_gotpcrel(TREG_EBX, v->sym, v->c.i);
+ 	o(opc);
+ 	o(3 + (r << 3));
+-    } else
+-#endif
+-
+-    if (fr == VT_CONST || fr == VT_LOCAL || (v->r & VT_LVAL)) {
++    } else if (fr == VT_CONST || fr == VT_LOCAL || (v->r & VT_LVAL)) {
+         gen_modrm(opc, r, v->r, v->sym, fc);
+     } else if (fr != r) {
+         if (M16)
+@@ -517,7 +510,6 @@ static void gadd_sp(int val)
+     }
+ }
+ 
+-#if defined TCC_TARGET_PE || defined CONFIG_TCC_PIC
+ static void gen_static_call(int v)
+ {
+     Sym *sym;
+@@ -526,7 +518,6 @@ static void gen_static_call(int v)
+     oad(0xe8, -4);
+     greloc(cur_text_section, sym, ind - 4, R_386_PC32);
+ }
+-#endif
+ 
+ /* 'is_jmp' is '1' if it is a jump */
+ static void gcall_or_jmp(int is_jmp)
+@@ -534,14 +525,12 @@ static void gcall_or_jmp(int is_jmp)
+     int r;
+     if ((vtop->r & (VT_VALMASK|VT_LVAL|VT_SYM)) == (VT_CONST|VT_SYM)) {
+         /* constant and relocation case */
+-#if defined CONFIG_TCC_PIC
+-	if (!(vtop->sym->type.t & VT_STATIC)) {
++	if (PIC && !(vtop->sym->type.t & VT_STATIC)) {
+ 	    get_pc_thunk(TREG_EBX, 1);
+             oad(0xe8 + is_jmp, vtop->c.i - 4); /* call/jmp im */
+             greloc(cur_text_section, vtop->sym, ind - 4, R_386_PLT32);
+             return;
+ 	}
+-#endif
+         o66();
+         oad(0xe8 + is_jmp, vtop->c.i - 4); /* call/jmp im */
+         greloc(cur_text_section, vtop->sym, ind - 4, R_386_PC32);
+@@ -817,10 +806,12 @@ ST_FUNC void gfunc_call(int nb_args)
+     vtop--;
+ }
+ 
++/* %ebx is saved with -fPIC, whose GOT accesses load it */
++#define SAVE_EBX (USE_EBX || PIC)
+ #ifdef TCC_TARGET_PE
+-#define FUNC_PROLOG_SIZE (10 + !!USE_EBX)
++#define FUNC_PROLOG_SIZE (10 + SAVE_EBX)
+ #else
+-#define FUNC_PROLOG_SIZE (9 + !!USE_EBX + 3 * M16)
++#define FUNC_PROLOG_SIZE (9 + SAVE_EBX + 3 * M16)
+ #endif
+ 
+ /* generate function prolog of type 't' */
+@@ -947,9 +938,8 @@ ST_FUNC void gfunc_epilog(void)
+     /* align local size to word & save local variables */
+     v = (-loc + 3) & -4;
+ 
+-#if USE_EBX
+-    gen_modrm(0x8b, TREG_EBX, VT_LOCAL, NULL, -(v+4));
+-#endif
++    if (SAVE_EBX)
++        gen_modrm(0x8b, TREG_EBX, VT_LOCAL, NULL, -(v+4));
+ 
+     o66();
+     o(0xc9); /* leave */
+@@ -978,9 +968,8 @@ ST_FUNC void gfunc_epilog(void)
+         o(0x90);  /* adjust to FUNC_PROLOG_SIZE */
+ #endif
+     }
+-#if USE_EBX
+-    o(0x53); /* push ebx */
+-#endif
++    if (SAVE_EBX)
++        o(0x53); /* push ebx */
+     ind = saved_ind;
+ }
+ 
+@@ -1379,18 +1368,18 @@ ST_FUNC void gen_cvt_csti(int t)
+ ST_FUNC void gen_increment_tcov (SValue *sv)
+ {
+    int indir, rel, add1, add2;
+-#if defined CONFIG_TCC_PIC
+-   get_pc_thunk(TREG_EBX, 0);
+-   indir = 0x8300;
+-   rel = R_386_PC32;
+-   add1 = 2;
+-   add2 = 13;
+-#else
+-   indir = 0x0500;
+-   rel = R_386_32;
+-   add1 = 0;
+-   add2 = 4;
+-#endif
++   if (PIC) {
++       get_pc_thunk(TREG_EBX, 0);
++       indir = 0x8300;
++       rel = R_386_PC32;
++       add1 = 2;
++       add2 = 13;
++   } else {
++       indir = 0x0500;
++       rel = R_386_32;
++       add1 = 0;
++       add2 = 4;
++   }
+    o(0x0083 + indir); /* addl $1, xxx(%ebx) */
+    greloc(cur_text_section, sv->sym, ind, rel);
+    gen_le32(add1);
+@@ -1417,14 +1406,10 @@ static void gen_bound_call(int v)
+     Sym *sym;
+ 
+     sym = external_helper_sym(v);
+-#if defined CONFIG_TCC_PIC
+-    get_pc_thunk(TREG_EBX, 1);
++    if (PIC)
++        get_pc_thunk(TREG_EBX, 1);
+     oad(0xe8, -4);
+-    greloc(cur_text_section, sym, ind - 4, R_386_PLT32);
+-#else
+-    oad(0xe8, -4);
+-    greloc(cur_text_section, sym, ind - 4, R_386_PC32);
+-#endif
++    greloc(cur_text_section, sym, ind - 4, PIC ? R_386_PLT32 : R_386_PC32);
+ }
+ 
+ static void gen_bounds_prolog(void)
+@@ -1433,16 +1418,16 @@ static void gen_bounds_prolog(void)
+     func_bound_offset = lbounds_section->data_offset;
+     func_bound_ind = ind;
+     func_bound_add_epilog = 0;
+-#if defined CONFIG_TCC_PIC
+-    oad(0xb8, 0); /* call to pc_thunk function */
+-    oad(0x808d, 0); /* lea lbound section pointer */
+-    oad(0xb8, 0); /* call to pc_thunk function */
+-    oad(0xc381, 0); /* add _GLOBAL_OFFSET_TABLE_ */
+-    oad(0xb8, 0); /* call to function */
+-#else
+-    oad(0xb8, 0); /* lbound section pointer */
+-    oad(0xb8, 0); /* call to function */
+-#endif
++    if (PIC) {
++        oad(0xb8, 0); /* call to pc_thunk function */
++        oad(0x808d, 0); /* lea lbound section pointer */
++        oad(0xb8, 0); /* call to pc_thunk function */
++        oad(0xc381, 0); /* add _GLOBAL_OFFSET_TABLE_ */
++        oad(0xb8, 0); /* call to function */
++    } else {
++        oad(0xb8, 0); /* lbound section pointer */
++        oad(0xb8, 0); /* call to function */
++    }
+ }
+ 
+ static void gen_bounds_epilog(void)
+@@ -1466,30 +1451,30 @@ static void gen_bounds_epilog(void)
+     if (offset_modified) {
+         saved_ind = ind;
+         ind = func_bound_ind;
+-#if defined CONFIG_TCC_PIC
+-	get_pc_thunk(TREG_EAX, 0);
+-	o(0x808d | TREG_EAX * 0x900); /* lea $xx(r), r */
+-	greloc(cur_text_section, sym_data, ind, R_386_PC32);
+-	gen_le32(2);
+-#else
+-        greloc(cur_text_section, sym_data, ind + 1, R_386_32);
+-        ind = ind + 5;
+-#endif
++        if (PIC) {
++            get_pc_thunk(TREG_EAX, 0);
++            o(0x808d | TREG_EAX * 0x900); /* lea $xx(r), r */
++            greloc(cur_text_section, sym_data, ind, R_386_PC32);
++            gen_le32(2);
++        } else {
++            greloc(cur_text_section, sym_data, ind + 1, R_386_32);
++            ind = ind + 5;
++        }
+         gen_bound_call(TOK___bound_local_new);
+         ind = saved_ind;
+     }
+ 
+     /* generate bound check local freeing */
+     o(0x5250); /* save returned value, if any */
+-#if defined CONFIG_TCC_PIC
+-    get_pc_thunk(TREG_EAX, 0);
+-    o(0x808d | TREG_EAX * 0x900); /* lea $xx(r), r */
+-    greloc(cur_text_section, sym_data, ind, R_386_PC32);
+-    gen_le32(2);
+-#else
+-    greloc(cur_text_section, sym_data, ind + 1, R_386_32);
+-    oad(0xb8, 0); /* mov %eax, xxx */
+-#endif
++    if (PIC) {
++        get_pc_thunk(TREG_EAX, 0);
++        o(0x808d | TREG_EAX * 0x900); /* lea $xx(r), r */
++        greloc(cur_text_section, sym_data, ind, R_386_PC32);
++        gen_le32(2);
++    } else {
++        greloc(cur_text_section, sym_data, ind + 1, R_386_32);
++        oad(0xb8, 0); /* mov %eax, xxx */
++    }
+     gen_bound_call(TOK___bound_local_delete);
+     o(0x585a); /* restore returned value, if any */
+ }
+diff --git a/libtcc.c b/libtcc.c
+index 140326c..3aeddbf 100644
+--- a/libtcc.c
++++ b/libtcc.c
+@@ -910,6 +910,12 @@ LIBTCCAPI TCCState *tcc_new(void)
+ #endif
+ #ifdef CONFIG_NEW_DTAGS
+     s->enable_new_dtags = 1;
++#endif
++#if defined CONFIG_TCC_PIC && (defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64)
++    s->pic = 2;
++# ifdef CONFIG_TCC_PIE
++    s->pie = 2;
++# endif
+ #endif
+     s->ppfp = stdout;
+     /* might be used in error() before preprocess_start() */
+@@ -2118,6 +2124,19 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
+             do ++s->verbose; while (*optarg++ == 'v');
+             continue;
+         case TCC_OPTION_f:
++#if (defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64) && !defined TCC_TARGET_PE
++            if (!strcmp(optarg, "pic") || !strcmp(optarg, "PIC")
++                || !strcmp(optarg, "pie") || !strcmp(optarg, "PIE")) {
++                s->pic = optarg[1] == 'I' ? 2 : 1;
++                s->pie = optarg[2] == 'e' || optarg[2] == 'E' ? s->pic : 0;
++                break;
++            }
++            if (!strcmp(optarg, "no-pic") || !strcmp(optarg, "no-PIC")
++                || !strcmp(optarg, "no-pie") || !strcmp(optarg, "no-PIE")) {
++                s->pic = s->pie = 0;
++                break;
++            }
++#endif
+             if (set_flag(s, options_f, optarg) < 0)
+                 goto unsupported_option;
+             break;
+diff --git a/tcc.h b/tcc.h
+index 7179357..930cc72 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -806,6 +806,9 @@ struct TCCState {
+     unsigned char dflag; /* -dX value */
+     unsigned char Pflag; /* -P switch (LINE_MACRO_OUTPUT_FORMAT) */
+ 
++#if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
++    unsigned char pic, pie; /* -fpic (1), -fPIC (2), -fpie (1), -fPIE (2) */
++#endif
+ #ifdef TCC_TARGET_X86_64
+     unsigned char nosse; /* For -mno-sse support. */
+     unsigned char mcmodel_large; /* -mcmodel=large */
+diff --git a/tccpp.c b/tccpp.c
+index 0f0af4c..4dba6e5 100644
+--- a/tccpp.c
++++ b/tccpp.c
+@@ -3751,6 +3751,12 @@ static void tcc_predefs(TCCState *s1, CString *cs, int is_asm)
+     cstr_printf(cs, "#define __TINYC__ 9%.2s\n", &TCC_VERSION[4]);
+     putdefs(cs, target_machine_defs);
+     putdefs(cs, target_os_defs);
++#if (defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64) && !defined TCC_TARGET_PE
++    if (s1->pic)
++        cstr_printf(cs, "#define __PIC__ %d\n#define __pic__ %d\n", s1->pic, s1->pic);
++    if (s1->pie)
++        cstr_printf(cs, "#define __PIE__ %d\n#define __pie__ %d\n", s1->pie, s1->pie);
++#endif
+     if (!s1->std_strict) {
+         /* as gcc without -std=cNN */
+ #ifndef TCC_TARGET_PE
+diff --git a/tests/tests2/250_i386_pic.c b/tests/tests2/250_i386_pic.c
+new file mode 100644
+index 0000000..8d62335
+--- /dev/null
++++ b/tests/tests2/250_i386_pic.c
+@@ -0,0 +1,87 @@
++#ifdef READER
++/* how the code of an i386 -fPIC object reaches each symbol */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <elf.h>
++
++int main(int argc, char **argv)
++{
++    static const char *names[] = {
++        "gi", "si", "hi", "add", "mul", "printf", NULL };
++    static const char *kinds[] = {
++        "absolute", "pc-relative", "got", "plt", "gotoff" };
++    FILE *f = fopen(argv[1], "rb");
++    Elf32_Ehdr *eh;
++    Elf32_Shdr *sh;
++    Elf32_Sym *sym = 0;
++    char *buf, *shstr, *str = 0;
++    long size;
++    int i, j, k, n, nsym = 0;
++
++    fseek(f, 0, SEEK_END), size = ftell(f), rewind(f);
++    buf = malloc(size), fread(buf, 1, size, f), fclose(f);
++    eh = (Elf32_Ehdr *)buf;
++    sh = (Elf32_Shdr *)(buf + eh->e_shoff);
++    shstr = buf + sh[eh->e_shstrndx].sh_offset;
++    for (i = 0; i < eh->e_shnum; i++)
++        if (sh[i].sh_type == SHT_SYMTAB) {
++            sym = (Elf32_Sym *)(buf + sh[i].sh_offset);
++            nsym = sh[i].sh_size / sizeof *sym;
++            str = buf + sh[sh[i].sh_link].sh_offset;
++        }
++    for (n = 0; names[n]; n++) {
++        int seen[5] = { 0 };
++        for (i = 0; i < eh->e_shnum; i++) {
++            Elf32_Rel *r = (Elf32_Rel *)(buf + sh[i].sh_offset);
++            if (sh[i].sh_type != SHT_REL
++                || strcmp(shstr + sh[sh[i].sh_info].sh_name, ".text"))
++                continue;
++            for (j = 0; j < sh[i].sh_size / sizeof *r; j++) {
++                if (strcmp(str + sym[ELF32_R_SYM(r[j].r_info)].st_name, names[n]))
++                    continue;
++                switch (ELF32_R_TYPE(r[j].r_info)) {
++                case R_386_32: seen[0] = 1; break;
++                case R_386_PC32: seen[1] = 1; break;
++                case R_386_GOT32: case R_386_GOT32X: seen[2] = 1; break;
++                case R_386_PLT32: seen[3] = 1; break;
++                case R_386_GOTOFF: seen[4] = 1; break;
++                }
++            }
++        }
++        printf("%s:", names[n]);
++        for (k = 0; k < 5; k++)
++            if (seen[k])
++                printf(" %s", kinds[k]);
++        printf("\n");
++    }
++    return 0;
++}
++#else
++#include <stdio.h>
++
++int gi = 5;
++static int si = 7;
++__attribute__((visibility("hidden"))) int hi = 9;
++double gd = 1.25;
++long long gll = 0x123456789LL;
++struct S { int a[5]; } gs = { { 1, 2, 3, 4, 5 } };
++static const char *str = "hello";
++
++int add(int a, int b) { return a + b; }
++static int mul(int a, int b) { return a * b; }
++int (*fp)(int, int) = add;
++
++int main(void)
++{
++    struct S t = gs;
++    int (*f)(int, int) = mul;
++
++    gi += si + hi;
++    gll <<= 3;
++    gd = gd * 2 + gi;
++    printf("%d %d %d %lld %g %s %d\n", gi, fp(2, 3), f(4, 5), gll, gd, str, t.a[4]);
++    printf("%d %d\n", add(si, hi), mul(gi, 2));
++    return 0;
++}
++#endif
+diff --git a/tests/tests2/250_i386_pic.expect b/tests/tests2/250_i386_pic.expect
+new file mode 100644
+index 0000000..85ac08c
+--- /dev/null
++++ b/tests/tests2/250_i386_pic.expect
+@@ -0,0 +1,8 @@
++gi: got
++si: pc-relative
++hi: got
++add: plt
++mul: pc-relative
++printf: plt
++21 5 20 39093746760 23.5 hello 5
++16 42
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 7cc86ee..c1035b5 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -17,6 +17,7 @@ ifeq (,$(filter i386,$(ARCH)))
+  SKIP += 183_i386_addend_wrap.test 185_i386_asm_regvar_pair.test
+  SKIP += 186_i386_regparm_stdcall.test 187_i386_regparm_ptr_call.test
+  SKIP += 229_i386_regparm.test 230_i386_mregparm.test 231_i386_mrtd.test 232_i386_asm.test 233_i386_code16.test 235_i386_code16gcc.test
++ SKIP += 250_i386_pic.test
+ endif
+ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 159_x86_64_asm.test # x86_64 asm
+@@ -184,6 +185,9 @@ GEN-ALWAYS =
+     $(TCC) -c $1 -o $*.o -MD -MF $*.d -Wp,-MT,obj/$*.o -MT $*.o && \
+     sed -n 1p $*.d && rm -f $*.d )
+ 
++250_i386_pic.test: T1 = ( \
++    $(TCC) -fPIC -c $1 -o $*.o && $(TCC) -DREADER $1 -o $*-r.exe && \
++    ./$*-r.exe $*.o && $(TCC) $*.o -o $*.exe && ./$*.exe && rm -f $*.o $*-r.exe )
+ 249_x86_64_mcmodel_large.test: T1 = ( \
+     $(TCC) -mcmodel=large -c $1 -o $*.o && $(TCC) -DREADER -run $1 $*.o && \
+     $(TCC) $*.o -o $*.exe && ./$*.exe && rm -f $*.o )

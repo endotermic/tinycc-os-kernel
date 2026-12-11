@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 12:28:38 +0200
+Subject: [PATCH] x86-asm: $0xffffff80 as an 8-bit immediate of a 32-bit
+ operation
+
+As GNU as: an unsigned immediate that is a sign-extended byte in the
+size of the operation (0xffffff80 in 32 bits, 0xff80 in 16 bits) takes
+the short form, as add $-128 does.
+---
+ i386-asm.c                         | 17 ++++++++++++++++-
+ tests/tests2/159_x86_64_asm.c      |  7 ++++++-
+ tests/tests2/159_x86_64_asm.expect |  5 +++++
+ tests/tests2/232_i386_asm.c        |  9 ++++++++-
+ tests/tests2/232_i386_asm.expect   |  7 +++++++
+ 5 files changed, 42 insertions(+), 3 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 1b50b07..6e743fa 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -850,7 +850,7 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+ {
+     const ASMInstr *pa;
+     int i, modrm_index, modreg_index, reg, v, op1, seg_prefix, pc, p;
+-    int nb_ops, s, j;
++    int nb_ops, s, j, k;
+     Operand ops[MAX_OPERANDS], *pop;
+     int op_type[MAX_OPERANDS]; /* decoded op type */
+     int alltypes;   /* OR of all operand types */
+@@ -1043,6 +1043,21 @@ again:
+             if (op1 & OPT_EA)
+                 v |= OP_EA;
+ 	    op_type[i] = v;
++            /* as GNU as, $0xffffff80 is an 8-bit immediate of a 32-bit
++               operation, $0xff80 one of a 16-bit operation */
++            if (v == OP_IM8S && (ops[j].type & OP_IM32) && !ops[j].e.sym
++                && (uint32_t)ops[j].e.v == ops[j].e.v) {
++                k = s;
++                if (opcode == TOK_ASM_push)
++                    k = CODE64 ? 3 : CODE16 && !CODE16GCC ? 1 : 2;
++                else if (opcode == TOK_ASM_pushw || opcode == TOK_ASM_pushl)
++                    k = opcode == TOK_ASM_pushw ? 1 : 2;
++                else if (k == NBWLX - 1 && (ops[nb_ops - 1].type & OP_REG))
++                    k = reg_to_size[ops[nb_ops - 1].type & OP_REG];
++                if (k == 1 ? (int16_t)ops[j].e.v == (int8_t)ops[j].e.v
++                    : k == 2 && (int32_t)ops[j].e.v == (int8_t)ops[j].e.v)
++                    ops[j].type |= OP_IM8S;
++            }
+             if ((ops[j].type & v) == 0)
+                 goto next;
+ 	    alltypes |= ops[j].type;
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index a65aeb5..f8d7aec 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -152,7 +152,12 @@
+     I(rcp1, "rcpss %xmm1,%xmm2") \
+     I(movq1, "movq %xmm1,%xmm2") \
+     I(movq2, "movq %xmm9,(%rax)") \
+-    I(movq3, "movq (%rax),%xmm9")
++    I(movq3, "movq (%rax),%xmm9") \
++    I(imm8a, "add $0xffffff80,%edx") \
++    I(imm8b, "and $0xffffffff,%eax") \
++    I(imm8c, "addl $0xffffff80,(%rax)") \
++    I(imm8d, "add $0xff80,%ax") \
++    I(imm8e, "imul $0xffffff80,%eax,%ecx")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 66a2358..6b3b0c7 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -143,3 +143,8 @@ rcpss %xmm1,%xmm2: f3 0f 53 d1
+ movq %xmm1,%xmm2: f3 0f 7e d1
+ movq %xmm9,(%rax): 66 44 0f d6 08
+ movq (%rax),%xmm9: f3 44 0f 7e 08
++add $0xffffff80,%edx: 83 c2 80
++and $0xffffffff,%eax: 83 e0 ff
++addl $0xffffff80,(%rax): 83 00 80
++add $0xff80,%ax: 66 83 c0 80
++imul $0xffffff80,%eax,%ecx: 6b c8 80
+diff --git a/tests/tests2/232_i386_asm.c b/tests/tests2/232_i386_asm.c
+index a2016ea..22e5aa6 100644
+--- a/tests/tests2/232_i386_asm.c
++++ b/tests/tests2/232_i386_asm.c
+@@ -95,7 +95,14 @@
+     I(rcp1, "rcpss 4(%eax),%xmm2") \
+     I(movq1, "movq %xmm1,%xmm2") \
+     I(movq2, "movq %xmm1,(%eax)") \
+-    I(movq3, "movq (%eax),%xmm1")
++    I(movq3, "movq (%eax),%xmm1") \
++    I(imm8a, "add $0xffffff80,%edx") \
++    I(imm8b, "and $0xffffffff,%eax") \
++    I(imm8c, "addl $0xffffff80,(%eax)") \
++    I(imm8d, "add $0xff80,%ax") \
++    I(imm8e, "imul $0xffffff80,%eax,%ecx") \
++    I(imm8f, "push $0xffffff80") \
++    I(imm8g, "pushw $0xff80")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/232_i386_asm.expect b/tests/tests2/232_i386_asm.expect
+index 1de8008..b1bb88c 100644
+--- a/tests/tests2/232_i386_asm.expect
++++ b/tests/tests2/232_i386_asm.expect
+@@ -92,3 +92,10 @@ rcpss 4(%eax),%xmm2: f3 0f 53 50 04
+ movq %xmm1,%xmm2: f3 0f 7e d1
+ movq %xmm1,(%eax): 66 0f d6 08
+ movq (%eax),%xmm1: f3 0f 7e 08
++add $0xffffff80,%edx: 83 c2 80
++and $0xffffffff,%eax: 83 e0 ff
++addl $0xffffff80,(%eax): 83 00 80
++add $0xff80,%ax: 66 83 c0 80
++imul $0xffffff80,%eax,%ecx: 6b c8 80
++push $0xffffff80: 6a 80
++pushw $0xff80: 66 6a 80

@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 17:24:26 +0200
+Subject: [PATCH] x86_64-asm: %xmm8 to %xmm15
+
+Tokens of their own, as %spl..%dil: the register classes have eight
+registers each.  asm_rex() gives them REX.R or REX.B.
+---
+ i386-asm.c                         | 3 +++
+ i386-tok.h                         | 8 ++++++++
+ tests/tests2/159_x86_64_asm.c      | 9 ++++++++-
+ tests/tests2/159_x86_64_asm.expect | 7 +++++++
+ 4 files changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index a7bf95a..e0c7bc9 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -406,6 +406,9 @@ static void parse_operand(TCCState *s1, Operand *op)
+ 	} else if (tok >= TOK_ASM_spl && tok <= TOK_ASM_dil) {
+ 	    op->type = OP_REG8 | OP_REG8_LOW;
+ 	    op->reg = 4 + tok - TOK_ASM_spl;
++        } else if (tok >= TOK_ASM_xmm8 && tok <= TOK_ASM_xmm15) {
++            op->type = OP_SSE;
++            op->reg = 8 + tok - TOK_ASM_xmm8;
+         } else if ((op->reg = asm_parse_numeric_reg(tok, &op->type)) >= 0) {
+ 	    ;
+ #endif
+diff --git a/i386-tok.h b/i386-tok.h
+index fad9a99..0c419ba 100644
+--- a/i386-tok.h
++++ b/i386-tok.h
+@@ -176,6 +176,14 @@
+  DEF_ASM(bpl)
+  DEF_ASM(sil)
+  DEF_ASM(dil)
++ DEF_ASM(xmm8)
++ DEF_ASM(xmm9)
++ DEF_ASM(xmm10)
++ DEF_ASM(xmm11)
++ DEF_ASM(xmm12)
++ DEF_ASM(xmm13)
++ DEF_ASM(xmm14)
++ DEF_ASM(xmm15)
+ #endif
+  /* generic two operands */
+  DEF_BWLX(mov)
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 46b0fd7..8fd70d6 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -82,7 +82,14 @@
+     I(ud1b, "ud1 %eax,%ebx") \
+     I(ud1c, "ud1l %eax,%ebx") \
+     I(ud1d, "ud1q (%rax),%rcx") \
+-    I(ud1e, "ud1w %ax,%bx")
++    I(ud1e, "ud1w %ax,%bx") \
++    I(xmm8a, "movaps %xmm1,%xmm8") \
++    I(xmm8b, "movaps %xmm12,%xmm3") \
++    I(xmm8c, "movups %xmm9,(%r8)") \
++    I(xmm8d, "paddd %xmm8,%xmm0") \
++    I(xmm8e, "paddd 16(%rax),%xmm15") \
++    I(xmm8f, "movq %xmm10,%rax") \
++    I(xmm8g, "movd %ecx,%xmm11")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index d1d2742..b3591e6 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -72,3 +72,10 @@ ud1 %eax,%ebx: 0f b9 d8
+ ud1l %eax,%ebx: 0f b9 d8
+ ud1q (%rax),%rcx: 48 0f b9 08
+ ud1w %ax,%bx: 66 0f b9 d8
++movaps %xmm1,%xmm8: 44 0f 28 c1
++movaps %xmm12,%xmm3: 41 0f 28 dc
++movups %xmm9,(%r8): 45 0f 11 08
++paddd %xmm8,%xmm0: 66 41 0f fe c0
++paddd 16(%rax),%xmm15: 66 44 0f fe 78 10
++movq %xmm10,%rax: 66 4c 0f 7e d0
++movd %ecx,%xmm11: 66 44 0f 6e d9

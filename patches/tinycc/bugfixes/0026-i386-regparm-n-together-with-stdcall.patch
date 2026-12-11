@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 13:41:38 +0200
+Subject: [PATCH] i386: regparm(n) together with stdcall
+
+    int __attribute__((regparm(3), stdcall)) f(int, int, int, int);
+
+passes three arguments in registers and has the callee pop the
+fourth, as with gcc.  tcc kept only the attribute it saw last: with
+stdcall last, all arguments went on the stack.  A new bit records
+stdcall next to regparm.
+---
+ i386-gen.c                                   |  6 +++--
+ tcc.h                                        |  3 ++-
+ tccgen.c                                     | 15 +++++++++----
+ tests/tests2/186_i386_regparm_stdcall.c      | 23 ++++++++++++++++++++
+ tests/tests2/186_i386_regparm_stdcall.expect |  1 +
+ tests/tests2/Makefile                        |  1 +
+ 6 files changed, 42 insertions(+), 7 deletions(-)
+ create mode 100644 tests/tests2/186_i386_regparm_stdcall.c
+ create mode 100644 tests/tests2/186_i386_regparm_stdcall.expect
+
+diff --git a/i386-gen.c b/i386-gen.c
+index 018165b..cc17728 100644
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -640,7 +640,8 @@ ST_FUNC void gfunc_call(int nb_args)
+ 
+     gcall_or_jmp(0);
+ 
+-    if (args_size && func_call != FUNC_STDCALL && func_call != FUNC_THISCALL && func_call != FUNC_FASTCALLW)
++    if (args_size && func_call != FUNC_STDCALL && func_call != FUNC_THISCALL && func_call != FUNC_FASTCALLW
++        && !func_sym->f.func_stdcall)
+         gadd_sp(args_size);
+     vtop--;
+ }
+@@ -724,7 +725,8 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
+     }
+     func_ret_sub = 0;
+     /* pascal type call or fastcall ? */
+-    if (func_call == FUNC_STDCALL || func_call == FUNC_FASTCALLW || func_call == FUNC_THISCALL)
++    if (func_call == FUNC_STDCALL || func_call == FUNC_FASTCALLW || func_call == FUNC_THISCALL
++        || func_type->ref->f.func_stdcall)
+         func_ret_sub = addr - 8;
+ #if !defined(TCC_TARGET_PE) && !TARGETOS_FreeBSD || TARGETOS_OpenBSD
+     else if (func_vc)
+diff --git a/tcc.h b/tcc.h
+index ef4144e..760eb81 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -520,7 +520,8 @@ struct FuncAttr {
+     func_dtor   : 1, /* attribute((destructor)) */
+     func_args   : 8, /* PE __stdcall args */
+     func_alwinl : 1, /* always_inline */
+-    xxxx        : 15;
++    func_stdcall : 1, /* regparm(n) with stdcall: the callee pops */
++    xxxx        : 14;
+ };
+ 
+ /* symbol management */
+diff --git a/tccgen.c b/tccgen.c
+index 7aecf8a..6756acd 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -1198,7 +1198,7 @@ static void merge_symattr(struct SymAttr *sa, struct SymAttr *sa1)
+ static void merge_funcattr(struct FuncAttr *fa, struct FuncAttr *fa1)
+ {
+     if (fa1->func_call && !fa->func_call)
+-      fa->func_call = fa1->func_call;
++      fa->func_call = fa1->func_call, fa->func_stdcall = fa1->func_stdcall;
+     if (fa1->func_type && !fa->func_type)
+       fa->func_type = fa1->func_type;
+     if (fa1->func_args && !fa->func_args)
+@@ -2837,7 +2837,8 @@ static int is_compatible_func(CType *type1, CType *type2)
+ 
+     s1 = type1->ref;
+     s2 = type2->ref;
+-    if (s1->f.func_call != s2->f.func_call)
++    if (s1->f.func_call != s2->f.func_call
++        || s1->f.func_stdcall != s2->f.func_stdcall)
+         return 0;
+     if (s1->f.func_type != s2->f.func_type
+         && s1->f.func_type != FUNC_OLD
+@@ -4132,7 +4133,10 @@ redo:
+         case TOK_STDCALL1:
+         case TOK_STDCALL2:
+         case TOK_STDCALL3:
+-            ad->f.func_call = FUNC_STDCALL;
++            if (ad->f.func_call >= FUNC_FASTCALL1 && ad->f.func_call <= FUNC_FASTCALL3)
++                ad->f.func_stdcall = 1;
++            else
++                ad->f.func_call = FUNC_STDCALL;
+             break;
+ #ifdef TCC_TARGET_I386
+         case TOK_REGPARM1:
+@@ -4143,8 +4147,11 @@ redo:
+                 n = 3;
+             else if (n < 0)
+                 n = 0;
+-            if (n > 0)
++            if (n > 0) {
++                if (ad->f.func_call == FUNC_STDCALL)
++                    ad->f.func_stdcall = 1;
+                 ad->f.func_call = FUNC_FASTCALL1 + n - 1;
++            }
+             skip(')');
+             break;
+         case TOK_FASTCALL1:
+diff --git a/tests/tests2/186_i386_regparm_stdcall.c b/tests/tests2/186_i386_regparm_stdcall.c
+new file mode 100644
+index 0000000..76f5e30
+--- /dev/null
++++ b/tests/tests2/186_i386_regparm_stdcall.c
+@@ -0,0 +1,23 @@
++#include <stdio.h>
++
++/* regparm(n) with stdcall, in either order: n arguments in registers,
++   the callee pops the others (the asm callees check both) */
++int __attribute__((regparm(3), stdcall)) f(int a, int b, int c, int d);
++int __attribute__((stdcall, regparm(2))) g(int a, int b, int c);
++__asm__(".text\n"
++        "f: lea (%eax,%edx),%eax\n add %ecx,%eax\n add 4(%esp),%eax\n ret $4\n"
++        "g: lea (%eax,%edx),%eax\n add 4(%esp),%eax\n ret $4\n");
++
++int __attribute__((regparm(3), stdcall)) h(int a, int b, int c, int d, int e)
++{
++    return a + b + c + d * e;
++}
++
++int main(void)
++{
++    int i, s = 0, t = 0, u = 0;
++    for (i = 0; i < 3; i++)
++        s += f(1, 2, 3, 4), t += g(1, 2, 3), u += h(1, 2, 3, 4, 5);
++    printf("%d %d %d\n", s, t, u);
++    return 0;
++}
+diff --git a/tests/tests2/186_i386_regparm_stdcall.expect b/tests/tests2/186_i386_regparm_stdcall.expect
+new file mode 100644
+index 0000000..5ba3c76
+--- /dev/null
++++ b/tests/tests2/186_i386_regparm_stdcall.expect
+@@ -0,0 +1 @@
++30 18 78
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 24a0b87..c475594 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -15,6 +15,7 @@ endif
+ ifeq (,$(filter i386,$(ARCH)))
+  SKIP += 98_al_ax_extend.test 99_fastcall.test
+  SKIP += 183_i386_addend_wrap.test 185_i386_asm_regvar_pair.test
++ SKIP += 186_i386_regparm_stdcall.test
+ endif
+ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 159_x86_64_asm.test # x86_64 asm

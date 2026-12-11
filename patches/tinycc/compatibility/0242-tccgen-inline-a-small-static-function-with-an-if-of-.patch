@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 11:49:00 +0200
+Subject: [PATCH] tccgen: inline a small static function with an if of constant
+ condition
+
+    static int is_mixed(void)
+    {
+        if (!IS_ENABLED(CONFIG_MIXED))
+            return 0;
+        return mixed_mode;
+    }
+    ... if (is_mixed()) mixed_call(); ...
+
+referenced mixed_call, which exists only with CONFIG_MIXED: gcc
+inlines such a helper of the configuration, so a test of its result
+folds.  inline_call() does that too for a static function of at most
+192 token words whose body has an if with a condition of no names
+(numbers and operators only, after the preprocessor).
+---
+ tcc.h                                   |  1 +
+ tccgen.c                                | 20 ++++++++++++-----
+ tests/tests2/305_inline_const_if.c      | 30 +++++++++++++++++++++++++
+ tests/tests2/305_inline_const_if.expect |  1 +
+ 4 files changed, 47 insertions(+), 5 deletions(-)
+ create mode 100644 tests/tests2/305_inline_const_if.c
+ create mode 100644 tests/tests2/305_inline_const_if.expect
+
+diff --git a/tcc.h b/tcc.h
+index 118efca..c3ca672 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -704,6 +704,7 @@ typedef struct InlineFunc {
+     char busy; /* being compiled or inlined */
+     signed char inl; /* inline_call(): 1 yes, -1 no, 0 not known yet */
+     unsigned cond; /* bit i: the body tests parameter i (inline_call()) */
++    char kcond; /* the body has an if of constant condition */
+     char filename[1];
+ } InlineFunc;
+ 
+diff --git a/tccgen.c b/tccgen.c
+index 47eafc1..cfec5e0 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -8604,13 +8604,14 @@ static int inline_call(int nb_args)
+             if ((vtop[-i].r & (VT_VALMASK | VT_LVAL)) == VT_CONST)
+                 cst |= 1u << (np - 1 - i);
+         }
+-        if (!cst)
++        if (!cst && fn->func_str->len > 192)
+             return 0;
+     }
+     if (!fn->inl) {
+         /* the parameters the body tests (bit i: in a condition, next to
+            ! ? && || == or !=); a static local in it: not inlined */
+         int prev = 0, prev2 = 0, cond = 0, clevel = 0, plevel = 0, v;
++        int kc = 0, kn = 0;
+         ts = *fn->func_str;
+         unget_tok(0);
+         begin_macro(&ts, 0);
+@@ -8618,11 +8619,17 @@ static int inline_call(int nb_args)
+             if (tok == TOK_STATIC)
+                 fn->inl = -1;
+             plevel += (tok == '(') - (tok == ')');
+-            if (cond && plevel < clevel)
+-                cond = 0;
++            if (cond && plevel < clevel) {
++                /* the condition of an if without names: constant */
++                if (kc && kn)
++                    fn->kcond = 1;
++                cond = kc = 0;
++            } else if (kc)
++                kc = tok < TOK_IDENT && tok != TOK_STR && tok != TOK_LSTR,
++                kn++;
+             if (tok == '(' && (prev == TOK_IF || prev == TOK_WHILE
+                                || prev == TOK_SWITCH || prev == TOK_FOR))
+-                cond = 1, clevel = plevel;
++                cond = 1, clevel = plevel, kc = prev == TOK_IF, kn = 0;
+             v = 0;
+             if (tok >= TOK_UIDENT && prev != '.' && prev != TOK_ARROW
+                 && (cond || prev == '!' || prev == TOK_LAND || prev == TOK_LOR
+@@ -8640,7 +8647,10 @@ static int inline_call(int nb_args)
+         end_macro();
+         next();
+     }
+-    if (fn->inl < 0 || (!fs->f.func_alwinl && !(cst & fn->cond)))
++    /* or a small one with an if of constant condition (a helper of a
++       configuration: what it guards may not exist in this one) */
++    if (fn->inl < 0 || (!fs->f.func_alwinl && !(cst & fn->cond)
++                        && !(fn->kcond && fn->func_str->len <= 192)))
+         return 0;
+ 
+     /* no value in a register across the body, as across a call */
+diff --git a/tests/tests2/305_inline_const_if.c b/tests/tests2/305_inline_const_if.c
+new file mode 100644
+index 0000000..6b5831c
+--- /dev/null
++++ b/tests/tests2/305_inline_const_if.c
+@@ -0,0 +1,30 @@
++/* a small static function with an if of constant condition (a helper
++   of the configuration) is compiled in place, as gcc does: what its
++   result guards goes when it is constant */
++#include <stdio.h>
++
++#define IS_ENABLED_MIXED 0
++extern int undefined_fn(void);
++int n = 2;
++
++static int is_mixed(void)
++{
++    if (!IS_ENABLED_MIXED)
++        return 0;
++    return n > 1;
++}
++
++static int big(void)
++{
++    if (IS_ENABLED_MIXED)
++        return n;
++    return 7;
++}
++
++int main(void)
++{
++    if (is_mixed())
++        undefined_fn();
++    printf("%d %d\n", is_mixed(), big());
++    return 0;
++}
+diff --git a/tests/tests2/305_inline_const_if.expect b/tests/tests2/305_inline_const_if.expect
+new file mode 100644
+index 0000000..fd3e434
+--- /dev/null
++++ b/tests/tests2/305_inline_const_if.expect
+@@ -0,0 +1 @@
++0 7

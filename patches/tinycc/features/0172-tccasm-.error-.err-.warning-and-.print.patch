@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 17:32:22 +0200
+Subject: [PATCH] tccasm: .error, .err, .warning and .print
+
+As GNU as, with its messages when no string is given.
+---
+ tccasm.c                                 | 24 ++++++++++++++++++++++++
+ tcctok.h                                 |  4 ++++
+ tests/tests2/259_asm_macro_errors.c      | 12 ++++++++++++
+ tests/tests2/259_asm_macro_errors.expect | 15 +++++++++++++++
+ 4 files changed, 55 insertions(+)
+
+diff --git a/tccasm.c b/tccasm.c
+index a27f447..a5cf171 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -983,6 +983,30 @@ static void asm_parse_directive(TCCState *s1, int global)
+         asm_if_depth--;
+         next();
+         break;
++    case TOK_ASMDIR_err:
++        tcc_error(".err encountered");
++    case TOK_ASMDIR_error:
++    case TOK_ASMDIR_warning:
++    case TOK_ASMDIR_print:
++        tok1 = tok;
++        next();
++        if (tok == TOK_STR) {
++            const char *msg = tokc.str.data;
++            if (tok1 == TOK_ASMDIR_error)
++                tcc_error("%s", msg);
++            else if (tok1 == TOK_ASMDIR_warning)
++                tcc_warning("%s", msg);
++            else
++                printf("%s\n", msg);
++            next();
++        } else if (tok1 != TOK_ASMDIR_print) {
++            const char *dir = get_tok_str(tok1, NULL);
++            if (tok1 == TOK_ASMDIR_error)
++                tcc_error("%s directive invoked in source file", dir);
++            tcc_warning("%s directive invoked in source file", dir);
++        } else
++            expect("string");
++        break;
+     case TOK_ASMDIR_org:
+         {
+ 	    ExprValue e;
+diff --git a/tcctok.h b/tcctok.h
+index beb4519..c09f0e6 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -457,6 +457,10 @@
+  DEF_ASMDIR(elseif)
+  DEF_ASMDIR(else)
+  DEF_ASMDIR(endif)
++ DEF_ASMDIR(error)
++ DEF_ASMDIR(err)
++ DEF_ASMDIR(warning)
++ DEF_ASMDIR(print)
+  DEF_ASMDIR(org)
+  DEF_ASMDIR(quad)
+  DEF_ASMDIR(octa)
+diff --git a/tests/tests2/259_asm_macro_errors.c b/tests/tests2/259_asm_macro_errors.c
+index 6d0e141..c71a18d 100644
+--- a/tests/tests2/259_asm_macro_errors.c
++++ b/tests/tests2/259_asm_macro_errors.c
+@@ -15,4 +15,16 @@ __asm__(".if 0\n.byte 1");
+ #elif defined test_if_symbol
+ __asm__(".if undefined_sym\n.endif");
+ 
++#elif defined test_error
++__asm__(".if 1\n.error \"a message\"\n.endif");
++
++#elif defined test_error_bare
++__asm__(".error");
++
++#elif defined test_err
++__asm__(".if 0\n.err\n.else\n.err\n.endif");
++
++#elif defined test_warning
++__asm__(".print \"printed\"\n.warning \"a warning\"\n.warning\n.error \"done\"");
++
+ #endif
+diff --git a/tests/tests2/259_asm_macro_errors.expect b/tests/tests2/259_asm_macro_errors.expect
+index 11026b7..a16c1c5 100644
+--- a/tests/tests2/259_asm_macro_errors.expect
++++ b/tests/tests2/259_asm_macro_errors.expect
+@@ -12,3 +12,18 @@
+ 
+ [test_if_symbol]
+ 259_asm_macro_errors.c:15: error: constant expected
++
++[test_error]
++259_asm_macro_errors.c:19: error: a message
++
++[test_error_bare]
++259_asm_macro_errors.c:21: error: .error directive invoked in source file
++
++[test_err]
++259_asm_macro_errors.c:25: error: .err encountered
++
++[test_warning]
++printed
++259_asm_macro_errors.c:28: warning: a warning
++259_asm_macro_errors.c:27: warning: .warning directive invoked in source file
++259_asm_macro_errors.c:28: error: done

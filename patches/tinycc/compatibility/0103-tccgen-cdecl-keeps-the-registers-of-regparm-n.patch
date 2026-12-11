@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 18:00:55 +0200
+Subject: [PATCH] tccgen: cdecl keeps the registers of regparm(n)
+
+    __attribute__((regparm(3), cdecl))
+
+As with gcc, cdecl says only that the caller pops the stack arguments.
+tcc reset the calling convention and passed all on the stack.
+---
+ tccgen.c                             | 5 ++++-
+ tests/tests2/229_i386_regparm.c      | 2 ++
+ tests/tests2/229_i386_regparm.expect | 1 +
+ 3 files changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/tccgen.c b/tccgen.c
+index dd6c984..9e3c88c 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -4232,7 +4232,10 @@ redo:
+         case TOK_CDECL1:
+         case TOK_CDECL2:
+         case TOK_CDECL3:
+-            ad->f.func_call = FUNC_CDECL;
++            /* the caller pops, the registers of regparm(n) stay */
++            if (ad->f.func_call < FUNC_FASTCALL1 || ad->f.func_call > FUNC_FASTCALL3)
++                ad->f.func_call = FUNC_CDECL;
++            ad->f.func_stdcall = 0;
+             break;
+         case TOK_STDCALL1:
+         case TOK_STDCALL2:
+diff --git a/tests/tests2/229_i386_regparm.c b/tests/tests2/229_i386_regparm.c
+index 0e60fcf..bcdaa53 100644
+--- a/tests/tests2/229_i386_regparm.c
++++ b/tests/tests2/229_i386_regparm.c
+@@ -30,6 +30,7 @@ void RP pb(long long, int) __asm__("rec");
+ void __attribute__((regparm(2))) pc(int, long long, int) __asm__("rec");
+ void RP pd(struct S2, int) __asm__("rec");
+ void RP pg(int, struct S3, int) __asm__("rec");
++void __attribute__((regparm(2), cdecl)) ph(int, int, int) __asm__("rec");
+ /* variadic: all on the stack, also with stdcall */
+ void RP pf(int, ...) __asm__("rec");
+ void RP __attribute__((stdcall)) pf2(int, ...) __asm__("rec");
+@@ -141,6 +142,7 @@ int main(void)
+     CALL(pc(1, 0x200000003LL, 4), 1, 3);
+     CALL(pd(s2, 3), 3, 0);
+     CALL(pg(7, s3, 8), 1, 4);
++    CALL(ph(1, 2, 3), 2, 1);
+     CALL(pf(1, 2, 3), 0, 3);
+     CALL(pf2(4, 5), 0, 2);
+     printf("%d %d %d %d %d %d %d\n", call_ta(), call_tb(), call_tc(),
+diff --git a/tests/tests2/229_i386_regparm.expect b/tests/tests2/229_i386_regparm.expect
+index 86467da..1d9df32 100644
+--- a/tests/tests2/229_i386_regparm.expect
++++ b/tests/tests2/229_i386_regparm.expect
+@@ -3,6 +3,7 @@ pb(0x100000002LL, 3): 2 1 3 |
+ pc(1, 0x200000003LL, 4): 1 | 3 2 4
+ pd(s2, 3): 1 2 3 |
+ pg(7, s3, 8): 7 | 1 2 3 8
++ph(1, 2, 3): 1 2 | 3
+ pf(1, 2, 3): | 1 2 3
+ pf2(4, 5): | 4 5
+ 123 123 1234 123 71238 123 45

@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 13:42:34 +0200
+Subject: [PATCH] x86_64-asm: cltq, cdqe, cqo and jmpq
+
+    cltq
+    jmpq *%rax
+
+were unknown opcodes, in 64-bit code of both x86 compilers; GNU as
+has them (cltq and cdqe are 48 98, cqo is cqto).  jmpq is indirect
+only, like GNU as's, and has no REX.W prefix, like callq.
+---
+ i386-asm.c                             | 2 +-
+ i386-asm.h                             | 4 ++++
+ tests/tests2/237_x86_code_modes.c      | 7 ++++++-
+ tests/tests2/237_x86_code_modes.expect | 5 +++++
+ 4 files changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 73c04d7..b576307 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1599,7 +1599,7 @@ again:
+ 	      && opcode != TOK_ASM_pushq && opcode != TOK_ASM_popw
+ 	      && opcode != TOK_ASM_popl && opcode != TOK_ASM_popq
+ 	      && opcode != TOK_ASM_call && opcode != TOK_ASM_jmp
+-	      && opcode != TOK_ASM_callq))
++	      && opcode != TOK_ASM_callq && opcode != TOK_ASM_jmpq))
+ 	    && !default64)
+             rex64 = 1;
+         /* lar, lsl, mov to/from a segment register: as GNU as, no REX.W */
+diff --git a/i386-asm.h b/i386-asm.h
+index 18e339a..e74e390 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -36,7 +36,10 @@
+      DEF_ASM_OP0(cwtl, 0x98)
+      DEF_ASM_OP0(cwtd, 0x6699)
+      DEF_ASM_OP0(cltd, 0x99)
++     DEF_ASM_OP0L(cltq, 0x4898, 0, OPC_ONLY64)
++     DEF_ASM_OP0L(cdqe, 0x4898, 0, OPC_ONLY64)
+      DEF_ASM_OP0L(cqto, 0x4899, 0, OPC_ONLY64)
++     DEF_ASM_OP0L(cqo, 0x4899, 0, OPC_ONLY64)
+      DEF_ASM_OP0(int3, 0xcc)
+      DEF_ASM_OP0(into, 0xce)
+      DEF_ASM_OP0(iret, 0xcf)
+@@ -281,6 +284,7 @@ ALT(DEF_ASM_OP1(call, 0xe8, 0, 0, OPT_DISP))
+ ALT(DEF_ASM_OP1(callq, 0xe8, 0, OPC_ONLY64, OPT_DISP))
+ ALT(DEF_ASM_OP1(jmp, 0xff, 4, OPC_MODRM, OPT_INDIR))
+ ALT(DEF_ASM_OP1(jmp, 0xeb, 0, 0, OPT_DISP8))
++    DEF_ASM_OP1(jmpq, 0xff, 4, OPC_MODRM | OPC_ONLY64, OPT_INDIR)
+     /* the operand size of these is given by the mnemonic (asm_opcode) */
+     DEF_ASM_OP1(callw, 0xff, 2, OPC_MODRM | OPC_NO64, OPT_INDIR)
+ ALT(DEF_ASM_OP1(callw, 0xe8, 0, OPC_NO64, OPT_DISP))
+diff --git a/tests/tests2/237_x86_code_modes.c b/tests/tests2/237_x86_code_modes.c
+index 1add5c6..746b725 100644
+--- a/tests/tests2/237_x86_code_modes.c
++++ b/tests/tests2/237_x86_code_modes.c
+@@ -91,7 +91,12 @@
+     I(c22, "smsw %ax") \
+     I(c23, "smswq %rax") \
+     I(c24, "callq *%rax") \
+-    I(c25, "callq *%r11")
++    I(c25, "callq *%r11") \
++    I(c26, "cltq") \
++    I(c27, "cdqe") \
++    I(c28, "cqo") \
++    I(c29, "jmpq *%rax") \
++    I(c30, "jmpq *8(%rax)")
+ 
+ #define INSNS INSNS16 INSNS32 INSNS64
+ 
+diff --git a/tests/tests2/237_x86_code_modes.expect b/tests/tests2/237_x86_code_modes.expect
+index d145db4..29fdcff 100644
+--- a/tests/tests2/237_x86_code_modes.expect
++++ b/tests/tests2/237_x86_code_modes.expect
+@@ -83,3 +83,8 @@ smsw %ax: 66 0f 01 e0
+ smswq %rax: 48 0f 01 e0
+ callq *%rax: ff d0
+ callq *%r11: 41 ff d3
++cltq: 48 98
++cdqe: 48 98
++cqo: 48 99
++jmpq *%rax: ff e0
++jmpq *8(%rax): ff 60 08

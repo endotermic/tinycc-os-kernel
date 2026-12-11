@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 12:01:17 +0200
+Subject: [PATCH] x86_64-asm: mov $imm, %r64 with imm in 2^31..2^32-1
+
+Such a value was taken as an imm32, and the c7 form sign-extends it:
+"mov $0x80000000, %rdi" loaded 0xffffffff80000000.  Mark it OP_IM64
+too, so that the movabs form is used, as GNU as does, and never use
+the generic b0 entry for a 64-bit register.
+---
+ i386-asm.c                         | 10 +++++-----
+ tests/tests2/159_x86_64_asm.c      |  7 ++++++-
+ tests/tests2/159_x86_64_asm.expect |  5 +++++
+ 3 files changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 1887490..f82e197 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -429,6 +429,8 @@ static void parse_operand(TCCState *s1, Operand *op)
+ #ifdef TCC_TARGET_X86_64
+             if (op->e.v != (int32_t)op->e.v && op->e.v != (uint32_t)op->e.v)
+                 op->type = OP_IM64;
++            else if (op->e.v != (int32_t)op->e.v)
++                op->type |= OP_IM64; /* imm32 only when not sign-extended */
+ #endif
+         }
+     } else {
+@@ -791,11 +793,9 @@ again:
+         if (pa->nb_ops != nb_ops)
+             continue;
+ #ifdef TCC_TARGET_X86_64
+-	/* Special case for moves.  Selecting the IM64->REG64 form
+-	   should only be done if we really have an >32bit imm64, and that
+-	   is hardcoded.  Ignore it here.  */
+-	if (pa->opcode == 0xb0 && ops[0].type != OP_IM64
+-	    && (ops[1].type & OP_REG) == OP_REG64
++	/* Special case for moves.  The IM64->REG64 form is hardcoded,
++	   don't select it here.  */
++	if (pa->opcode == 0xb0 && (ops[1].type & OP_REG) == OP_REG64
+ 	    && !(pa->instr_type & OPC_0F))
+ 	    continue;
+ #endif
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 227ca50..e062c16 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -11,7 +11,12 @@
+ #define INSNS \
+     I(swapgs, "swapgs") \
+     I(movaps, "movaps %xmm1,%xmm2") \
+-    I(movups, "movups %xmm3,%xmm4")
++    I(movups, "movups %xmm3,%xmm4") \
++    I(mov1, "mov $0x80000000,%rdi") \
++    I(mov2, "movq $0xffffffff,%rax") \
++    I(mov3, "mov $0x7fffffff,%rdi") \
++    I(mov4, "mov $-1,%rdi") \
++    I(mov5, "movl $0x80000000,%edi")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 4bcb049..1cf483f 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -1,3 +1,8 @@
+ swapgs: 0f 01 f8
+ movaps %xmm1,%xmm2: 0f 28 d1
+ movups %xmm3,%xmm4: 0f 10 e3
++mov $0x80000000,%rdi: 48 bf 00 00 00 80 00 00 00 00
++movq $0xffffffff,%rax: 48 b8 ff ff ff ff 00 00 00 00
++mov $0x7fffffff,%rdi: 48 c7 c7 ff ff ff 7f
++mov $-1,%rdi: 48 c7 c7 ff ff ff ff
++movl $0x80000000,%edi: bf 00 00 00 80

@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 11:33:48 +0200
+Subject: [PATCH] i386-asm: a memory operand without register gives the default
+ size
+
+    asm("bt $1, %0" : : "m"(x));
+
+was "cannot infer opcode suffix".  GNU as takes the default operand
+size (l, w with .code16) when an instruction without suffix has a
+memory operand and no register, and warns; tcc does the same.  It
+matters for an "Ir" operand that is a constant at some call sites.
+---
+ i386-asm.c                               | 12 ++++++++++--
+ tests/tests2/298_asm_default_size.c      | 16 ++++++++++++++++
+ tests/tests2/298_asm_default_size.expect |  4 ++++
+ tests/tests2/Makefile                    |  2 +-
+ 4 files changed, 31 insertions(+), 3 deletions(-)
+ create mode 100644 tests/tests2/298_asm_default_size.c
+ create mode 100644 tests/tests2/298_asm_default_size.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 2391857..61c3e33 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1565,8 +1565,16 @@ again:
+             else if (!(pa->instr_type & OPC_0F)
+                      && (pa->opcode == 0x8c || pa->opcode == 0x8e))
+                 s = 1; /* mov between memory and a segment register */
+-            else
+-                tcc_error("cannot infer opcode suffix");
++            else {
++                for (i = 0; i < nb_ops && !(ops[i].type & OP_EA); i++)
++                    ;
++                if (i == nb_ops)
++                    tcc_error("cannot infer opcode suffix");
++                /* a memory operand and no register: as GNU as */
++                tcc_warning("no instruction mnemonic suffix given and no register operands; using default for '%s'",
++                            get_tok_str(opcode, NULL));
++                s = CODE16 && !CODE16GCC ? 1 : 2;
++            }
+         }
+     }
+ 
+diff --git a/tests/tests2/298_asm_default_size.c b/tests/tests2/298_asm_default_size.c
+new file mode 100644
+index 0000000..b12dc58
+--- /dev/null
++++ b/tests/tests2/298_asm_default_size.c
+@@ -0,0 +1,16 @@
++/* an instruction without suffix that has a memory operand and no
++   register takes the default size (l), with GNU as's warning */
++#include <stdio.h>
++
++unsigned int w[2] = { 6, 0 };
++
++int main(void)
++{
++    unsigned char c;
++    asm("bt $1, %1\n\tsetc %0" : "=qm"(c) : "m"(w[0]));
++    printf("%d", c);
++    asm("inc %0" : "+m"(w[0]));
++    asm("addl $1, %0\n\tnot %0" : "+m"(w[1]));
++    printf(" %u %x\n", w[0], w[1]);
++    return 0;
++}
+diff --git a/tests/tests2/298_asm_default_size.expect b/tests/tests2/298_asm_default_size.expect
+new file mode 100644
+index 0000000..1af4897
+--- /dev/null
++++ b/tests/tests2/298_asm_default_size.expect
+@@ -0,0 +1,4 @@
++298_asm_default_size.c:9: warning: no instruction mnemonic suffix given and no register operands; using default for 'bt'
++298_asm_default_size.c:11: warning: no instruction mnemonic suffix given and no register operands; using default for 'inc'
++298_asm_default_size.c:12: warning: no instruction mnemonic suffix given and no register operands; using default for 'not'
++1 7 fffffffe
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index fac9e77..5cc311e 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -45,7 +45,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 184_asm_binary_const.test # x86 asm
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+- SKIP += 191_asm_modifier_a.test 297_asm_constraint_range.test # x86 asm
++ SKIP += 191_asm_modifier_a.test 297_asm_constraint_range.test 298_asm_default_size.test # x86 asm
+  SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 279_asm_set_alias.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test 286_asm_dead_code.test # x86 asm
+  SKIP += 255_output_asm.test 256_output_asm_text.test # -S on x86 only
+  SKIP += 192_shift_by_one.test # x86 code

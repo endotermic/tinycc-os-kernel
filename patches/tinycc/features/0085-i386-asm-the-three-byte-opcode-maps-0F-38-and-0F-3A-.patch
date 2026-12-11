@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 17:08:58 +0200
+Subject: [PATCH] i386-asm: the three-byte opcode maps 0F 38 and 0F 3A; invpcid
+
+The opcode field of the table is 16 bits, so the map byte gets an
+instr_type flag, OPC_0F38 or OPC_0F3A.  It is put in front of the
+opcode before the special cases of asm_opcode() look at it.  invpcid
+(66 0F 38 82 /r) is its first user.
+---
+ i386-asm.c                         | 5 +++++
+ tests/tests2/159_x86_64_asm.c      | 4 +++-
+ tests/tests2/159_x86_64_asm.expect | 2 ++
+ x86_64-asm.h                       | 1 +
+ 4 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index f68b2b7..ef471e9 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -46,6 +46,8 @@
+ 
+ #define OPC_0F        0x100 /* Is secondary map (0x0f prefix) */
+ #define OPC_48        0x200 /* Always has REX prefix */
++#define OPC_0F38      0x400 /* three-byte map 0x0f38XX */
++#define OPC_0F3A      0x800 /* three-byte map 0x0f3aXX */
+ #ifdef TCC_TARGET_X86_64
+ # define OPC_WLQ     0x1000  /* accepts w, l, q or no suffix */
+ # define OPC_BWLQ    (OPC_B | OPC_WLQ) /* accepts b, w, l, q or no suffix */
+@@ -1013,6 +1015,9 @@ again:
+     }
+     if (pa->instr_type & OPC_0F)
+         v = ((v & ~0xff) << 8) | 0x0f00 | (v & 0xff);
++    else if (pa->instr_type & (OPC_0F38 | OPC_0F3A))
++        /* before the special cases below, which look at v */
++        v |= pa->instr_type & OPC_0F38 ? 0x0f3800 : 0x0f3a00;
+     if ((v == 0x69 || v == 0x6b) && nb_ops == 2) {
+         /* kludge for imul $im, %reg */
+         nb_ops = 3;
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index edfb1ca..38a2a80 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -49,7 +49,9 @@
+     I(rdseed2, "rdseed %ax") \
+     I(rdseed3, "rdseed %rdx") \
+     I(rdpid1, "rdpid %rax") \
+-    I(rdpid2, "rdpid %r13")
++    I(rdpid2, "rdpid %r13") \
++    I(invpcid1, "invpcid (%rax),%rcx") \
++    I(invpcid2, "invpcid 8(%r9),%r10")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 38c9273..5b90acc 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -39,3 +39,5 @@ rdseed %ax: 66 0f c7 f8
+ rdseed %rdx: 48 0f c7 fa
+ rdpid %rax: f3 0f c7 f8
+ rdpid %r13: f3 41 0f c7 fd
++invpcid (%rax),%rcx: 66 0f 38 82 08
++invpcid 8(%r9),%r10: 66 45 0f 38 82 51 08
+diff --git a/x86_64-asm.h b/x86_64-asm.h
+index 4844b68..3f66c6f 100644
+--- a/x86_64-asm.h
++++ b/x86_64-asm.h
+@@ -565,6 +565,7 @@ ALT(DEF_ASM_OP2(cvtsd2si, 0xf20f2d, 0, OPC_MODRM | OPC_48, OPT_EA | OPT_SSE, OPT
+     DEF_ASM_OP0L(mfence, 0x0fae, 6, OPC_MODRM)
+     DEF_ASM_OP0L(sfence, 0x0fae, 7, OPC_MODRM)
+     DEF_ASM_OP1(clflush, 0x0fae, 7, OPC_MODRM, OPT_EA)
++    DEF_ASM_OP2(invpcid, 0x6682, 0, OPC_MODRM | OPC_0F38, OPT_EA, OPT_REG64)
+ 
+     /* Control-Flow Enforcement */
+     DEF_ASM_OP0L(endbr64, 0xf30f1e, 7, OPC_MODRM)

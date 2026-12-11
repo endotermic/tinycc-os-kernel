@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 10:35:18 +0200
+Subject: [PATCH] i386-gen: inline structure copies
+
+As on x86_64: a structure assignment is a movsl sequence, or rep movsl,
+instead of a call to memmove.  %esi and %edi are no tcc registers, so
+they are saved around it, and %ecx too.  Code without a C library, like
+the Linux boot code, has no memmove.
+---
+ i386-gen.c                          | 29 +++++++++++++++++
+ tests/tests2/236_struct_copy.c      | 48 +++++++++++++++++++++++++++++
+ tests/tests2/236_struct_copy.expect |  3 ++
+ 3 files changed, 80 insertions(+)
+ create mode 100644 tests/tests2/236_struct_copy.c
+ create mode 100644 tests/tests2/236_struct_copy.expect
+
+diff --git a/i386-gen.c b/i386-gen.c
+index 2743599..dd1f7c4 100644
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -79,6 +79,9 @@ enum {
+    at caller side (for interfacing with non-TCC compilers) */
+ #define PROMOTE_RET
+ 
++#define TCC_TARGET_NATIVE_STRUCT_COPY
++ST_FUNC void gen_struct_copy(int size);
++
+ /******************************************************/
+ #else /* ! TARGET_DEFS_ONLY */
+ /******************************************************/
+@@ -1457,6 +1460,32 @@ ST_FUNC void gen_vla_alloc(CType *type, int align) {
+     }
+ }
+ 
++/* copy 'size' bytes from vtop[0] to vtop[-1] (addresses) */
++ST_FUNC void gen_struct_copy(int size)
++{
++    int n = size / 4, rd, rs;
++    gv2(RC_INT, RC_INT);
++    rd = vtop[-1].r;
++    rs = vtop[0].r;
++    o(0x515756); /* push %esi, %edi, %ecx */
++    o(0xc789 + rd * 0x800); /* mov rd, %edi */
++    o(0xc689 + rs * 0x800); /* mov rs, %esi */
++    if (n <= 4) {
++        while (n)
++            o(0xa5), --n; /* movsl */
++    } else {
++        oad(0xb9, n); /* mov $n, %ecx */
++        o(0xa5f3); /* rep movsl */
++    }
++    if (size & 2)
++        o(0xa566); /* movsw */
++    if (size & 1)
++        o(0xa4); /* movsb */
++    o(0x5e5f59); /* pop %ecx, %edi, %esi */
++    vpop();
++    vpop();
++}
++
+ /* end of X86 code generator */
+ /*************************************************************/
+ #endif
+diff --git a/tests/tests2/236_struct_copy.c b/tests/tests2/236_struct_copy.c
+new file mode 100644
+index 0000000..da0a1d5
+--- /dev/null
++++ b/tests/tests2/236_struct_copy.c
+@@ -0,0 +1,48 @@
++/* structure assignments of every size, with values kept in registers
++   around them */
++#include <stdio.h>
++#include <string.h>
++
++#define S(n) \
++struct s##n { char c[n]; }; \
++static int t##n(int k) \
++{ \
++    struct s##n a, b, *p = &a; \
++    int i, r; \
++    for (i = 0; i < n; i++) \
++        a.c[i] = i + k, b.c[i] = 0; \
++    r = k * 3 + (b = *p, b.c[n - 1]) + k; \
++    *p = *p; \
++    for (i = 0; i < n; i++) \
++        r += a.c[i] * (i + 1) - b.c[i]; \
++    return r; \
++}
++
++S(1) S(2) S(3) S(4) S(5) S(6) S(7) S(8) S(9) S(15) S(16) S(17) S(18)
++S(19) S(20) S(21) S(23) S(33) S(100)
++
++struct big { int x[50]; } g1, g2;
++
++static struct big get(int k)
++{
++    struct big r;
++    int i;
++    for (i = 0; i < 50; i++)
++        r.x[i] = i * k;
++    return r;
++}
++
++int main(void)
++{
++    int i, s = 0;
++    printf("%d %d %d %d %d %d %d %d %d %d\n",
++           t1(1), t2(2), t3(3), t4(4), t5(5), t6(6), t7(7), t8(8), t9(9), t15(10));
++    printf("%d %d %d %d %d %d %d %d %d\n",
++           t16(11), t17(12), t18(13), t19(14), t20(15), t21(16), t23(17), t33(18), t100(1));
++    g1 = get(3);
++    g2 = g1;
++    for (i = 0; i < 50; i++)
++        s += g2.x[i];
++    printf("%d %d\n", s, memcmp(&g1, &g2, sizeof g1));
++    return 0;
++}
+diff --git a/tests/tests2/236_struct_copy.expect b/tests/tests2/236_struct_copy.expect
+new file mode 100644
+index 0000000..787786c
+--- /dev/null
++++ b/tests/tests2/236_struct_copy.expect
+@@ -0,0 +1,3 @@
++5 14 31 61 109 180 279 411 581 2129
++2630 3204 3856 4591 5414 6330 8203 21066 333404
++3675 0

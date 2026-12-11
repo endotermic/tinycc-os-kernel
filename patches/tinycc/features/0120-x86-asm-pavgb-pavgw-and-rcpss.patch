@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 11:38:44 +0200
+Subject: [PATCH] x86-asm: pavgb, pavgw and rcpss
+
+pavgb and pavgw on xmm registers lacked their 0x66 and were the mmx
+instructions, which were refused themselves; rcpss lacked its 0xf3 and
+was rcpps.
+---
+ i386-asm.h                         | 6 +++---
+ tests/tests2/159_x86_64_asm.c      | 6 +++++-
+ tests/tests2/159_x86_64_asm.expect | 4 ++++
+ tests/tests2/232_i386_asm.c        | 6 +++++-
+ tests/tests2/232_i386_asm.expect   | 4 ++++
+ 5 files changed, 21 insertions(+), 5 deletions(-)
+
+diff --git a/i386-asm.h b/i386-asm.h
+index 6ff6047..82d639e 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -624,13 +624,13 @@ ALT(DEF_ASM_OP2(cvtsd2si, 0xf20f2d, 0, OPC_MODRM | OPC_48, OPT_EA | OPT_SSE, OPT
+     DEF_ASM_OP2(maxps, 0x0f5f, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )
+     DEF_ASM_OP2(minps, 0x0f5d, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )
+     DEF_ASM_OP2(mulps, 0x0f59, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )
+-    DEF_ASM_OP2(pavgb, 0x0fe0, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )
+-    DEF_ASM_OP2(pavgw, 0x0fe3, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )
++    DEF_ASM_OP2(pavgb, 0x0fe0, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(pavgw, 0x0fe3, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(pmaxsw, 0x0fee, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(pmaxub, 0x0fde, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(pminsw, 0x0fea, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(pminub, 0x0fda, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(rcpss, 0x0f53, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )
++    DEF_ASM_OP2(rcpss, 0xf30f53, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )
+     DEF_ASM_OP2(rsqrtps, 0x0f52, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )
+     DEF_ASM_OP2(sqrtps, 0x0f51, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )
+     DEF_ASM_OP2(sqrtss, 0xf30f51, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 19aa0d6..bdbfef6 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -145,7 +145,11 @@
+     I(pre1, "lock addw $1,%es:(%rax)") \
+     I(pre2, "rep movsw") \
+     I(pre3, "rep movsq") \
+-    I(pre4, "lock\n addl $1,(%rax)")
++    I(pre4, "lock\n addl $1,(%rax)") \
++    I(pavg1, "pavgb %xmm1,%xmm2") \
++    I(pavg2, "pavgw (%rax),%xmm10") \
++    I(pavg3, "pavgb %mm1,%mm2") \
++    I(rcp1, "rcpss %xmm1,%xmm2")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 954fbc3..73ef154 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -136,3 +136,7 @@ rep movsw: 66 f3 a5
+ rep movsq: f3 48 a5
+ lock
+  addl $1,(%rax): f0 83 00 01
++pavgb %xmm1,%xmm2: 66 0f e0 d1
++pavgw (%rax),%xmm10: 66 44 0f e3 10
++pavgb %mm1,%mm2: 0f e0 d1
++rcpss %xmm1,%xmm2: f3 0f 53 d1
+diff --git a/tests/tests2/232_i386_asm.c b/tests/tests2/232_i386_asm.c
+index 2bf5282..b7114a2 100644
+--- a/tests/tests2/232_i386_asm.c
++++ b/tests/tests2/232_i386_asm.c
+@@ -88,7 +88,11 @@
+     I(pre3, "lock incl (%bx)") \
+     I(pre4, "rep stosl") \
+     I(pre5, "lock cmpxchg %ax,(%eax)") \
+-    I(pre6, "lock\n addl $1,(%eax)")
++    I(pre6, "lock\n addl $1,(%eax)") \
++    I(pavg1, "pavgb %xmm1,%xmm2") \
++    I(pavg2, "pavgw (%eax),%xmm3") \
++    I(pavg3, "pavgw %mm1,%mm2") \
++    I(rcp1, "rcpss 4(%eax),%xmm2")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/232_i386_asm.expect b/tests/tests2/232_i386_asm.expect
+index 1cc1b73..9835a13 100644
+--- a/tests/tests2/232_i386_asm.expect
++++ b/tests/tests2/232_i386_asm.expect
+@@ -85,3 +85,7 @@ rep stosl: f3 ab
+ lock cmpxchg %ax,(%eax): 66 f0 0f b1 00
+ lock
+  addl $1,(%eax): f0 83 00 01
++pavgb %xmm1,%xmm2: 66 0f e0 d1
++pavgw (%eax),%xmm3: 66 0f e3 18
++pavgw %mm1,%mm2: 0f e3 d1
++rcpss 4(%eax),%xmm2: f3 0f 53 50 04

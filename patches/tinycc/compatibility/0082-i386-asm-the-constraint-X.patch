@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 16:42:54 +0200
+Subject: [PATCH] i386-asm: the constraint "X"
+
+Any operand, as GCC has it; here it is handled like "g".
+---
+ i386-asm.c                               |  2 ++
+ tests/tests2/228_asm_constraint_X.c      | 16 ++++++++++++++++
+ tests/tests2/228_asm_constraint_X.expect |  1 +
+ tests/tests2/Makefile                    |  1 +
+ 4 files changed, 20 insertions(+)
+ create mode 100644 tests/tests2/228_asm_constraint_X.c
+ create mode 100644 tests/tests2/228_asm_constraint_X.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 86dd6f1..f68b2b7 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1268,6 +1268,7 @@ static inline int constraint_priority(const char *str)
+         case 'i':
+         case 'm':
+         case 'g':
++        case 'X':
+             pr = 4;
+             break;
+         default:
+@@ -1578,6 +1579,7 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
+             break;
+         case 'm':
+         case 'g':
++        case 'X': /* any operand */
+             /* nothing special to do because the operand is already in
+                memory, except if the pointer itself is stored in a
+                memory variable (VT_LLOCAL case) */
+diff --git a/tests/tests2/228_asm_constraint_X.c b/tests/tests2/228_asm_constraint_X.c
+new file mode 100644
+index 0000000..1449518
+--- /dev/null
++++ b/tests/tests2/228_asm_constraint_X.c
+@@ -0,0 +1,16 @@
++/* the constraint "X": any operand */
++#include <stdio.h>
++
++int g = 7;
++
++int main(void)
++{
++    int r, s, i = 3;
++    double d = 1.5;
++
++    __asm__("movl %1,%0" : "=r"(r) : "X"(5));
++    __asm__("movl %1,%0" : "=r"(s) : "X"(g));
++    __asm__("" : : "X"(i), "X"(d), "X"(&g));
++    printf("%d %d %d %g\n", r, s, i, d);
++    return 0;
++}
+diff --git a/tests/tests2/228_asm_constraint_X.expect b/tests/tests2/228_asm_constraint_X.expect
+new file mode 100644
+index 0000000..eb4ae19
+--- /dev/null
++++ b/tests/tests2/228_asm_constraint_X.expect
+@@ -0,0 +1 @@
++5 7 3 1.5
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 65a1cb3..1c50b0b 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -41,6 +41,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 223_bitscan_inline.test # bsr/bsf
+  SKIP += 225_asm_flag_output.test # x86 asm
+  SKIP += 227_asm_x87.test # x86 asm
++ SKIP += 228_asm_constraint_X.test # x86 asm
+  SKIP += 212_builtin_trap.test # ud2
+ endif
+ ifeq ($(CONFIG_backtrace),no)

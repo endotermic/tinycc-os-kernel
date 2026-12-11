@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 14:42:30 +0200
+Subject: [PATCH] tccpp: allow 200 nested #includes, as gcc
+
+The limit was 32.  Linux's block/blk-mq-dma.c nests 33 headers deep
+and failed with "#include recursion too deep".
+---
+ tcc.h                                 |  2 +-
+ tests/tests2/199_include_depth.c      | 12 ++++++++++++
+ tests/tests2/199_include_depth.expect |  1 +
+ 3 files changed, 14 insertions(+), 1 deletion(-)
+ create mode 100644 tests/tests2/199_include_depth.c
+ create mode 100644 tests/tests2/199_include_depth.expect
+
+diff --git a/tcc.h b/tcc.h
+index 62335c9..9c10ff6 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -421,7 +421,7 @@ extern long double strtold (const char *__nptr, char **__endptr);
+ 
+ /* -------------------------------------------- */
+ 
+-#define INCLUDE_STACK_SIZE  32
++#define INCLUDE_STACK_SIZE  200
+ #define IFDEF_STACK_SIZE    64
+ #define VSTACK_SIZE         512
+ #define STRING_MAX_SIZE     1024
+diff --git a/tests/tests2/199_include_depth.c b/tests/tests2/199_include_depth.c
+new file mode 100644
+index 0000000..788cf10
+--- /dev/null
++++ b/tests/tests2/199_include_depth.c
+@@ -0,0 +1,12 @@
++/* #include nested 50 deep */
++#if __COUNTER__ < 50
++#include "199_include_depth.c"
++#else
++#include <stdio.h>
++
++int main(void)
++{
++    printf("%d\n", __COUNTER__);
++    return 0;
++}
++#endif
+diff --git a/tests/tests2/199_include_depth.expect b/tests/tests2/199_include_depth.expect
+new file mode 100644
+index 0000000..82cced2
+--- /dev/null
++++ b/tests/tests2/199_include_depth.expect
+@@ -0,0 +1 @@
++51

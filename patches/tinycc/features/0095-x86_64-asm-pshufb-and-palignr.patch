@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 17:25:51 +0200
+Subject: [PATCH] x86_64-asm: pshufb and palignr
+
+The SSSE3 instructions of busybox's SHA code, in the maps 0F 38
+and 0F 3A, on xmm registers.
+---
+ tests/tests2/159_x86_64_asm.c      | 7 ++++++-
+ tests/tests2/159_x86_64_asm.expect | 5 +++++
+ x86_64-asm.h                       | 4 ++++
+ 3 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index bc47ab3..b61d9a2 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -96,7 +96,12 @@
+     I(movhlps1, "movhlps %xmm1,%xmm0") \
+     I(movhlps2, "movhlps %xmm11,%xmm13") \
+     I(shufps1, "shufps $0x1b,%xmm1,%xmm0") \
+-    I(shufps2, "shufps $0xe4,(%rax),%xmm9")
++    I(shufps2, "shufps $0xe4,(%rax),%xmm9") \
++    I(pshufb1, "pshufb %xmm7,%xmm3") \
++    I(pshufb2, "pshufb %xmm15,%xmm3") \
++    I(pshufb3, "pshufb (%rax),%xmm3") \
++    I(palignr1, "palignr $4,%xmm3,%xmm7") \
++    I(palignr2, "palignr $8,%xmm10,%xmm1")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 3084ce7..33916e1 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -86,3 +86,8 @@ movhlps %xmm1,%xmm0: 0f 12 c1
+ movhlps %xmm11,%xmm13: 45 0f 12 eb
+ shufps $0x1b,%xmm1,%xmm0: 0f c6 c1 1b
+ shufps $0xe4,(%rax),%xmm9: 44 0f c6 08 e4
++pshufb %xmm7,%xmm3: 66 0f 38 00 df
++pshufb %xmm15,%xmm3: 66 41 0f 38 00 df
++pshufb (%rax),%xmm3: 66 0f 38 00 18
++palignr $4,%xmm3,%xmm7: 66 0f 3a 0f fb 04
++palignr $8,%xmm10,%xmm1: 66 41 0f 3a 0f ca 08
+diff --git a/x86_64-asm.h b/x86_64-asm.h
+index 14cb11b..f464701 100644
+--- a/x86_64-asm.h
++++ b/x86_64-asm.h
+@@ -581,6 +581,10 @@ ALT(DEF_ASM_OP2(cvtsd2si, 0xf20f2d, 0, OPC_MODRM | OPC_48, OPT_EA | OPT_SSE, OPT
+     DEF_ASM_OP2(andpd, 0x660f54, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(sqrtsd, 0xf20f51, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
+ 
++    /* ssse3 */
++    DEF_ASM_OP2(pshufb, 0x6600, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP3(palignr, 0x660f, 0, OPC_MODRM | OPC_0F3A, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
++
+     /* movnti should only accept REG32 and REG64, we accept more */
+     DEF_ASM_OP2(movnti, 0x0fc3, 0, OPC_MODRM, OPT_REG, OPT_EA)
+     DEF_ASM_OP2(movntil, 0x0fc3, 0, OPC_MODRM, OPT_REG32, OPT_EA)

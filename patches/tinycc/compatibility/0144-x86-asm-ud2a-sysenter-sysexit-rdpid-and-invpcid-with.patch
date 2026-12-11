@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 13:34:21 +0200
+Subject: [PATCH] x86-asm: ud2a, sysenter, sysexit, rdpid and invpcid with a
+ 32-bit register
+
+rdpid and invpcid take a 32-bit register outside 64-bit code; neither
+has an operand size prefix.  The 0x66 of invpcid is a part of its
+opcode, also in 16-bit code.
+---
+ i386-asm.c                          | 11 +++++++----
+ i386-asm.h                          |  5 +++++
+ tests/tests2/159_x86_64_asm.c       |  4 +++-
+ tests/tests2/159_x86_64_asm.expect  |  2 ++
+ tests/tests2/232_i386_asm.c         |  7 ++++++-
+ tests/tests2/232_i386_asm.expect    |  5 +++++
+ tests/tests2/233_i386_code16.c      |  4 +++-
+ tests/tests2/233_i386_code16.expect |  2 ++
+ 8 files changed, 33 insertions(+), 7 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 376aaef..1d10903 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1350,9 +1350,10 @@ again:
+     opsize = s == 1 || s == 2 ? s : 0;
+     /* a 0x66 in the table of a non-SSE instruction: a 16-bit operation
+        (movsbw), but a part of the opcode of a 0x0f one without register
+-       (clwb) */
++       (clwb) or of a 0x0f38 one (invpcid) */
+     p66 = (pa->opcode >> 8) == 0x66 && !(alltypes & (OP_MMX | OP_SSE))
+-        && !((pa->instr_type & OPC_0F) && !(alltypes & OP_REG));
++        && !((pa->instr_type & OPC_0F) && !(alltypes & OP_REG))
++        && !(pa->instr_type & (OPC_0F38 | OPC_0F3A));
+     if (p66)
+         opsize = 1;
+     if (pa->op_type[0] == OPT_INDIR && (ops[0].type & (OP_REG16 | OP_REG32)))
+@@ -1376,8 +1377,10 @@ again:
+         if (i >= 0 && (ops[i].type & OP_REG32))
+             opsize = 2;
+     }
+-    /* movnti has the size of its register, but GNU as gives no prefix */
+-    if ((pa->instr_type & OPC_0F) && pa->opcode == 0xc3)
++    /* movnti, rdpid and invpcid have the size of their register, but
++       GNU as gives no prefix */
++    if (((pa->instr_type & OPC_0F) && pa->opcode == 0xc3)
++        || opcode == TOK_ASM_rdpid || opcode == TOK_ASM_invpcid)
+         opsize = 0;
+     if (vex)
+         opsize = -1;
+diff --git a/i386-asm.h b/i386-asm.h
+index 670ae91..2c6bebb 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -71,6 +71,7 @@ ALT(DEF_ASM_OP1(rdrand, 0x0fc7, 6, OPC_MODRM | OPC_48, OPT_REG64))
+ ALT(DEF_ASM_OP1(rdseed, 0x660fc7, 7, OPC_MODRM, OPT_REG16))
+ ALT(DEF_ASM_OP1(rdseed, 0x0fc7, 7, OPC_MODRM | OPC_48, OPT_REG64))
+     DEF_ASM_OP1(rdpid, 0xf30fc7, 7, OPC_MODRM, OPT_REG64)
++ALT(DEF_ASM_OP1(rdpid, 0xf30fc7, 7, OPC_MODRM | OPC_NO64, OPT_REG32))
+ 
+      /* strings */
+ ALT(DEF_ASM_OP0L(cmpsb, 0xa6, 0, OPC_BWLX))
+@@ -140,6 +141,9 @@ ALT(DEF_ASM_OP2(lzcntw, 0xf30fbd, 0, OPC_MODRM | OPC_WLX, OPT_REGW | OPT_EA, OPT
+      DEF_ASM_OP0L(sysretl, 0x0f07, 0, 0)
+      DEF_ASM_OP0L(sysretq, 0x480f07, 0, OPC_ONLY64)
+      DEF_ASM_OP0(ud2, 0x0f0b)
++     DEF_ASM_OP0(ud2a, 0x0f0b)
++     DEF_ASM_OP0(sysenter, 0x0f34)
++     DEF_ASM_OP0(sysexit, 0x0f35)
+ ALT(DEF_ASM_OP2(ud1w, 0x0fb9, 0, OPC_MODRM | OPC_WLX, OPT_REGW | OPT_EA, OPT_REGW))
+ 
+      /* NOTE: we took the same order as gas opcode definition order */
+@@ -785,6 +789,7 @@ ALT(DEF_ASM_OP2(psrldq, 0x660f73, 3, OPC_MODRM | OPC_AVXN | OPC_EVEX | OPC_ENVU,
+     DEF_ASM_OP1(clflushopt, 0x660fae, 7, OPC_MODRM, OPT_EA)
+     DEF_ASM_OP1(clwb, 0x660fae, 6, OPC_MODRM, OPT_EA)
+     DEF_ASM_OP2(invpcid, 0x6682, 0, OPC_MODRM | OPC_0F38, OPT_EA, OPT_REG64)
++ALT(DEF_ASM_OP2(invpcid, 0x6682, 0, OPC_MODRM | OPC_0F38 | OPC_NO64, OPT_EA, OPT_REG32))
+ 
+     /* avx and avx2 without an sse form */
+     DEF_ASM_OP0L(vzeroupper, 0x0f77, 0, OPC_VEX)
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index f5ba76b..bb56fd6 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -170,7 +170,9 @@
+     I(trunc1, "andl $(~0xFF000000),%ecx") \
+     I(trunc2, "andl $0xffffffff00ffffff,(%rax)") \
+     I(segm1, "mov 8(%rsp),%fs") \
+-    I(segm2, "mov %gs,(%rax)")
++    I(segm2, "mov %gs,(%rax)") \
++    I(sys1, "sysenter") \
++    I(ud2a, "ud2a")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index a6ba316..b596730 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -161,3 +161,5 @@ andl $(~0xFF000000),%ecx: 81 e1 ff ff ff 00
+ andl $0xffffffff00ffffff,(%rax): 81 20 ff ff ff 00
+ mov 8(%rsp),%fs: 8e 64 24 08
+ mov %gs,(%rax): 8c 28
++sysenter: 0f 34
++ud2a: 0f 0b
+diff --git a/tests/tests2/232_i386_asm.c b/tests/tests2/232_i386_asm.c
+index 6eda2a0..c2d8761 100644
+--- a/tests/tests2/232_i386_asm.c
++++ b/tests/tests2/232_i386_asm.c
+@@ -112,7 +112,12 @@
+     I(par2, "mov (8-2)*(1+1)(%esi),%eax") \
+     I(segm1, "mov 4(%esp),%fs") \
+     I(segm2, "mov %fs,4(%esp)") \
+-    I(segm3, "mov (%eax),%ss")
++    I(segm3, "mov (%eax),%ss") \
++    I(sys1, "sysenter") \
++    I(sys2, "sysexit") \
++    I(ud2a, "ud2a") \
++    I(rdpid32, "rdpid %eax") \
++    I(invpcid32, "invpcid (%eax),%eax")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/232_i386_asm.expect b/tests/tests2/232_i386_asm.expect
+index 538549d..ee1e887 100644
+--- a/tests/tests2/232_i386_asm.expect
++++ b/tests/tests2/232_i386_asm.expect
+@@ -109,3 +109,8 @@ mov (8-2)*(1+1)(%esi),%eax: 8b 46 0c
+ mov 4(%esp),%fs: 8e 64 24 04
+ mov %fs,4(%esp): 8c 64 24 04
+ mov (%eax),%ss: 8e 10
++sysenter: 0f 34
++sysexit: 0f 35
++ud2a: 0f 0b
++rdpid %eax: f3 0f c7 f8
++invpcid (%eax),%eax: 66 0f 38 82 00
+diff --git a/tests/tests2/233_i386_code16.c b/tests/tests2/233_i386_code16.c
+index cc44819..47ecc8f 100644
+--- a/tests/tests2/233_i386_code16.c
++++ b/tests/tests2/233_i386_code16.c
+@@ -182,7 +182,9 @@
+     I(pre3, "lock incl (%bx)") \
+     I(pre4, "rep stosl") \
+     I(pre5, "lock cmpxchg %ax,(%eax)") \
+-    I(pre6, "lock\n addl $1,(%eax)")
++    I(pre6, "lock\n addl $1,(%eax)") \
++    I(rdpid16, "rdpid %eax") \
++    I(invpcid16, "invpcid (%eax),%eax")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/233_i386_code16.expect b/tests/tests2/233_i386_code16.expect
+index a8fdac5..c834ee5 100644
+--- a/tests/tests2/233_i386_code16.expect
++++ b/tests/tests2/233_i386_code16.expect
+@@ -179,3 +179,5 @@ rep stosl: 66 f3 ab
+ lock cmpxchg %ax,(%eax): 67 f0 0f b1 00
+ lock
+  addl $1,(%eax): f0 67 66 83 00 01
++rdpid %eax: f3 0f c7 f8
++invpcid (%eax),%eax: 67 66 0f 38 82 00

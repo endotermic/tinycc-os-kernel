@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 13:42:27 +0200
+Subject: [PATCH] x86-asm: jcxz and jrcxz, and jecxz in 16-bit code
+
+The 0x67 prefix gives the size of the counter: none for jcxz in 16-bit
+code, jecxz in 32-bit code and jrcxz.
+---
+ i386-asm.c                          | 4 ++++
+ i386-asm.h                          | 5 +++--
+ tests/tests2/159_x86_64_asm.c       | 4 +++-
+ tests/tests2/159_x86_64_asm.expect  | 2 ++
+ tests/tests2/232_i386_asm.c         | 4 +++-
+ tests/tests2/232_i386_asm.expect    | 2 ++
+ tests/tests2/233_i386_code16.c      | 4 +++-
+ tests/tests2/233_i386_code16.expect | 2 ++
+ 8 files changed, 22 insertions(+), 5 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 167ed78..8279abf 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1359,6 +1359,10 @@ again:
+ 	    break;
+         }
+     }
++    /* and the size of the counter of jcxz and jecxz */
++    if (opcode == TOK_ASM_jcxz ? !CODE16
++        : opcode == TOK_ASM_jecxz && (CODE16 || CODE64))
++        g(0x67);
+     /* the operand size prefix */
+     opsize = s == 1 || s == 2 ? s : 0;
+     /* a 0x66 in the table of a non-SSE instruction: a 16-bit operation
+diff --git a/i386-asm.h b/i386-asm.h
+index 2c6bebb..778181c 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -331,8 +331,9 @@ ALT(DEF_ASM_OP1(jo, 0x70, 0, OPC_TEST, OPT_DISP8))
+     DEF_ASM_OP1(loope, 0xe1, 0, 0, OPT_DISP8)
+     DEF_ASM_OP1(loopz, 0xe1, 0, 0, OPT_DISP8)
+     DEF_ASM_OP1(loop, 0xe2, 0, 0, OPT_DISP8)
+-    DEF_ASM_OP1(jecxz, 0xe3, 0, OPC_NO64, OPT_DISP8)
+-ALT(DEF_ASM_OP1(jecxz, 0x67e3, 0, OPC_ONLY64, OPT_DISP8))
++    DEF_ASM_OP1(jcxz, 0xe3, 0, OPC_NO64, OPT_DISP8)
++    DEF_ASM_OP1(jecxz, 0xe3, 0, 0, OPT_DISP8)
++    DEF_ASM_OP1(jrcxz, 0xe3, 0, OPC_ONLY64, OPT_DISP8)
+ 
+      /* float */
+      /* specific fcomp handling */
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index bb56fd6..226d91d 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -172,7 +172,9 @@
+     I(segm1, "mov 8(%rsp),%fs") \
+     I(segm2, "mov %gs,(%rax)") \
+     I(sys1, "sysenter") \
+-    I(ud2a, "ud2a")
++    I(ud2a, "ud2a") \
++    I(jrcxz, "1: jrcxz 1b") \
++    I(jecxz64, "1: jecxz 1b")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index b596730..7b2a5f9 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -163,3 +163,5 @@ mov 8(%rsp),%fs: 8e 64 24 08
+ mov %gs,(%rax): 8c 28
+ sysenter: 0f 34
+ ud2a: 0f 0b
++1: jrcxz 1b: e3 fe
++1: jecxz 1b: 67 e3 fd
+diff --git a/tests/tests2/232_i386_asm.c b/tests/tests2/232_i386_asm.c
+index c2d8761..54e3d20 100644
+--- a/tests/tests2/232_i386_asm.c
++++ b/tests/tests2/232_i386_asm.c
+@@ -117,7 +117,9 @@
+     I(sys2, "sysexit") \
+     I(ud2a, "ud2a") \
+     I(rdpid32, "rdpid %eax") \
+-    I(invpcid32, "invpcid (%eax),%eax")
++    I(invpcid32, "invpcid (%eax),%eax") \
++    I(jcxz32, "1: jcxz 1b") \
++    I(jecxz32, "1: jecxz 1b")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/232_i386_asm.expect b/tests/tests2/232_i386_asm.expect
+index ee1e887..d0e5a9a 100644
+--- a/tests/tests2/232_i386_asm.expect
++++ b/tests/tests2/232_i386_asm.expect
+@@ -114,3 +114,5 @@ sysexit: 0f 35
+ ud2a: 0f 0b
+ rdpid %eax: f3 0f c7 f8
+ invpcid (%eax),%eax: 66 0f 38 82 00
++1: jcxz 1b: 67 e3 fd
++1: jecxz 1b: e3 fe
+diff --git a/tests/tests2/233_i386_code16.c b/tests/tests2/233_i386_code16.c
+index 47ecc8f..f8a2131 100644
+--- a/tests/tests2/233_i386_code16.c
++++ b/tests/tests2/233_i386_code16.c
+@@ -184,7 +184,9 @@
+     I(pre5, "lock cmpxchg %ax,(%eax)") \
+     I(pre6, "lock\n addl $1,(%eax)") \
+     I(rdpid16, "rdpid %eax") \
+-    I(invpcid16, "invpcid (%eax),%eax")
++    I(invpcid16, "invpcid (%eax),%eax") \
++    I(jcxz16, "1: jcxz 1b") \
++    I(jecxz16, "1: jecxz 1b")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/233_i386_code16.expect b/tests/tests2/233_i386_code16.expect
+index c834ee5..aafccda 100644
+--- a/tests/tests2/233_i386_code16.expect
++++ b/tests/tests2/233_i386_code16.expect
+@@ -181,3 +181,5 @@ lock
+  addl $1,(%eax): f0 67 66 83 00 01
+ rdpid %eax: f3 0f c7 f8
+ invpcid (%eax),%eax: 67 66 0f 38 82 00
++1: jcxz 1b: e3 fe
++1: jecxz 1b: 67 e3 fd

@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 13:52:01 +0200
+Subject: [PATCH] tccasm: "!" in expressions
+
+GNU as's logical not, 0 or 1: ".byte !0" was "bad expression syntax
+[!]".
+---
+ tccasm.c                         | 5 ++++-
+ tests/tests2/189_asm_data.c      | 3 ++-
+ tests/tests2/189_asm_data.expect | 1 +
+ 3 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/tccasm.c b/tccasm.c
+index b740925..dd079f0 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -189,6 +189,7 @@ static void asm_expr_unary(TCCState *s1, ExprValue *pe)
+         break;
+     case '-':
+     case '~':
++    case '!':
+         op = tok;
+         next();
+         asm_expr_unary(s1, pe);
+@@ -196,8 +197,10 @@ static void asm_expr_unary(TCCState *s1, ExprValue *pe)
+             tcc_error("invalid operation with label");
+         if (op == '-')
+             pe->v = -pe->v;
+-        else
++        else if (op == '~')
+             pe->v = ~pe->v;
++        else
++            pe->v = !pe->v;
+         break;
+     case TOK_CCHAR:
+     case TOK_LCHAR:
+diff --git a/tests/tests2/189_asm_data.c b/tests/tests2/189_asm_data.c
+index 184e157..f96cd51 100644
+--- a/tests/tests2/189_asm_data.c
++++ b/tests/tests2/189_asm_data.c
+@@ -12,7 +12,8 @@
+ #define ITEMS \
+     I(byte2, ".2byte 0x1234, 5") \
+     I(byte4, ".4byte 0x11223344") \
+-    I(byte8, ".8byte 0x0102030405060708")
++    I(byte8, ".8byte 0x0102030405060708") \
++    I(lnot, ".byte !0, !5, !-1, 2 + !!7")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ ITEMS
+diff --git a/tests/tests2/189_asm_data.expect b/tests/tests2/189_asm_data.expect
+index 5de9c98..9638371 100644
+--- a/tests/tests2/189_asm_data.expect
++++ b/tests/tests2/189_asm_data.expect
+@@ -1,3 +1,4 @@
+ .2byte 0x1234, 5: 34 12 05 00
+ .4byte 0x11223344: 44 33 22 11
+ .8byte 0x0102030405060708: 08 07 06 05 04 03 02 01
++.byte !0, !5, !-1, 2 + !!7: 01 00 00 03

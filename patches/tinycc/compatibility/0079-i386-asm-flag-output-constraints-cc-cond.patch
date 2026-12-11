@@ -1,0 +1,222 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 16:34:35 +0200
+Subject: [PATCH] i386-asm: flag output constraints "=@cc<cond>"
+
+As in GCC: the operand gets no register in the asm; after the asm
+and the other outputs, setcc and movzbl put the condition in %eax
+(or %ecx) and it is stored.  The Linux kernel uses it in its bit
+operations ("=@ccc").
+---
+ i386-asm.c                              | 53 +++++++++++++++++++++----
+ tcc.h                                   |  1 +
+ tests/tests2/225_asm_flag_output.c      | 52 ++++++++++++++++++++++++
+ tests/tests2/225_asm_flag_output.expect |  7 ++++
+ tests/tests2/Makefile                   |  1 +
+ 5 files changed, 107 insertions(+), 7 deletions(-)
+ create mode 100644 tests/tests2/225_asm_flag_output.c
+ create mode 100644 tests/tests2/225_asm_flag_output.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 6d5397d..d684a8b 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1225,6 +1225,8 @@ static inline int constraint_priority(const char *str)
+ {
+     int priority, c, pr;
+ 
++    if (*str == '@') /* "=@cc<cond>" */
++        return 3;
+     /* we take the lowest priority */
+     priority = 0;
+     for(;;) {
+@@ -1271,6 +1273,24 @@ static inline int constraint_priority(const char *str)
+     return priority;
+ }
+ 
++/* the condition code of a flag output "=@cc<cond>" */
++static int asm_parse_cc(const char *s)
++{
++    static const char * const names[] = {
++        "o", "no", "b", "ae", "e", "ne", "be", "a",
++        "s", "ns", "p", "np", "l", "ge", "le", "g",
++        "c", "nc", "z", "nz", "na", "nbe", "nae", "nb",
++        "nge", "nl", "ng", "nle", NULL };
++    static const unsigned char alias[] = {
++        2, 3, 4, 5, 6, 7, 2, 3, 12, 13, 14, 15 };
++    int i;
++    for (i = 0; names[i]; i++)
++        if (!strcmp(s, names[i]))
++            return i < 16 ? i : alias[i - 16];
++    tcc_error("unknown flag output constraint '=@cc%s'", s);
++    return -1;
++}
++
+ static const char *skip_constraint_modifiers(const char *p)
+ {
+     while (*p == '=' || *p == '&' || *p == '+' || *p == '%')
+@@ -1327,6 +1347,7 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
+         op->is_llong = 0;
+         op->is_memory = 0;
+         op->is_rw = 0;
++        op->flag_cc = -1;
+     }
+     /* compute constraint priority and evaluate references to output
+        constraints if input constraints */
+@@ -1486,6 +1507,13 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
+                     goto reg_found;
+             }
+             goto try_next;
++        case '@':
++            /* "=@cc<cond>": no register in the asm, see asm_gen_code() */
++            if (j >= nb_outputs || str[0] != 'c' || str[1] != 'c')
++                tcc_error("invalid flag output constraint '%s'", op->constraint);
++            op->flag_cc = asm_parse_cc(str + 2);
++            op->reg = -1;
++            break;
+         reg_found:
+             /* now we can reload in the register */
+             op->is_llong = op->reg2 >= 0;
+@@ -1549,7 +1577,7 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
+     *pout_reg = -1;
+     for(i=0;i<nb_operands;i++) {
+         op = &operands[i];
+-        if (op->reg >= 0 &&
++        if ((op->reg >= 0 || op->flag_cc >= 0) &&
+             (op->vt->r & VT_VALMASK) == VT_LLOCAL  &&
+             !op->is_memory) {
+             for(reg = 0; reg < NB_ASM_REGS; reg++) {
+@@ -1780,10 +1808,21 @@ ST_FUNC void asm_gen_code(ASMOperand *operands, int nb_operands,
+             }
+         }
+     } else {
+-        /* generate save code */
+-        for(i = 0 ; i < nb_outputs; i++) {
+-            op = &operands[i];
+-            if (op->reg >= 0) {
++        /* generate save code, flag outputs last: they need a register,
++           and the moves leave the flags alone */
++        for(i = 0 ; i < 2 * nb_outputs; i++) {
++            op = &operands[i % nb_outputs];
++            reg = op->reg;
++            if (op->flag_cc >= 0) {
++                if (i < nb_outputs)
++                    continue;
++                /* setcc %al; movzbl %al,%eax (or %cl, %ecx) */
++                reg = out_reg == TREG_XAX ? TREG_XCX : TREG_XAX;
++                g(0x0f), g(0x90 + op->flag_cc), g(0xc0 + reg);
++                g(0x0f), g(0xb6), g(0xc0 + reg * 9);
++            } else if (i >= nb_outputs)
++                continue;
++            if (reg >= 0) {
+                 if ((op->vt->r & VT_VALMASK) == VT_LLOCAL) {
+                     if (!op->is_memory) {
+                         SValue sv;
+@@ -1794,10 +1833,10 @@ ST_FUNC void asm_gen_code(ASMOperand *operands, int nb_operands,
+ 
+ 			sv = *op->vt;
+                         sv.r = (sv.r & ~VT_VALMASK) | out_reg;
+-                        store(op->reg, &sv);
++                        store(reg, &sv);
+                     }
+                 } else {
+-                    store(op->reg, op->vt);
++                    store(reg, op->vt);
+                     if (op->is_llong) {
+                         SValue sv;
+                         sv = *op->vt;
+diff --git a/tcc.h b/tcc.h
+index 10a107e..c02e804 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -722,6 +722,7 @@ typedef struct ASMOperand {
+     int is_memory; /* true if memory operand */
+     int is_rw;     /* for '+' modifier */
+     int is_label;  /* for asm goto */
++    int flag_cc;   /* "=@cc<cond>": the condition code, else -1 */
+ } ASMOperand;
+ #endif
+ 
+diff --git a/tests/tests2/225_asm_flag_output.c b/tests/tests2/225_asm_flag_output.c
+new file mode 100644
+index 0000000..08b0771
+--- /dev/null
++++ b/tests/tests2/225_asm_flag_output.c
+@@ -0,0 +1,52 @@
++/* GCC flag output constraints "=@cc<cond>" */
++#include <stdio.h>
++
++static int test_bit(int nr, const unsigned *addr)
++{
++    _Bool r;
++    __asm__("btl %2,%1" : "=@ccc"(r) : "m"(*addr), "Ir"(nr));
++    return r;
++}
++
++static void cmp(int a, int b)
++{
++    int lt, ge, eq;
++    unsigned char below;
++    long nz;
++    __asm__("cmpl %6,%5"
++            : "=@ccl"(lt), "=@ccge"(ge), "=@cce"(eq), "=@ccnae"(below),
++              "=@ccnz"(nz)
++            : "r"(a), "r"(b));
++    printf("%d %d: l %d ge %d e %d nae %d nz %ld\n",
++           a, b, lt, ge, eq, below, nz);
++}
++
++/* through a pointer, together with a register output */
++static void sub(int *zero, char *carry, int *r, int a, int b)
++{
++    __asm__("subl %4,%2" : "=@ccz"(*zero), "=@ccb"(*carry), "=r"(*r)
++            : "2"(a), "r"(b));
++}
++
++int main(void)
++{
++    int z, r;
++    char c;
++    unsigned w = 0x12;
++    int i, o, s;
++
++    for (i = 0; i < 6; i++)
++        printf("%d", test_bit(i, &w));
++    printf("\n");
++    cmp(1, 2);
++    cmp(2, 2);
++    cmp(-1, 2);
++    i = 0x7fffffff;
++    __asm__("addl $1,%2" : "=@cco"(o), "=@ccs"(s), "+r"(i));
++    printf("o %d s %d\n", o, s);
++    sub(&z, &c, &r, 3, 3);
++    printf("z %d b %d r %d\n", z, c, r);
++    sub(&z, &c, &r, 3, 5);
++    printf("z %d b %d r %d\n", z, c, r);
++    return 0;
++}
+diff --git a/tests/tests2/225_asm_flag_output.expect b/tests/tests2/225_asm_flag_output.expect
+new file mode 100644
+index 0000000..94d52a7
+--- /dev/null
++++ b/tests/tests2/225_asm_flag_output.expect
+@@ -0,0 +1,7 @@
++010010
++1 2: l 1 ge 0 e 0 nae 1 nz 1
++2 2: l 0 ge 1 e 1 nae 0 nz 0
++-1 2: l 1 ge 0 e 0 nae 0 nz 1
++o 1 s 1
++z 1 b 0 r 0
++z 0 b 1 r -2
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 1303362..8ccab15 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -38,6 +38,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 191_asm_modifier_a.test # x86 asm
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf
++ SKIP += 225_asm_flag_output.test # x86 asm
+  SKIP += 212_builtin_trap.test # ud2
+ endif
+ ifeq ($(CONFIG_backtrace),no)

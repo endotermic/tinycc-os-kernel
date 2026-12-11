@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 13:22:56 +0200
+Subject: [PATCH] tests: look up only sources in the source tree
+
+After an in-tree "make test", an out-of-tree one failed with
+"./libtcc_test: No such file or directory": VPATH found the programs
+the in-tree run left there and make took them as up to date.
+---
+ tests/Makefile | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/tests/Makefile b/tests/Makefile
+index adb5733..2d05058 100644
+--- a/tests/Makefile
++++ b/tests/Makefile
+@@ -4,7 +4,9 @@
+ 
+ TOP = ..
+ include $(TOP)/Makefile
+-VPATH = $(TOPSRC)/tests $(TOPSRC)
++# sources only: not the outputs of an in-tree run
++vpath %.c $(TOPSRC)/tests $(TOPSRC)
++vpath %.S $(TOPSRC)/tests $(TOPSRC)
+ CFLAGS := $(filter-out -g% -O%,$(CFLAGS)) -I$(TOPSRC) -I$(TOP) $(LDFLAGS)
+ 
+ # what tests to run

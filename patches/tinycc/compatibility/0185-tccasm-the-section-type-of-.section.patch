@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 18:11:44 +0200
+Subject: [PATCH] tccasm: the section type of .section
+
+As GNU as: @nobits, @note, @init_array, @fini_array and
+@preinit_array (also %type or "type") give a new section that type,
+the arrays with entries of pointer size.  The type was ignored: a
+"@nobits" section took space in the file.
+---
+ tccasm.c                                     | 19 ++++++++++++++++++-
+ tests/tests2/261_asm_directive_errors.c      |  3 +++
+ tests/tests2/261_asm_directive_errors.expect |  3 +++
+ tests/tests2/262_asm_symbols.c               | 20 +++++++++++++++++++-
+ tests/tests2/262_asm_symbols.expect          |  4 ++++
+ 5 files changed, 47 insertions(+), 2 deletions(-)
+
+diff --git a/tccasm.c b/tccasm.c
+index bcd483d..d1c266d 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -1911,7 +1911,7 @@ static void asm_parse_directive(TCCState *s1, int global)
+         {
+             char sname[256];
+ 	    int old_nb_section = s1->nb_sections;
+-            int flags = SHF_ALLOC, entsize = 0;
++            int flags = SHF_ALLOC, entsize = 0, type = SHT_PROGBITS;
+ 
+ 	    tok1 = tok;
+             /* XXX: support more options */
+@@ -1945,6 +1945,19 @@ static void asm_parse_directive(TCCState *s1, int global)
+                     next();
+                     if (tok == '@' || tok == '%')
+                         next();
++                    p = tok == TOK_STR ? tokc.str.data : get_tok_str(tok, NULL);
++                    if (!strcmp(p, "nobits"))
++                        type = SHT_NOBITS;
++                    else if (!strcmp(p, "note"))
++                        type = SHT_NOTE;
++                    else if (!strcmp(p, "init_array"))
++                        type = SHT_INIT_ARRAY;
++                    else if (!strcmp(p, "fini_array"))
++                        type = SHT_FINI_ARRAY;
++                    else if (!strcmp(p, "preinit_array"))
++                        type = SHT_PREINIT_ARRAY;
++                    else if (strcmp(p, "progbits"))
++                        tcc_error("unknown section type '%s'", p);
+                     next();
+                     if (tok == ',') { /* "aM",@progbits,<entsize> */
+                         next();
+@@ -1971,6 +1984,10 @@ static void asm_parse_directive(TCCState *s1, int global)
+                     flags |= SHF_EXECINSTR;
+ 	        cur_text_section->sh_flags = flags;
+ 	        cur_text_section->sh_entsize = entsize;
++	        cur_text_section->sh_type = type;
++                if (type == SHT_INIT_ARRAY || type == SHT_FINI_ARRAY
++                    || type == SHT_PREINIT_ARRAY)
++                    cur_text_section->sh_entsize = PTR_SIZE;
+             }
+             //tcc_warning("section %s %04x", cur_text_section->name,  cur_text_section->sh_flags);
+         }
+diff --git a/tests/tests2/261_asm_directive_errors.c b/tests/tests2/261_asm_directive_errors.c
+index 97a7a72..95a681a 100644
+--- a/tests/tests2/261_asm_directive_errors.c
++++ b/tests/tests2/261_asm_directive_errors.c
+@@ -9,4 +9,7 @@ __asm__("eqv: .equiv eqv, 2");
+ #elif defined test_incbin_missing
+ __asm__(".incbin \"no such file\"");
+ 
++#elif defined test_section_type
++__asm__(".section .x261,\"a\",@bogus");
++
+ #endif
+diff --git a/tests/tests2/261_asm_directive_errors.expect b/tests/tests2/261_asm_directive_errors.expect
+index d81729a..72ef21f 100644
+--- a/tests/tests2/261_asm_directive_errors.expect
++++ b/tests/tests2/261_asm_directive_errors.expect
+@@ -6,3 +6,6 @@
+ 
+ [test_incbin_missing]
+ 261_asm_directive_errors.c:9: error: cannot open 'no such file'
++
++[test_section_type]
++261_asm_directive_errors.c:13: error: unknown section type 'bogus'
+diff --git a/tests/tests2/262_asm_symbols.c b/tests/tests2/262_asm_symbols.c
+index 82d45c1..af52025 100644
+--- a/tests/tests2/262_asm_symbols.c
++++ b/tests/tests2/262_asm_symbols.c
+@@ -33,6 +33,20 @@ int main(int argc, char **argv)
+     eh = (Ehdr *)buf;
+     sh = (Shdr *)(buf + eh->e_shoff);
+     shstr = buf + sh[eh->e_shstrndx].sh_offset;
++    for (i = 0; i < eh->e_shnum; i++) {
++        const char *name = shstr + sh[i].sh_name;
++        int n = strlen(name), f = sh[i].sh_flags;
++        if (n < 5 || strcmp(name + n - 5, ".t262"))
++            continue;
++        printf("%s type %d flags %s%s%s%s%s%s entsize ", name, sh[i].sh_type,
++               f & SHF_WRITE ? "w" : "", f & SHF_ALLOC ? "a" : "",
++               f & SHF_EXECINSTR ? "x" : "", f & SHF_MERGE ? "M" : "",
++               f & SHF_STRINGS ? "S" : "", f & SHF_TLS ? "T" : "");
++        if (sh[i].sh_entsize == sizeof(void *) && sh[i].sh_type != SHT_PROGBITS)
++            printf("ptr\n");
++        else
++            printf("%d\n", (int)sh[i].sh_entsize);
++    }
+     for (i = 0; i < eh->e_shnum; i++)
+         if (sh[i].sh_type == SHT_SYMTAB) {
+             sym = (Sym *)(buf + sh[i].sh_offset);
+@@ -64,7 +78,11 @@ __asm__(".comm s_c1, 1\n.comm s_c3, 3\n.comm s_c24, 24\n.comm s_c100, 100\n"
+         "s_t1: s_t2: s_t3: s_t4: .byte 1\n.type s_t1 STT_FUNC\n.type s_t2,STT_OBJECT\n"
+         ".type s_t3 @object\n.type s_t4 STT_FUNC\n.type s_t4, STT_NOTYPE\n"
+         ".type s_o1, @object\n.size s_o1, 2\ns_o1: .byte 1, 2\n"
+-        ".globl s_o2\n.type s_o2, %object\ns_o2: .long 0\n.text");
++        ".globl s_o2\n.type s_o2, %object\ns_o2: .long 0\n"
++        ".section .nb.t262,\"aw\",@nobits\n.skip 8\n"
++        ".section .note.t262,\"a\",@note\n.long 1\n"
++        ".section .ia.t262,\"aw\",%init_array\n.long 0\n"
++        ".section .pb.t262,\"a\",\"progbits\"\n.byte 1\n.text");
+ 
+ int main(void)
+ {
+diff --git a/tests/tests2/262_asm_symbols.expect b/tests/tests2/262_asm_symbols.expect
+index 5bdf81b..325de40 100644
+--- a/tests/tests2/262_asm_symbols.expect
++++ b/tests/tests2/262_asm_symbols.expect
+@@ -1,3 +1,7 @@
++.nb.t262 type 8 flags wa entsize 0
++.note.t262 type 7 flags a entsize 0
++.ia.t262 type 14 flags wa entsize ptr
++.pb.t262 type 1 flags a entsize 0
+ s_cl object local size 6 in .bss at 0
+ s_l1 object local size 5 in .bss at 8
+ s_l2 object local size 2 in .bss at 14

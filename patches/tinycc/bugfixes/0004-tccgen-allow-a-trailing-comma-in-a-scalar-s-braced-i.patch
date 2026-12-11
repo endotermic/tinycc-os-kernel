@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 12:01:40 +0200
+Subject: [PATCH] tccgen: allow a trailing comma in a scalar's braced
+ initializer
+
+C99 allows "long x = { 1, };" like any other initializer list; tcc
+said "'}' expected (got ',')".
+---
+ tccgen.c                                  |  2 ++
+ tests/tests2/160_scalar_init_comma.c      | 14 ++++++++++++++
+ tests/tests2/160_scalar_init_comma.expect |  1 +
+ 3 files changed, 17 insertions(+)
+ create mode 100644 tests/tests2/160_scalar_init_comma.c
+ create mode 100644 tests/tests2/160_scalar_init_comma.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 7ddf911..e939ff9 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -8304,6 +8304,8 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
+           skip(';');
+         next();
+         decl_initializer(p, type, c, flags & ~DIF_HAVE_ELEM);
++        if (tok == ',')
++            next();
+         skip('}');
+ 
+     } else one_elem: if ((flags & DIF_SIZE_ONLY)) {
+diff --git a/tests/tests2/160_scalar_init_comma.c b/tests/tests2/160_scalar_init_comma.c
+new file mode 100644
+index 0000000..8fbc100
+--- /dev/null
++++ b/tests/tests2/160_scalar_init_comma.c
+@@ -0,0 +1,14 @@
++/* a scalar's braced initializer may end in a comma (C99 6.7.8) */
++
++#include <stdio.h>
++
++long a = { 1, };
++char *s = { "two", };
++
++int main(void)
++{
++    long *p = &(long){ 3, };
++    double d = { 4.5, };
++    printf("%ld %s %ld %g\n", a, s, *p, d);
++    return 0;
++}
+diff --git a/tests/tests2/160_scalar_init_comma.expect b/tests/tests2/160_scalar_init_comma.expect
+new file mode 100644
+index 0000000..97b71b9
+--- /dev/null
++++ b/tests/tests2/160_scalar_init_comma.expect
+@@ -0,0 +1 @@
++1 two 3 4.5

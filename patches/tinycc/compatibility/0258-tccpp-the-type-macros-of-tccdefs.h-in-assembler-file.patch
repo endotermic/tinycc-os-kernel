@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 13:54:45 +0200
+Subject: [PATCH] tccpp: the type macros of tccdefs.h in assembler files too
+
+    #if __CHAR_BIT__ * __SIZEOF_LONG__ != __BITS_PER_LONG
+    #error Inconsistent word size. Check asm/bitsperlong.h
+    #endif
+
+stopped the Linux kernel's .S files that include
+asm-generic/bitsperlong.h: tccdefs.h was not read for assembler
+files, and __CHAR_BIT__ and the other type macros are there.  gcc
+defines them for assembler files too.  tccdefs.h is now read for
+them, and its part for C (the __builtin macros and declarations)
+skipped there as it is with -E.
+---
+ include/tccdefs.h  |  6 +++---
+ tccpp.c            | 18 +++++++++---------
+ tests/pp/27.S      |  6 ++++++
+ tests/pp/27.expect |  2 ++
+ 4 files changed, 20 insertions(+), 12 deletions(-)
+ create mode 100644 tests/pp/27.S
+ create mode 100644 tests/pp/27.expect
+
+diff --git a/include/tccdefs.h b/include/tccdefs.h
+index 5c730ca..4869ffd 100644
+--- a/include/tccdefs.h
++++ b/include/tccdefs.h
+@@ -203,8 +203,8 @@
+     #define _Nullable_result
+     #define _Null_unspecified
+ 
+-    /* skip __builtin... with -E */
+-    #ifndef __TCC_PP__
++    /* skip __builtin... with -E, and in assembler files */
++    #if !defined __TCC_PP__ && !defined __ASSEMBLER__
+ 
+     #define __builtin_offsetof(type, field) ((__SIZE_TYPE__)&((type*)0)->field)
+     #define __builtin_extract_return_addr(x) x
+@@ -465,4 +465,4 @@
+     __BUILTIN_EXTERN(parity, unsigned)
+     #undef __BUILTIN_EXTERN
+ 
+-    #endif /* ndef __TCC_PP__ */
++    #endif /* !__TCC_PP__ && !__ASSEMBLER__ */
+diff --git a/tccpp.c b/tccpp.c
+index 7dcae87..dcdcdfe 100644
+--- a/tccpp.c
++++ b/tccpp.c
+@@ -3809,18 +3809,18 @@ static void tcc_predefs(TCCState *s1, CString *cs, int is_asm)
+       putdef(cs, "__STDC__");
+       cstr_printf(cs, "#define __STDC_HOSTED__ %d\n", s1->nostdlib ? 0 : 1);
+       cstr_printf(cs, "#define __STDC_VERSION__ %dL\n", s1->cversion);
+-      cstr_cat(cs,
+-        /* load more predefs and __builtins */
++    }
++    cstr_cat(cs,
++      /* load more predefs, and for C the __builtins */
+ #if CONFIG_TCC_PREDEFS
+-        #include "tccdefs_.h" /* include as strings */
++      #include "tccdefs_.h" /* include as strings */
+ #else
+-        "#include <tccdefs.h>\n" /* load at runtime */
++      "#include <tccdefs.h>\n" /* load at runtime */
+ #endif
+-        , -1);
+-      if (s1->short_wchar)
+-        cstr_cat(cs, "#undef __WCHAR_TYPE__\n"
+-                     "#define __WCHAR_TYPE__ unsigned short\n", -1);
+-    }
++      , -1);
++    if (s1->short_wchar)
++      cstr_cat(cs, "#undef __WCHAR_TYPE__\n"
++                   "#define __WCHAR_TYPE__ unsigned short\n", -1);
+     cstr_printf(cs, "#define __BASE_FILE__ \"%s\"\n", file->filename);
+ }
+ 
+diff --git a/tests/pp/27.S b/tests/pp/27.S
+new file mode 100644
+index 0000000..d08d00a
+--- /dev/null
++++ b/tests/pp/27.S
+@@ -0,0 +1,6 @@
++/* an assembler file sees the type macros, as with gcc, not the C ones */
++#if !defined __ASSEMBLER__ || defined __builtin_offsetof
++#error
++#endif
++.byte __CHAR_BIT__, __SIZEOF_INT__, __SIZEOF_LONG_LONG__
++.long __INT_MAX__, __ORDER_LITTLE_ENDIAN__
+diff --git a/tests/pp/27.expect b/tests/pp/27.expect
+new file mode 100644
+index 0000000..a2db4c5
+--- /dev/null
++++ b/tests/pp/27.expect
+@@ -0,0 +1,2 @@
++.byte 8, 4, 8
++.long 0x7fffffff, 1234

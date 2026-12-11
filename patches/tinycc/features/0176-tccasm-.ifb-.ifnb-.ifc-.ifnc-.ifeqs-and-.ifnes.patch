@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 17:39:46 +0200
+Subject: [PATCH] tccasm: .ifb, .ifnb, .ifc, .ifnc, .ifeqs and .ifnes
+
+As GNU as: .ifb for a blank operand, .ifc compares the texts before and
+after the first comma, .ifeqs two quoted strings.  Mostly of use in
+macros, on their arguments.
+---
+ tccasm.c                           | 57 +++++++++++++++++++++++++++++-
+ tcctok.h                           |  6 ++++
+ tests/tests2/258_asm_macros.c      | 12 ++++++-
+ tests/tests2/258_asm_macros.expect |  4 +++
+ 4 files changed, 77 insertions(+), 2 deletions(-)
+
+diff --git a/tccasm.c b/tccasm.c
+index 577c243..aa060b6 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -638,7 +638,7 @@ static int asm_if_depth;
+ 
+ static int asm_is_if(int t)
+ {
+-    return t >= TOK_ASMDIR_if && t <= TOK_ASMDIR_ifndef;
++    return t >= TOK_ASMDIR_if && t <= TOK_ASMDIR_ifnes;
+ }
+ 
+ /* the value of a .if condition */
+@@ -1076,6 +1076,32 @@ static void asm_macro_call(TCCState *s1, AsmMacro *m, int global)
+     cstr_free(&ex);
+ }
+ 
++/* .ifc: are the texts before and after the first comma the same (but
++   for blanks around them); .ifeqs ('strings'): the same for two quoted
++   strings, without their quotes */
++static int asm_if_same(char *p, int strings)
++{
++    char *s[2], *e;
++    int i, q = 0;
++
++    s[0] = p;
++    for (; *p && (q || *p != ','); p++)
++        if (*p == '"' && strings)
++            q = !q;
++    s[1] = p;
++    if (*p)
++        *s[1]++ = 0;
++    for (i = 0; i < 2; i++) {
++        while (*s[i] == ' ')
++            s[i]++;
++        for (e = s[i] + strlen(s[i]); e > s[i] && e[-1] == ' '; )
++            *--e = 0;
++        if (strings)
++            asm_unquote(s[i]);
++    }
++    return !strcmp(s[0], s[1]);
++}
++
+ static void asm_parse_directive(TCCState *s1, int global)
+ {
+     int n, offset, v, size, tok1, c;
+@@ -1359,6 +1385,35 @@ static void asm_parse_directive(TCCState *s1, int global)
+                 asm_if_depth--;
+             break;
+         }
++    case TOK_ASMDIR_ifb:
++    case TOK_ASMDIR_ifnb:
++    case TOK_ASMDIR_ifc:
++    case TOK_ASMDIR_ifnc:
++    case TOK_ASMDIR_ifeqs:
++    case TOK_ASMDIR_ifnes:
++        {
++            CString cs;
++            char *p;
++            tok1 = tok;
++            next();
++            cstr_new(&cs);
++            asm_line_text(&cs);
++            p = cs.data;
++            if (tok1 == TOK_ASMDIR_ifb || tok1 == TOK_ASMDIR_ifnb) {
++                while (*p == ' ')
++                    p++;
++                c = !*p == (tok1 == TOK_ASMDIR_ifb);
++            } else if (tok1 == TOK_ASMDIR_ifc || tok1 == TOK_ASMDIR_ifnc) {
++                c = asm_if_same(p, 0) == (tok1 == TOK_ASMDIR_ifc);
++            } else {
++                c = asm_if_same(p, 1) == (tok1 == TOK_ASMDIR_ifeqs);
++            }
++            cstr_free(&cs);
++            asm_if_depth++;
++            if (!c && asm_skip_if(s1, 0))
++                asm_if_depth--;
++            break;
++        }
+     case TOK_ASMDIR_elseif:
+     case TOK_ASMDIR_else:
+         /* the end of a true branch */
+diff --git a/tcctok.h b/tcctok.h
+index 6e696cc..7a8d7c7 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -454,6 +454,12 @@
+  DEF_ASMDIR(iflt)
+  DEF_ASMDIR(ifdef)
+  DEF_ASMDIR(ifndef)
++ DEF_ASMDIR(ifb)
++ DEF_ASMDIR(ifnb)
++ DEF_ASMDIR(ifc)
++ DEF_ASMDIR(ifnc)
++ DEF_ASMDIR(ifeqs)
++ DEF_ASMDIR(ifnes)
+  DEF_ASMDIR(elseif)
+  DEF_ASMDIR(else)
+  DEF_ASMDIR(endif)
+diff --git a/tests/tests2/258_asm_macros.c b/tests/tests2/258_asm_macros.c
+index dda106c..916f580 100644
+--- a/tests/tests2/258_asm_macros.c
++++ b/tests/tests2/258_asm_macros.c
+@@ -9,6 +9,8 @@
+ # define _
+ #endif
+ 
++#define IFS(c) c "\n.byte 1\n.else\n.byte 0\n.endif\n"
++
+ #define ITEMS \
+     I(if1, ".if 1\n.byte 1\n.else\n.byte 2\n.endif") \
+     I(if0, ".if 0\n.byte 1\n.else\n.byte 2\n.endif") \
+@@ -50,7 +52,15 @@
+                "m_va 1, 2 3,  4\nm_va 1\nm_va 1 x y , 5") \
+     I(mexit, ".macro m_exit a\n.byte 1\n.if \\a\n.if 1\n.exitm\n.endif\n.endif\n.byte 2\n.endm\n" \
+              ".macro m_exit2\nm_exit 1\n.byte 3\n.exitm\n.endm\n" \
+-             "m_exit 0\nm_exit 1\n.if 1\nm_exit2\n.endif\n.byte 4")
++             "m_exit 0\nm_exit 1\n.if 1\nm_exit2\n.endif\n.byte 4") \
++    I(ifc, IFS(".ifc a,a") IFS(".ifc a , a") IFS(".ifc \"a\",a") IFS(".ifc a b,a b") \
++           IFS(".ifc a b,ab") IFS(".ifc A,a") IFS(".ifc ,") IFS(".ifc a,") \
++           IFS(".ifc (a,b),(a,b)") IFS(".ifc \"a\",\"a\"") IFS(".ifnc a,b")) \
++    I(ifeqs, IFS(".ifeqs \"a\",\"a\"") IFS(".ifeqs \"a\" , \"b\"") \
++             IFS(".ifnes \"a\",\"b\"") IFS(".ifeqs \"a,b\",\"a,b\"")) \
++    I(ifb, IFS(".ifb") IFS(".ifb  ") IFS(".ifnb x") IFS(".ifb ,") IFS(".ifnb")) \
++    I(mifb, ".macro m_opt a, b\n.ifb \\b\n.byte \\a\n.else\n.byte \\a, \\b\n.endif\n" \
++            ".ifc \\a,1\n.byte 0x11\n.endif\n.endm\nm_opt 1\nm_opt 2, 3")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ ITEMS
+diff --git a/tests/tests2/258_asm_macros.expect b/tests/tests2/258_asm_macros.expect
+index 9d2c356..2d6154b 100644
+--- a/tests/tests2/258_asm_macros.expect
++++ b/tests/tests2/258_asm_macros.expect
+@@ -22,3 +22,7 @@ mdefault: 01 05 07 06 02 07 01 07 07 01 02 07
+ mreq: 01 02 03 04
+ mvararg: 3c 32 20 33 2c 34 3e 3c 3e 3c 78 20 79 2c 35 3e
+ mexit: 01 02 01 01 03 04
++ifc: 01 01 00 01 00 00 01 00 00 01 01
++ifeqs: 01 00 01 01
++ifb: 01 01 01 00 00
++mifb: 01 11 02 03

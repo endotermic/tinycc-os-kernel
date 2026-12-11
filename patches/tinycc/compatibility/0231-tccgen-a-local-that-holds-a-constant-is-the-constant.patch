@@ -1,0 +1,655 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 10:57:01 +0200
+Subject: [PATCH] tccgen: a local that holds a constant is the constant where
+ it is read
+
+    int on = IS_ENABLED(CONFIG_X);
+    ...
+    if (on)
+        x_init();
+
+referenced x_init although on is 0.  gcc propagates the constant from
+-O1 and drops the branch, and code relies on that: a configuration
+value or the result of a stub kept in a local guards calls of what
+exists only in another configuration.
+
+A local variable (integer or pointer, address never taken, not
+volatile) whose last store was a constant now reads as that constant
+(VT_NONCONST, so not as a constant expression of the language).  The
+stores are generated as before.  The state is a short list of the
+known locals: a store of a constant adds one, another store or an asm
+output removes it, and so does the end of its scope.  Where paths
+join (if/else, ?:, && and ||) only what both know stays known; a
+dead branch counts when a label makes it live.  A loop forgets
+everything at its head and after it, as do a switch, its cases and
+a label.  __builtin_constant_p sees the value, except in a constant
+expression, as with gcc.
+---
+ tcc.h                                |   2 +
+ tccasm.c                             |   4 +
+ tccgen.c                             | 197 ++++++++++++++++++++++++++-
+ tests/tests2/294_known_locals.c      | 103 ++++++++++++++
+ tests/tests2/294_known_locals.expect |   4 +
+ 5 files changed, 307 insertions(+), 3 deletions(-)
+ create mode 100644 tests/tests2/294_known_locals.c
+ create mode 100644 tests/tests2/294_known_locals.expect
+
+diff --git a/tcc.h b/tcc.h
+index 2cd80a3..d590652 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -1559,6 +1559,8 @@ ST_FUNC void gen_op(int op);
+ ST_FUNC int type_size(CType *type, int *a);
+ ST_FUNC void mk_pointer(CType *type);
+ ST_FUNC void vstore(void);
++ST_FUNC void kval(SValue *sv);
++ST_FUNC void kinval(SValue *sv);
+ ST_FUNC void inc(int post, int c);
+ ST_FUNC CString* parse_mult_str(const char *msg);
+ ST_FUNC CString* parse_asm_str(void);
+diff --git a/tccasm.c b/tccasm.c
+index 30cd14e..5af1506 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -3149,7 +3149,11 @@ static void parse_asm_operands(ASMOperand *operands, int *nb_operands_ptr,
+             if (is_output) {
+                 if (!(vtop->type.t & VT_ARRAY))
+                     test_lvalue();
++                kinval(vtop); /* the asm changes it */
+             } else {
++                /* a known local is its value, unless memory is wanted */
++                if (!strpbrk(op->constraint, "moVQ"))
++                    kval(vtop);
+                 /* a float constant is in memory, as for gv() */
+                 vfloat_const_to_mem();
+                 /* we want to avoid LLOCAL case, except when the 'm'
+diff --git a/tccgen.c b/tccgen.c
+index a7147e7..5a15285 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -142,6 +142,7 @@ typedef struct {
+     Section *sec;
+     int local_offset;
+     Sym *flex_array_ref;
++    Sym *sym; /* the local variable */
+ } init_params;
+ 
+ #if 1
+@@ -2016,6 +2017,7 @@ ST_FUNC int gv(int rc)
+     int r, r2, r_ok, r2_ok, rc2, bt;
+     int bit_pos, bit_size;
+ 
++    kval(vtop);
+     vtop->r &= ~VT_EXT128;
+     /* NOTE: get_reg can modify vstack[] */
+     if (vtop->type.t & VT_BITFIELD) {
+@@ -3417,6 +3419,7 @@ ST_FUNC void gen_op(int op)
+     else if (TOK_ISCOND(op)) /* == != > ... */
+         op_class = CMP_OP;
+ 
++    kval(vtop), kval(vtop - 1);
+ redo:
+     t1 = vtop[-1].type.t;
+     t2 = vtop[0].type.t;
+@@ -3635,6 +3638,7 @@ static void gen_cast(CType *type)
+     int sbt, dbt, sf, df, c;
+     int dbt_bt, sbt_bt, ds, ss, bits, trunc;
+ 
++    kval(vtop);
+     /* special delayed cast for char/short */
+     if (vtop->r & VT_MUSTCAST)
+         force_charshort_cast();
+@@ -4204,12 +4208,130 @@ static void gen_assign_cast(CType *dt)
+ }
+ 
+ /* store vtop in lvalue pushed on stack */
++/* Constant propagation through local scalars.  A local variable
++   (integer or pointer, its address never taken) whose last store was a
++   constant holds it: a read of it is the constant (VT_NONCONST: not a
++   constant expression of the language), so that a condition on it folds
++   and the dead branch has no code.  gcc does that from -O1, and code
++   relies on it: a value from a configuration macro or from a stub kept in
++   a local guards calls of what exists only in another configuration.
++   Stores are always generated.  Where two paths join, only what both know
++   stays known; a loop, a switch and a label forget everything. */
++#define KNOWN_MAX 16
++struct known {
++    int n;
++    struct { Sym *s; int64_t v; } e[KNOWN_MAX];
++};
++static struct known known; /* at the current point */
++
++/* the trackable local that sv reads or stores as a whole */
++static Sym *klocal(SValue *sv)
++{
++    Sym *s = sv->sym;
++    int bt;
++
++    if ((sv->r & (VT_VALMASK | VT_LVAL | VT_SYM)) != (VT_LOCAL | VT_LVAL)
++        || !s || sv->c.i != s->c || s->a.addrtaken
++        || (s->r & (VT_VALMASK | VT_LVAL)) != (VT_LOCAL | VT_LVAL)
++        || ((sv->type.t ^ s->type.t) & (VT_BTYPE | VT_UNSIGNED))
++        || (s->type.t & (VT_VOLATILE | VT_ARRAY | VT_VLA)))
++        return NULL;
++    bt = s->type.t & VT_BTYPE;
++    return is_integer_btype(bt) || bt == VT_PTR ? s : NULL;
++}
++
++static int known_find(struct known *k, Sym *s)
++{
++    int i;
++    for (i = 0; i < k->n; i++)
++        if (k->e[i].s == s)
++            return i;
++    return -1;
++}
++
++static void known_forget(Sym *s)
++{
++    int i = known_find(&known, s);
++    if (i >= 0)
++        known.e[i] = known.e[--known.n];
++}
++
++/* the locals above b go */
++static void known_pop(Sym *b)
++{
++    Sym *s;
++    for (s = local_stack; s != b; s = s->prev)
++        known_forget(s);
++}
++
++/* where the paths of the states a and b join: a keeps what b agrees on */
++static void known_and(struct known *a, struct known *b)
++{
++    int i, j, n = 0;
++    for (i = 0; i < a->n; i++)
++        if ((j = known_find(b, a->e[i].s)) >= 0 && b->e[j].v == a->e[i].v)
++            a->e[n++] = a->e[i];
++    a->n = n;
++}
++
++/* a read of a local with a known value is the value */
++ST_FUNC void kval(SValue *sv)
++{
++    Sym *s = klocal(sv);
++    int i;
++    if (s && (i = known_find(&known, s)) >= 0) {
++        sv->r = VT_CONST | VT_NONCONST;
++        sv->r2 = VT_CONST;
++        sv->c.i = known.e[i].v;
++        sv->sym = NULL;
++    }
++}
++
++/* a store of an unknown value (an asm output) */
++ST_FUNC void kinval(SValue *sv)
++{
++    Sym *s = klocal(sv);
++    if (s)
++        known_forget(s);
++}
++
++/* the store of vtop to vtop[-1] */
++static void known_store(void)
++{
++    Sym *s = klocal(vtop - 1);
++    int t, i;
++    int64_t v;
++
++    if (!s || nocode_wanted)
++        return;
++    known_forget(s);
++    t = vtop->type.t & VT_BTYPE;
++    if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) != VT_CONST
++        || !(is_integer_btype(t) || t == VT_PTR) || known.n == KNOWN_MAX)
++        return;
++    /* the value as the variable holds it */
++    v = vtop->c.i, t = s->type.t;
++    switch (t & VT_BTYPE) {
++    case VT_BOOL: v = v != 0; break;
++    case VT_BYTE: v = t & VT_UNSIGNED ? (uint8_t)v : (int8_t)v; break;
++    case VT_SHORT: v = t & VT_UNSIGNED ? (uint16_t)v : (int16_t)v; break;
++#if PTR_SIZE == 4
++    case VT_PTR:
++#endif
++    case VT_INT: v = t & VT_UNSIGNED ? (int64_t)(uint32_t)v : (int64_t)(int32_t)v; break;
++    }
++    i = known.n++;
++    known.e[i].s = s, known.e[i].v = v;
++}
++
+ ST_FUNC void vstore(void)
+ {
+     int sbt, dbt, ft, r, size, align, bit_size, bit_pos, delayed_cast;
+ 
+     if (nocode_wanted == 1)
+         fold_pure = 0;
++    kval(vtop);
++    known_store();
+ 
+     ft = vtop[-1].type.t;
+     sbt = vtop->type.t & VT_BTYPE;
+@@ -4385,7 +4507,11 @@ ST_FUNC void inc(int post, int c)
+     test_lvalue();
+     vdup(); /* save lvalue */
+     if (post) {
+-        gv_dup(); /* duplicate value */
++        kval(vtop);
++        if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST)
++            vdup();
++        else
++            gv_dup(); /* duplicate value */
+         vrotb(3);
+         vrotb(3);
+     }
+@@ -6641,6 +6767,10 @@ ST_FUNC void unary(void)
+     case TOK_builtin_constant_p:
+ 	parse_builtin_params(1, "e");
+ 	n = 1;
++	if (!CONST_WANTED)
++	    kval(vtop); /* not a constant expression of the language */
++	else if (vtop->r & VT_NONCONST)
++	    n = 0; /* there, only what is one ("!(k & 1)" of a known k not) */
+ 	/* of the addresses, only that of a string literal is constant */
+ 	if ((vtop->r & (VT_VALMASK | VT_LVAL)) != VT_CONST
+ 	    || ((vtop->r & VT_SYM) && (vtop->sym->v < SYM_FIRST_ANOM
+@@ -7370,6 +7500,7 @@ static void expr_infix(int p)
+ static int condition_3way(void)
+ {
+     int c = -1;
++    kval(vtop);
+     if ((vtop->r & (VT_VALMASK | VT_LVAL)) == VT_CONST &&
+ 	(!(vtop->r & VT_SYM) || !vtop->sym->a.weak)) {
+ 	vdup();
+@@ -7383,6 +7514,7 @@ static int condition_3way(void)
+ static void expr_landor(int op)
+ {
+     int t = 0, cc = 1, f = 0, i = op == TOK_LAND, c;
++    struct known k;
+     for(;;) {
+         c = f ? i : condition_3way();
+         if (c < 0)
+@@ -7391,13 +7523,21 @@ static void expr_landor(int op)
+             nocode_wanted++, f = 1;
+         if (tok != op)
+             break;
+-        if (c < 0)
++        if (c < 0) {
++            /* a path that skips the rest */
++            if (t == 0)
++                k = known;
++            else
++                known_and(&k, &known);
+             t = gvtst(i, t);
++        }
+         else
+             vpop();
+         next();
+         expr_landor_next(op);
+     }
++    if (t)
++        known_and(&known, &k);
+     if (cc || f) {
+         vpop();
+         vpushi(i ^ f);
+@@ -7420,14 +7560,16 @@ static int is_cond_bool(SValue *sv)
+ 
+ static void expr_cond(void)
+ {
+-    int tt, u, r1, r2, rc, t1, t2, islv, c, g;
++    int tt, u, r1, r2, rc, t1, t2, islv, c, g, alive;
+     SValue sv;
+     CType type;
++    struct known k0, k1;
+ 
+     expr_lor();
+     if (tok == '?') {
+         next();
+ 	c = condition_3way();
++        k0 = known;
+         g = (tok == ':' && gnu_ext);
+         tt = 0;
+         if (!g) {
+@@ -7467,8 +7609,14 @@ static void expr_cond(void)
+           nocode_wanted--;
+         if (c == 1)
+           nocode_wanted++;
++        alive = c != 0 && !nocode_wanted;
++        k1 = known, known = k0;
+         skip(':');
+         expr_cond();
++        if (c == 1 || nocode_wanted)
++            known = k1;
++        else if (alive)
++            known_and(&known, &k1);
+ 
+         if ((vtop->type.t & VT_BTYPE) == VT_FUNC)
+           mk_pointer(&vtop->type);
+@@ -7927,6 +8075,7 @@ static void prev_scope(struct scope *o, int is_expr)
+        tables, though.  sym_pop will do that.  */
+ 
+     /* pop locally defined symbols */
++    known_pop(o->lstk);
+     sym_pop(&local_stack, o->lstk, is_expr);
+     cur_scope = o->prev;
+     --local_scope;
+@@ -7951,6 +8100,7 @@ static void new_scope_s(struct scope *o)
+ 
+ static void prev_scope_s(struct scope *o)
+ {
++    known_pop(o->lstk);
+     sym_pop(&local_stack, o->lstk, 0);
+     --local_scope;
+ }
+@@ -8223,25 +8373,43 @@ again:
+         tcc_tcov_check_line (tcc_state, 0), tcc_tcov_block_begin (tcc_state);
+ 
+     if (t == TOK_IF) {
++        struct known k0, k1;
+         new_scope_s(&o);
+         skip('(');
+         gexpr_decl();
++        c = condition_3way();
++        k0 = known;
+         a = gvtst(1, 0);
+         skip(')');
+         block(0);
++        /* the states of the paths that join after the if (also with a
++           constant condition: a label can make a dead branch live) */
++        e = !nocode_wanted;
+         if (tok == TOK_ELSE) {
+             d = gjmp(0);
+             gsym(a);
+             next();
++            k1 = known, known = k0;
+             block(0);
++            if (nocode_wanted)
++                known = k1;
++            else if (e)
++                known_and(&known, &k1);
+             gsym(d); /* patch else jmp */
+         } else {
+             gsym(a);
++            if (c != 1) {
++                if (e)
++                    known_and(&known, &k0);
++                else
++                    known = k0;
++            }
+         }
+         prev_scope_s(&o);
+ 
+     } else if (t == TOK_WHILE) {
+         new_scope_s(&o);
++        known.n = 0; /* a loop may change anything */
+         e = dead_loop(t);
+         d = gind();
+         skip('(');
+@@ -8255,6 +8423,7 @@ again:
+         gsym(a);
+         prev_scope_s(&o);
+         nocode_loop &= !e;
++        known.n = 0;
+ 
+     } else if (t == '{') {
+         if (debug_modes)
+@@ -8280,6 +8449,8 @@ again:
+             }
+         }
+ 
++        if (flags & STMT_EXPR)
++            kval(vtop); /* the value, before its variable goes */
+         prev_scope(&o, flags & STMT_EXPR);
+         if (debug_modes)
+             tcc_debug_stabn(tcc_state, N_RBRAC, ind - func_ind);
+@@ -8336,6 +8507,7 @@ again:
+         skip(';');
+ 
+     } else if (t == TOK_FOR) {
++        struct known k;
+         new_scope(&o);
+         f = dead_loop(t);
+ 
+@@ -8349,6 +8521,7 @@ again:
+             }
+         }
+         skip(';');
++        known.n = 0;
+         a = b = 0;
+         c = d = gind();
+         if (tok != ';') {
+@@ -8357,12 +8530,14 @@ again:
+         }
+         skip(';');
+         if (tok != ')') {
++            k = known, known.n = 0; /* it runs after the body */
+             e = gjmp(0);
+             d = gind();
+             gexpr();
+             vpop();
+             gjmp_addr(c);
+             gsym(e);
++            known = k;
+         }
+         skip(')');
+         lblock(&a, &b);
+@@ -8371,13 +8546,16 @@ again:
+         gsym(a);
+         prev_scope(&o, 0);
+         nocode_loop &= !f;
++        known.n = 0;
+ 
+     } else if (t == TOK_DO) {
+         new_scope_s(&o);
++        known.n = 0;
+         e = dead_loop(t);
+         a = b = 0;
+         d = gind();
+         lblock(&a, &b);
++        known.n = 0; /* also after a continue */
+         gsym(b);
+         skip(TOK_WHILE);
+         skip('(');
+@@ -8389,6 +8567,7 @@ again:
+         gsym(a);
+         prev_scope_s(&o);
+         nocode_loop &= !e;
++        known.n = 0;
+ 
+     } else if (t == TOK_SWITCH) {
+         struct switch_t *sw;
+@@ -8406,7 +8585,11 @@ again:
+         if (!is_integer_btype(vtop->type.t & VT_BTYPE))
+             tcc_error("switch value not an integer");
+         skip(')');
++        kval(vtop);
++        if (klocal(vtop))
++            vtop->sym = NULL; /* read after the body: not as known then */
+         sw->sv = *vtop--; /* save switch value */
++        known.n = 0; /* the cases */
+         sw->cst = (sw->sv.r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST;
+         a = 0;
+         b = gjmp(0); /* jump to first case */
+@@ -8438,11 +8621,13 @@ again:
+         /* break label */
+         gsym(a);
+         end_switch();
++        known.n = 0;
+ 
+     } else if (t == TOK_CASE) {
+         struct case_t *cr;
+         if (!cur_switch)
+             expect("switch");
++        known.n = 0;
+         cr = tcc_malloc(sizeof(struct case_t));
+         dynarray_add(&cur_switch->p, &cur_switch->n, cr);
+         t = cur_switch->sv.type.t;
+@@ -8469,6 +8654,7 @@ again:
+     } else if (t == TOK_DEFAULT) {
+         if (!cur_switch)
+             expect("switch");
++        known.n = 0;
+         if (cur_switch->def_sym)
+             tcc_error("too many 'default'");
+         cur_switch->def_sym = cur_switch->nocode_wanted
+@@ -8524,6 +8710,7 @@ again:
+         if (tok == ':' && t >= TOK_UIDENT) {
+             /* label case */
+ 	    next();
++            known.n = 0; /* a goto may come from anywhere */
+             s = label_find(t);
+             if (s) {
+                 if (s->r == LABEL_DEFINED)
+@@ -9080,6 +9267,7 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
+         vtop--;
+     } else {
+         vset(&dtype, VT_LOCAL|VT_LVAL, c);
++        vtop->sym = p->sym; /* for known_store() */
+         vswap();
+         vstore();
+         vpop();
+@@ -9519,6 +9707,7 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
+ 	    }
+ #endif
+             sym = sym_push(v, type, r, addr);
++            p.sym = sym;
+ 	    if (ad->cleanup_func) {
+ 		Sym *cls = sym_push2(&all_cleanups,
+                     SYM_FIELD | ++cur_scope->cl.n, 0, 0);
+@@ -9741,6 +9930,7 @@ static void gen_function(Sym *sym)
+ 
+     cur_scope = root_scope = &f;
+     nocode_wanted = 0;
++    known.n = 0;
+ 
+     ind = cur_text_section->data_offset;
+     if (sym->a.aligned) {
+@@ -9794,6 +9984,7 @@ static void gen_function(Sym *sym)
+     cur_text_section->data_offset = ind;
+ 
+     sym_pop(&local_stack, NULL, 0);
++    known.n = 0;
+     label_pop(&global_label_stack, NULL, 0);
+     sym_pop(&all_cleanups, NULL, 0);
+     local_scope = 0;
+diff --git a/tests/tests2/294_known_locals.c b/tests/tests2/294_known_locals.c
+new file mode 100644
+index 0000000..f74bd6b
+--- /dev/null
++++ b/tests/tests2/294_known_locals.c
+@@ -0,0 +1,103 @@
++/* a local that holds a constant is the constant where it is read:
++   what a condition on it guards need not exist */
++#include <stdio.h>
++
++extern int undefined_fn(int);
++int n = 2, zero = 0;
++
++static int stub(void) { return 0; }
++#define IS_ENABLED_X 0
++#define WARN_ON(c) ({ int ret_ = !!(c); if (ret_) undefined_fn(1); ret_; })
++
++static int known(void)
++{
++    int on = IS_ENABLED_X, r = stub(), x;
++    unsigned char u = 257;
++    void *p = 0;
++    long long big = 0x100000000LL;
++
++    if (on || r || p || u != 1 || (int)big)
++        undefined_fn(2);
++    if (WARN_ON(on))
++        undefined_fn(3);
++    x = 4;
++    x++;
++    x |= 0;
++    if (x != 5)
++        undefined_fn(4);
++    if (n)
++        x = 0;
++    else
++        x = 0;
++    if (x)
++        undefined_fn(5); /* both paths store 0 */
++    if (n && x)
++        undefined_fn(6);
++    x = -1;
++    big = x;
++    if (big != -1)
++        undefined_fn(7);
++    return __builtin_constant_p(x) + 10 * __builtin_constant_p(n);
++}
++
++/* what must stay a run-time value */
++static void unknown(void)
++{
++    int x = 0, y = 0, i, z = 0, *pz = &z, ret = 0;
++
++    if (n)
++        x = 1;
++    *pz = 7;
++    if (n > 1 && (y = 1, zero) && (y = 0))
++        ;
++    printf("%d %d %d\n", x, y, z);
++
++    x = 0;
++    while (n-- > 0)
++        x++;
++    n = 2;
++    printf("%d", x);
++    for (i = 0, x = 0; i < 3; i++, x = 1)
++        printf(" %d", x);
++    switch (n) {
++    case 2:
++        x = 2;
++    }
++    printf(" %d", x);
++    do {
++        x = 0;
++        if (n-- > 1)
++            continue;
++        x = 1;
++    } while (!x);
++    n = 2;
++    printf(" %d\n", x);
++
++    if (n)
++        goto efault;
++    ret = 1;
++    if (0) {
++    efault:
++        ret = -14;
++    }
++    x = 0;
++    x = x ? 0 : (y = 3);
++    printf("%d %d %d\n", ret, x, y);
++}
++
++void in_const_expr(void)
++{
++    int k = 1;
++    /* nor an operation on it */
++    enum { E = __builtin_choose_expr(__builtin_constant_p(!(k & 2)), !(k & 2), 1) };
++}
++
++int main(void)
++{
++    enum { E = 0 };
++    int k = 1;
++    int C = __builtin_choose_expr(__builtin_constant_p(k), 1, 2); /* not constant here */
++    printf("%d %d %d\n", known(), C, E);
++    unknown();
++    return 0;
++}
+diff --git a/tests/tests2/294_known_locals.expect b/tests/tests2/294_known_locals.expect
+new file mode 100644
+index 0000000..dd03b12
+--- /dev/null
++++ b/tests/tests2/294_known_locals.expect
+@@ -0,0 +1,4 @@
++1 2 0
++1 1 7
++2 0 1 1 2 1
++-14 3 3

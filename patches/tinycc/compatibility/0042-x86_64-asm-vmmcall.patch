@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 14:10:53 +0200
+Subject: [PATCH] x86_64-asm: vmmcall
+
+The AMD form of vmcall, 0f 01 d9.  Linux uses it for KVM hypercalls
+on AMD CPUs.
+---
+ tests/tests2/159_x86_64_asm.c      | 3 ++-
+ tests/tests2/159_x86_64_asm.expect | 1 +
+ x86_64-asm.h                       | 1 +
+ 3 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index d4c0293..a77de18 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -31,7 +31,8 @@
+     I(dseg3, "mov %ss:(%r12),%rbx") \
+     I(dseg4, "mov %ds:(%rbp),%rbx") \
+     I(shift1, "shl $1,%rax") \
+-    I(shift2, "sar $1,%r9d")
++    I(shift2, "sar $1,%r9d") \
++    I(vmmcall, "vmmcall")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index a43e9de..f1a83cb 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -21,3 +21,4 @@ mov %ss:(%r12),%rbx: 36 49 8b 1c 24
+ mov %ds:(%rbp),%rbx: 3e 48 8b 5d 00
+ shl $1,%rax: 48 d1 e0
+ sar $1,%r9d: 41 d1 f9
++vmmcall: 0f 01 d9
+diff --git a/x86_64-asm.h b/x86_64-asm.h
+index 7c4a488..432e08f 100644
+--- a/x86_64-asm.h
++++ b/x86_64-asm.h
+@@ -44,6 +44,7 @@
+     DEF_ASM_OP0L(vmlaunch, 0xc2, 0, OPC_0F01)
+     DEF_ASM_OP0L(vmresume, 0xc3, 0, OPC_0F01)
+     DEF_ASM_OP0L(vmxoff, 0xc4, 0, OPC_0F01)
++    DEF_ASM_OP0L(vmmcall, 0xd9, 0, OPC_0F01)
+     DEF_ASM_OP0L(swapgs, 0xf8, 0, OPC_0F01)
+ 
+      /* strings */

@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 13:54:47 +0200
+Subject: [PATCH] i386-asm: a segment register name as a prefix
+
+    ds
+    nop
+    fs lodsb
+
+was "bad operand with opcode 'ds'".  As GNU as, the name alone emits
+the segment override prefix, and an instruction may follow it on the
+same line, as after rep or lock.
+---
+ i386-asm.c                       | 7 +++++++
+ tests/tests2/189_asm_data.c      | 5 ++++-
+ tests/tests2/189_asm_data.expect | 4 ++++
+ 3 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index a824eb3..5cd2d40 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -713,6 +713,13 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+     /* one-line things like "rep stosb" instead of only "rep\nstosb" */
+     if (opcode >= TOK_ASM_wait && opcode <= TOK_ASM_repnz)
+         unget_tok(';');
++    /* a segment register name is a prefix too: "ds" or "ds nop" */
++    if (opcode >= TOK_ASM_es && opcode <= TOK_ASM_gs) {
++        g(segment_prefixes[opcode - TOK_ASM_es]);
++        if (tok != ';' && tok != TOK_LINEFEED)
++            unget_tok(';');
++        return;
++    }
+ 
+     /* get operands */
+     pop = ops;
+diff --git a/tests/tests2/189_asm_data.c b/tests/tests2/189_asm_data.c
+index f59b20f..738bcca 100644
+--- a/tests/tests2/189_asm_data.c
++++ b/tests/tests2/189_asm_data.c
+@@ -14,7 +14,10 @@
+     I(byte4, ".4byte 0x11223344") \
+     I(byte8, ".8byte 0x0102030405060708") \
+     I(lnot, ".byte !0, !5, !-1, 2 + !!7") \
+-    I(merge, ".pushsection .rodata.m,\"aMS\",@progbits,1\n.popsection\n.byte 1")
++    I(merge, ".pushsection .rodata.m,\"aMS\",@progbits,1\n.popsection\n.byte 1") \
++    I(seg1, "ds\nnop") \
++    I(seg2, "ds nop") \
++    I(seg3, "fs lodsb")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ ITEMS
+diff --git a/tests/tests2/189_asm_data.expect b/tests/tests2/189_asm_data.expect
+index f94ec51..7e2f949 100644
+--- a/tests/tests2/189_asm_data.expect
++++ b/tests/tests2/189_asm_data.expect
+@@ -5,3 +5,7 @@
+ .pushsection .rodata.m,"aMS",@progbits,1
+ .popsection
+ .byte 1: 01
++ds
++nop: 3e 90
++ds nop: 3e 90
++fs lodsb: 64 ac

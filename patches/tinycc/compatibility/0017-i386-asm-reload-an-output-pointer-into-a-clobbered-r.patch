@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 13:17:27 +0200
+Subject: [PATCH] i386-asm: reload an output pointer into a clobbered register
+
+    asm("..." : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d) : : "esi", "edi");
+
+failed with "could not find free output register for reloading": the
+pointers are reloaded after the asm, and only registers not touched
+by the asm were tried.  A clobbered or input-only register is free
+there too, as with gcc.
+---
+ i386-asm.c                             | 11 +++++++++++
+ tests/tests2/178_asm_out_reload.c      | 23 +++++++++++++++++++++++
+ tests/tests2/178_asm_out_reload.expect |  1 +
+ tests/tests2/Makefile                  |  1 +
+ 4 files changed, 36 insertions(+)
+ create mode 100644 tests/tests2/178_asm_out_reload.c
+ create mode 100644 tests/tests2/178_asm_out_reload.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index db81621..98db6b6 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1498,6 +1498,17 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
+                 if (!(regs_allocated[reg] & REG_OUT_MASK))
+                     goto reg_found2;
+             }
++            /* else a clobbered or input-only register, dead after the asm */
++            for(reg = 0; reg < NB_ASM_REGS; reg++) {
++                if (reg == 4 || reg == 5)
++                    continue;
++                for(j = 0; j < nb_outputs; j++)
++                    if (operands[j].reg == reg
++                        || (operands[j].is_llong && reg == TREG_XDX))
++                        break;
++                if (j == nb_outputs)
++                    goto reg_found2;
++            }
+             tcc_error("could not find free output register for reloading");
+         reg_found2:
+             *pout_reg = reg;
+diff --git a/tests/tests2/178_asm_out_reload.c b/tests/tests2/178_asm_out_reload.c
+new file mode 100644
+index 0000000..5fb59da
+--- /dev/null
++++ b/tests/tests2/178_asm_out_reload.c
+@@ -0,0 +1,23 @@
++#include <stdio.h>
++
++/* outputs through pointers, every other register clobbered: the
++   pointers are reloaded into a clobbered register after the asm */
++#ifdef __x86_64__
++#define CLOBBERS "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"
++#else
++#define CLOBBERS "esi", "edi"
++#endif
++
++void get4(int *a, int *b, int *c, int *d)
++{
++    __asm__("mov $1,%%eax; mov $2,%%ebx; mov $3,%%ecx; mov $4,%%edx"
++            : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d) : : CLOBBERS);
++}
++
++int main(void)
++{
++    int a, b, c, d;
++    get4(&a, &b, &c, &d);
++    printf("%d %d %d %d\n", a, b, c, d);
++    return 0;
++}
+diff --git a/tests/tests2/178_asm_out_reload.expect b/tests/tests2/178_asm_out_reload.expect
+new file mode 100644
+index 0000000..93a4845
+--- /dev/null
++++ b/tests/tests2/178_asm_out_reload.expect
+@@ -0,0 +1 @@
++1 2 3 4
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 0e7d323..17924f0 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -26,6 +26,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 161_asm_hash_comment.test # x86 asm
+  SKIP += 170_asm_regvar_twice.test # x86 asm
+  SKIP += 171_asm_array_mem.test # x86 asm
++ SKIP += 178_asm_out_reload.test # x86 asm
+ endif
+ ifeq ($(CONFIG_backtrace),no)
+  SKIP += 113_btdll.test

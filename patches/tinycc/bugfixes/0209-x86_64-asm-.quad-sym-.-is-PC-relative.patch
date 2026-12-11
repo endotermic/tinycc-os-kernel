@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 20:14:26 +0200
+Subject: [PATCH] x86_64 asm: .quad sym - . is PC-relative
+
+        .quad x - .
+
+was an R_X86_64_64 to x with the offset of '.' in its section taken
+away from the addend, a wrong value; GNU as writes an R_X86_64_PC64.
+gen_expr64() now does as gen_expr32() does with a PC-relative value.
+---
+ tccasm.c                                  |  8 ++++++++
+ tests/tests2/278_x86_64_quad_pcrel.c      | 19 +++++++++++++++++++
+ tests/tests2/278_x86_64_quad_pcrel.expect |  1 +
+ tests/tests2/Makefile                     |  6 +++---
+ 4 files changed, 31 insertions(+), 3 deletions(-)
+ create mode 100644 tests/tests2/278_x86_64_quad_pcrel.c
+ create mode 100644 tests/tests2/278_x86_64_quad_pcrel.expect
+
+diff --git a/tccasm.c b/tccasm.c
+index 3932467..ed6e4b5 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -50,6 +50,14 @@ ST_FUNC void gen_addr64(int r, Sym *sym, int64_t c)
+ 
+ ST_FUNC void gen_expr64(ExprValue *pe)
+ {
++#ifdef TCC_TARGET_X86_64
++    if (pe->pcrel) {
++        /* "sym - .": PC-relative, as with GNU as */
++        greloca(cur_text_section, pe->sym, ind, R_X86_64_PC64, pe->v + ind);
++        gen_le32(0), gen_le32(0);
++        return;
++    }
++#endif
+     gen_addr64(pe->sym ? VT_SYM : 0, pe->sym, pe->v);
+ }
+ #endif
+diff --git a/tests/tests2/278_x86_64_quad_pcrel.c b/tests/tests2/278_x86_64_quad_pcrel.c
+new file mode 100644
+index 0000000..4bc0957
+--- /dev/null
++++ b/tests/tests2/278_x86_64_quad_pcrel.c
+@@ -0,0 +1,19 @@
++/* ".quad sym - .", also with a label defined later: PC-relative
++   (R_X86_64_PC64), as with GNU as */
++#include <stdio.h>
++
++int x278 = 7;
++extern long long q278[];
++__asm__(".pushsection .data.q278,\"aw\",@progbits\n"
++        "q278: .quad x278 - .\n"
++        ".quad x278 + 4 - .\n"
++        ".quad x278 - 1f\n"
++        "1: .popsection");
++
++int main(void)
++{
++    printf("%d %d %d\n", *(int *)((char *)&q278[0] + q278[0]),
++           (char *)&q278[1] + q278[1] == (char *)&x278 + 4,
++           (char *)&q278[3] + q278[2] == (char *)&x278);
++    return 0;
++}
+diff --git a/tests/tests2/278_x86_64_quad_pcrel.expect b/tests/tests2/278_x86_64_quad_pcrel.expect
+new file mode 100644
+index 0000000..d354bc3
+--- /dev/null
++++ b/tests/tests2/278_x86_64_quad_pcrel.expect
+@@ -0,0 +1 @@
++7 1 1
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 396d399..8b1d44d 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -31,7 +31,7 @@ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test # x86_64 ELF objects
+  SKIP += 248_x86_64_ms_abi.test 249_x86_64_mcmodel_large.test # x86_64 ELF
+  SKIP += 257_int128.test # x86_64 SysV
+- SKIP += 226_asm_xmm.test 243_asm_mem_high_reg.test 253_x86_64_asm_rip_imm.test # x86_64 asm
++ SKIP += 226_asm_xmm.test 243_asm_mem_high_reg.test 253_x86_64_asm_rip_imm.test 278_x86_64_quad_pcrel.test # x86_64 asm
+ endif
+ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 85_asm-outside-function.test # x86 asm
+@@ -90,7 +90,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 212_builtin_trap.test # fork
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+  SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
+- SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test # ELF sections
++ SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 278_x86_64_quad_pcrel.test # ELF sections
+  SKIP += 257_int128.test # no __int128
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+@@ -106,7 +106,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 266_x86_64_reloc32.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
+- SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test # ELF sections
++ SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 278_x86_64_quad_pcrel.test # ELF sections
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+ endif
+ ifeq ($(CONFIG_pie),yes)

@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 14:58:36 +0200
+Subject: [PATCH] tccgen: __auto_type
+
+GNU C's __auto_type takes the type of its initializer, which is
+parsed once without code for it.  As with gcc, arrays and functions
+decay, the top-level qualifiers are dropped, and a bit-field is an
+error.
+---
+ tcc.h                             |  1 +
+ tccgen.c                          | 24 ++++++++++++++++++++++++
+ tcctok.h                          |  1 +
+ tests/tests2/204_auto_type.c      | 23 +++++++++++++++++++++++
+ tests/tests2/204_auto_type.expect |  3 +++
+ 5 files changed, 52 insertions(+)
+ create mode 100644 tests/tests2/204_auto_type.c
+ create mode 100644 tests/tests2/204_auto_type.expect
+
+diff --git a/tcc.h b/tcc.h
+index 1896fc9..9403468 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -677,6 +677,7 @@ typedef struct AttributeDef {
+     int asm_label; /* associated asm label */
+     char attr_mode; /* __attribute__((__mode__(...))) */
+     char new_section; /* section is new */
++    char auto_type; /* __auto_type */
+ } AttributeDef;
+ 
+ /* inline functions */
+diff --git a/tccgen.c b/tccgen.c
+index b552c98..afaf06c 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -4871,6 +4871,11 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
+         case TOK_INT:
+             u = VT_INT;
+             goto basic_type;
++        case TOK_AUTO_TYPE:
++            /* the type of the initializer, see decl_initializer_alloc() */
++            ad->auto_type = 1;
++            u = VT_INT;
++            goto basic_type;
+         case TOK_ALIGNAS:
+             { int n;
+               AttributeDef ad1;
+@@ -8412,6 +8417,25 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
+ #endif
+     init_params p = {0};
+ 
++    if (ad->auto_type) {
++        /* parse the initializer once without code for its type */
++        if (has_init != 1 || tok == '{')
++            tcc_error("'__auto_type' needs an initializer expression");
++        skip_or_save_block(&init_str);
++        unget_tok(0);
++        begin_macro(init_str, 1);
++        next();
++        expr_type(type, expr_eq);
++        if (type->t & VT_BITFIELD)
++            tcc_error("'__auto_type' with a bit-field");
++        /* arrays and functions decay, the qualifiers go */
++        type->t &= ~(VT_STORAGE | VT_ARRAY | VT_VLA | VT_CONSTANT | VT_VOLATILE);
++        if ((type->t & VT_BTYPE) == VT_FUNC)
++            mk_pointer(type);
++        macro_ptr = init_str->str;
++        next();
++    }
++
+     if (scope == VT_CONST) {
+         /* see if a global symbol was already defined */
+         sym = sym_find(v);
+diff --git a/tcctok.h b/tcctok.h
+index 382f9e8..e4883d5 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -69,6 +69,7 @@
+      DEF(TOK_TYPEOF3, "__typeof__")
+      DEF(TOK_TYPEOF_UNQUAL1, "typeof_unqual")
+      DEF(TOK_TYPEOF_UNQUAL2, "__typeof_unqual__")
++     DEF(TOK_AUTO_TYPE, "__auto_type")
+      DEF(TOK_LABEL, "__label__")
+ 
+ /*********************************************************************/
+diff --git a/tests/tests2/204_auto_type.c b/tests/tests2/204_auto_type.c
+new file mode 100644
+index 0000000..f4eb0f8
+--- /dev/null
++++ b/tests/tests2/204_auto_type.c
+@@ -0,0 +1,23 @@
++/* GNU __auto_type */
++#include <stdio.h>
++
++static int add_one(int x) { return x + 1; }
++const int ci = 7;
++
++int main(void)
++{
++    int arr[4] = { 1, 2, 3, 4 };
++    __auto_type i = 5;
++    __auto_type d = 2.5;
++    __auto_type l = 1LL << 40;
++    __auto_type c = ci;             /* not const */
++    __auto_type p = &ci;            /* const int * */
++    __auto_type a = arr;            /* int * */
++    __auto_type f = add_one;        /* int (*)(int) */
++
++    c = 8;
++    printf("%d %d %d %d\n", (int)sizeof i, (int)sizeof d, (int)sizeof l, (int)sizeof c);
++    printf("%d %g %d %d %d %d\n", i, d, c, *p, a[2], f(41));
++    printf("%d\n", sizeof a == sizeof(int *));
++    return 0;
++}
+diff --git a/tests/tests2/204_auto_type.expect b/tests/tests2/204_auto_type.expect
+new file mode 100644
+index 0000000..83eda0c
+--- /dev/null
++++ b/tests/tests2/204_auto_type.expect
+@@ -0,0 +1,3 @@
++4 8 8 4
++5 2.5 8 7 3 42
++1

@@ -1,0 +1,1317 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 12:46:16 +0200
+Subject: [PATCH] x86-asm: the EVEX forms of the VEX instructions
+
+%zmm0-31, %xmm16-31 and %ymm16-31.  An entry with a VEX form says how
+its EVEX form looks: OPC_EN1 ... OPC_ENV8, the scale of its 8-bit
+displacement (N bytes, or the vector length divided by 1, 2, 4 or 8;
+none: no EVEX form), OPC_EVEXW1, EVEX.W.  The flags come from GNU as,
+asked about each entry.  A zmm operand or a register above 15 takes
+the EVEX prefix.  OPC_EVEX on an SSE entry: a form only EVEX has,
+tried for these operands or when no other form fits (vpsllw $1,(%rax),
+%xmm1; vmovq from memory as GNU as).
+
+Compared with GNU as: 5454 forms in 64-bit code and 1611 in 32-bit
+code, all the same; 3073 invalid ones refused by both.
+---
+ i386-asm.c                             | 136 ++++++---
+ i386-asm.h                             | 373 +++++++++++++------------
+ i386-tok.h                             |  64 +++++
+ tests/tests2/239_x86_vex.c             | 210 +++++++++++++-
+ tests/tests2/239_x86_vex.expect        | 206 ++++++++++++++
+ tests/tests2/240_x86_asm_errors.c      |  30 ++
+ tests/tests2/240_x86_asm_errors.expect |  15 +
+ 7 files changed, 818 insertions(+), 216 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 6e743fa..be1d0d2 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -65,7 +65,23 @@
+ #define OPC_VEX    0x400000 /* an instruction of AVX only, with OPC_NDS too */
+ #define OPC_VEXW   0x800000 /* VEX.W, also in 32-bit code */
+ #define OPC_NDS1  0x1000000 /* VEX.vvvv is the first operand (shlx) */
+-#define OPC_EVEX  0x2000000 /* with OPC_VEX: the EVEX prefix (AVX-512VL) */
++#define OPC_EVEX  0x2000000 /* only the EVEX prefix; with OPC_AVX: a form
++                               tried for zmm, a register above 15, or
++                               when no other form fits */
++/* the EVEX form, by the scale N of its 8-bit displacement (disp8*N):
++   N bytes, or the vector length divided by 1, 2, 4 or 8 */
++#define OPC_EN_SHIFT 26
++#define OPC_EN_MASK (15 << OPC_EN_SHIFT)
++#define OPC_EN1     (1 << OPC_EN_SHIFT)
++#define OPC_EN2     (2 << OPC_EN_SHIFT)
++#define OPC_EN4     (3 << OPC_EN_SHIFT)
++#define OPC_EN8     (4 << OPC_EN_SHIFT)
++#define OPC_EN16    (5 << OPC_EN_SHIFT)
++#define OPC_ENV     (6 << OPC_EN_SHIFT)
++#define OPC_ENV2    (7 << OPC_EN_SHIFT)
++#define OPC_ENV4    (8 << OPC_EN_SHIFT)
++#define OPC_ENV8    (9 << OPC_EN_SHIFT)
++#define OPC_EVEXW1 0x40000000 /* EVEX.W = 1 */
+ 
+ /* in order to compress the operand type, we use specific operands and
+    we or only with EA  */
+@@ -94,7 +110,8 @@ enum {
+     OPT_DX,     /* %dx register */
+     OPT_ADDR,   /* OP_EA with only offset */
+     OPT_INDIR,  /* *(expr) */
+-    OPT_YMM,    /* %ymm0-15, of the VEX form of an SSE instruction */
++    OPT_YMM,    /* %ymm0-31, of the VEX form of an SSE instruction */
++    OPT_ZMM,    /* %zmm0-31, matched as OPT_YMM */
+     /* composite types */
+     OPT_COMPOSITE_FIRST,
+     OPT_IM,     /* IM8 | IM16 | IM32 */
+@@ -117,6 +134,7 @@ enum {
+ #define OP_MMX    (1 << OPT_MMX)
+ #define OP_SSE    (1 << OPT_SSE)
+ #define OP_YMM    (1 << OPT_YMM)
++#define OP_ZMM    (1 << OPT_ZMM)
+ #define OP_CR     (1 << OPT_CR)
+ #define OP_TR     (1 << OPT_TR)
+ #define OP_DB     (1 << OPT_DB)
+@@ -416,6 +434,13 @@ static void parse_operand(TCCState *s1, Operand *op)
+                    && (CODE64 || tok <= TOK_ASM_ymm7)) {
+             op->type = OP_YMM;
+             op->reg = tok - TOK_ASM_ymm0;
++        } else if (CODE64 && tok >= TOK_ASM_xmm16 && tok <= TOK_ASM_ymm31) {
++            op->type = tok <= TOK_ASM_xmm31 ? OP_SSE : OP_YMM;
++            op->reg = 16 + (tok - TOK_ASM_xmm16) % 16;
++        } else if (tok >= TOK_ASM_zmm0 && tok <= TOK_ASM_zmm31
++                   && (CODE64 || tok <= TOK_ASM_zmm7)) {
++            op->type = OP_ZMM;
++            op->reg = tok - TOK_ASM_zmm0;
+         } else if (CODE64 && (op->reg = asm_parse_numeric_reg(tok, &op->type)) >= 0) {
+ 	    ;
+         } else {
+@@ -858,8 +883,9 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+     int opsize, p66;
+     int rex64;
+     /* the VEX form: the v mnemonic, the index, register and width of the
+-       vvvv operand, the ymm operands, VEX.L */
+-    int vex, vi, vreg, vy, ymm, l;
++       vvvv operand, the ymm and the zmm operands (zmm ones are ymm too),
++       VEX.L, the EVEX prefix */
++    int vex, vi, vreg, vy, vz, ymm, zmm, l, evex;
+ 
+     maybe_print_stats();
+     disp8_n = 1;
+@@ -926,7 +952,13 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+         ops[0].type = OP_IM64;
+ 
+     s = 0; /* avoid warning */
+-    vex = ymm = vi = 0;
++    vex = ymm = zmm = vi = evex = 0;
++    for (i = 0; i < nb_ops; i++) {
++        if (ops[i].type & OP_ZMM)
++            ops[i].type = OP_YMM, zmm |= 1 << i;
++        if ((ops[i].type & (OP_SSE | OP_YMM)) && (zmm & (1 << i) || ops[i].reg >= 16))
++            evex = 1;
++    }
+ 
+ again:
+     /* optimize matching by using a lookup table (no hashing is needed
+@@ -939,6 +971,9 @@ again:
+             continue;
+         if (vex && !(pa->instr_type & OPC_AVX))
+             continue;
++        if ((pa->instr_type & (OPC_AVX | OPC_EVEX)) == (OPC_AVX | OPC_EVEX)
++            && !(vex && evex))
++            continue;
+         s = 0;
+         if (it == OPC_FARITH) {
+             v = opcode - pa->sym;
+@@ -1062,16 +1097,24 @@ again:
+                 goto next;
+ 	    alltypes |= ops[j].type;
+         }
+-        /* VEX.vvvv: a register like the destination */
+-        if (vi >= 0 && !(ops[vi].type & op_type[pa->nb_ops - 1]
+-                         & (OP_SSE | OP_YMM | OP_REG32 | OP_REG64)))
+-            goto next;
++        /* VEX.vvvv: a register like the destination, a vector one when
++           the destination is only memory (vpsllw $1,(%rax),%xmm1) */
++        if (vi >= 0) {
++            v = op_type[pa->nb_ops - 1] & (OP_SSE | OP_YMM | OP_REG32 | OP_REG64);
++            if (!(ops[vi].type & (v ? v : OP_SSE | OP_YMM)))
++                goto next;
++        }
+         (void)alltypes; /* maybe unused */
+         /* all is matching ! */
+         break;
+     next: ;
+     }
+     if (pa->sym == 0) {
++        if (vex && !evex) {
++            /* the forms only EVEX has (vpsllw $1,(%rax),%xmm1) */
++            evex = 1;
++            goto again;
++        }
+         if (vex) {
+             for (pa = asm_instrs; pa->sym && !(pa->sym == opcode
+                  && (pa->instr_type & OPC_AVX)); pa++)
+@@ -1115,7 +1158,7 @@ again:
+             tcc_error("unknown opcode '%s'", ts->str);
+         }
+     }
+-    l = vreg = vy = 0;
++    l = vreg = vy = vz = 0;
+     if (pa->instr_type & OPC_VEX) {
+         vex = opcode;
+         for (i = 0; i < nb_ops; i++)
+@@ -1131,15 +1174,24 @@ again:
+         if (vi >= 0) {
+             vreg = ops[vi].reg;
+             vy = ymm >> vi & 1;
++            vz = zmm >> vi & 1;
+             for (i = vi; i < nb_ops - 1; i++)
+                 ops[i] = ops[i + 1];
+             ymm = (ymm & ((1 << vi) - 1)) | (ymm >> (vi + 1) << vi);
++            zmm = (zmm & ((1 << vi) - 1)) | (zmm >> (vi + 1) << vi);
+             nb_ops--;
+         }
+-        l = vy || ymm || opcode == TOK_ASM_vzeroall;
++        l = vz || zmm ? 2 : vy || ymm || opcode == TOK_ASM_vzeroall;
++        /* EVEX: for zmm or a register above 15 */
++        evex = (pa->instr_type & OPC_EVEX) || l == 2 || vreg >= 16;
++        for (i = 0; i < nb_ops; i++)
++            if ((ops[i].type & OP_SSE) && ops[i].reg >= 16)
++                evex = 1;
++        if (evex && !(pa->instr_type & OPC_EN_MASK))
++            tcc_error("bad operand with opcode '%s'", get_tok_str(vex, NULL));
+         /* a register to register move: the form with the r/m register
+            below 8, which fits the 2-byte prefix, as GNU as */
+-        if (nb_ops == 2 && (ops[0].type & ops[1].type & OP_SSE)
++        if (!evex && nb_ops == 2 && (ops[0].type & ops[1].type & OP_SSE)
+             && ops[!(op_type[0] & OP_EA)].reg >= 8
+             && ops[!!(op_type[0] & OP_EA)].reg < 8) {
+             const ASMInstr *pa2;
+@@ -1156,6 +1208,9 @@ again:
+             }
+         }
+     }
++    for (i = 0; i < nb_ops && !vex; i++)
++        if ((ops[i].type & OP_SSE) && ops[i].reg >= 16)
++            tcc_error("bad operand with opcode '%s'", get_tok_str(opcode, NULL));
+     /* if the size is unknown, then evaluate it (OPC_B or OPC_WL case) */
+     autosize = NBWLX-1;
+     /* XXX the autosize should rather be zero, to not have to adjust this
+@@ -1389,34 +1444,49 @@ again:
+         }
+     }
+     if (vex) {
+-        int r = 0, x = 0, b = 0;
+-        /* all of xmm or all of ymm registers, but the r/m of OPC_XMMRM */
+-        for (i = 0; i < nb_ops; i++)
+-            if ((ops[i].type & OP_SSE) && (ymm >> i & 1)
+-                != (l && !(i == modrm_index && (pa->instr_type & OPC_XMMRM))))
++        int r = 0, r2 = 0, x = 0, b = 0, w, en;
++        en = (pa->instr_type & OPC_EN_MASK) >> OPC_EN_SHIFT;
++        /* all of the same width, but the r/m of OPC_XMMRM: xmm, or ymm
++           for a zmm destination of half its size */
++        for (i = 0; i < nb_ops; i++) {
++            if (!(ops[i].type & OP_SSE))
++                continue;
++            w = (zmm >> i & 1) ? 2 : ymm >> i & 1;
++            if (w != (i == modrm_index && (pa->instr_type & OPC_XMMRM)
++                      ? l == 2 && en == 7 : l))
+                 break;
+-        if (i < nb_ops || (vi >= 0 && vy != l)
++        }
++        if (i < nb_ops || (vi >= 0 && (vz ? 2 : vy) != l)
+             || (l && (pa->instr_type & OPC_AVX128)))
+             tcc_error("bad operand with opcode '%s'", get_tok_str(vex, NULL));
+-        if (modreg_index >= 0 && ops[modreg_index].reg >= 8)
+-            r = 1, ops[modreg_index].reg -= 8;
+-        if (modrm_index >= 0 && ops[modrm_index].reg >= 8)
+-            b = 1, ops[modrm_index].reg -= 8;
+-        if (modrm_index >= 0 && (ops[modrm_index].type & OP_EA)
+-            && ops[modrm_index].reg2 >= 8)
+-            x = 1, ops[modrm_index].reg2 -= 8;
++        if (modreg_index >= 0) {
++            r = ops[modreg_index].reg >> 3 & 1;
++            r2 = ops[modreg_index].reg >> 4 & 1;
++            ops[modreg_index].reg &= 7;
++        }
++        if (modrm_index >= 0 && (ops[modrm_index].type & OP_EA)) {
++            if (ops[modrm_index].reg >= 8)
++                b = 1, ops[modrm_index].reg -= 8;
++            if (ops[modrm_index].reg2 >= 8)
++                x = 1, ops[modrm_index].reg2 -= 8;
++        } else if (modrm_index >= 0) {
++            b = ops[modrm_index].reg >> 3 & 1;
++            x = ops[modrm_index].reg >> 4 & 1;
++            ops[modrm_index].reg &= 7;
++        }
+         v |= (pa->instr_type & OPC_0F38 ? 2 : pa->instr_type & OPC_0F3A ? 3 : 1) << 8;
+-        rex64 |= !!(pa->instr_type & OPC_VEXW);
+-        if (pa->instr_type & OPC_EVEX) {
++        if (evex) {
+             /* 62, R X B R' 0 0 m m, W vvvv 1 pp, z L'L b V' aaa: no mask,
+-               no broadcast, registers below 16 */
++               no broadcast */
+             g(0x62);
+-            g(!r << 7 | !x << 6 | !b << 5 | 0x10 | v >> 8);
+-            g(rex64 << 7 | (~vreg & 15) << 3 | 4 | p);
+-            g(l << 5 | 8);
+-            disp8_n = 16 << l;
++            g(!r << 7 | !x << 6 | !b << 5 | !r2 << 4 | v >> 8);
++            g((rex64 || (pa->instr_type & OPC_EVEXW1)) << 7
++              | (~vreg & 15) << 3 | 4 | p);
++            g(l << 5 | !(vreg & 16) << 3);
++            disp8_n = en < 6 ? 1 << (en - 1) : (16 << l) >> (en - 6);
+         } else
+-            asm_vex(v >> 8, p, rex64, l, r, x, b, vreg);
++            asm_vex(v >> 8, p, rex64 || (pa->instr_type & OPC_VEXW),
++                    l, r, x, b, vreg);
+         v &= 0xff;
+     } else
+         asm_rex (rex64, ops, nb_ops, op_type, modreg_index, modrm_index);
+diff --git a/i386-asm.h b/i386-asm.h
+index f85d8f2..cfa0be1 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -537,30 +537,31 @@ ALT(DEF_ASM_OP2(cmovo, 0x0f40, 0, OPC_MODRM | OPC_TEST | OPC_WLX, OPT_REGW | OPT
+ 
+     /* mmx */
+     DEF_ASM_OP0(emms, 0x0f77) /* must be last OP0 */
+-    DEF_ASM_OP2(movd, 0x0f6e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128, OPT_EA | OPT_REG32, OPT_MMXSSE )
++    DEF_ASM_OP2(movd, 0x0f6e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN4, OPT_EA | OPT_REG32, OPT_MMXSSE )
+     /* movd shouldn't accept REG64, but AMD64 spec uses it for 32 and 64 bit
+        moves, so let's be compatible. */
+ ALT(DEF_ASM_OP2(movd, 0x0f6e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128, OPT_EA | OPT_REG64, OPT_MMXSSE ))
+-ALT(DEF_ASM_OP2(movq, 0x0f6e, 0, OPC_MODRM | OPC_48 | OPC_AVX | OPC_AVX128, OPT_REG64, OPT_MMXSSE ))
++ALT(DEF_ASM_OP2(movq, 0x0f6e, 0, OPC_MODRM | OPC_48 | OPC_AVX | OPC_AVX128 | OPC_ENV | OPC_EVEXW1, OPT_REG64, OPT_MMXSSE ))
+ ALT(DEF_ASM_OP2(movq, 0x0f6f, 0, OPC_MODRM, OPT_EA | OPT_MMX, OPT_MMX ))
+-ALT(DEF_ASM_OP2(movd, 0x0f7e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128, OPT_MMXSSE, OPT_EA | OPT_REG32 ))
++ALT(DEF_ASM_OP2(movd, 0x0f7e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN4, OPT_MMXSSE, OPT_EA | OPT_REG32 ))
+ ALT(DEF_ASM_OP2(movd, 0x0f7e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128, OPT_MMXSSE, OPT_EA | OPT_REG64 ))
+ ALT(DEF_ASM_OP2(movq, 0x0f7f, 0, OPC_MODRM, OPT_MMX, OPT_EA | OPT_MMX ))
+-ALT(DEF_ASM_OP2(movq, 0xf30f7e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128, OPT_EA | OPT_SSE, OPT_SSE ))
+-ALT(DEF_ASM_OP2(movq, 0x660fd6, 0, OPC_MODRM | OPC_AVX | OPC_AVX128, OPT_SSE, OPT_EA | OPT_SSE ))
+-ALT(DEF_ASM_OP2(movq, 0x0f7e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128, OPT_MMXSSE, OPT_EA | OPT_REG64 ))
+-
+-    DEF_ASM_OP2(packssdw, 0x0f6b, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(packsswb, 0x0f63, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(packuswb, 0x0f67, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(paddb, 0x0ffc, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(paddw, 0x0ffd, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(paddd, 0x0ffe, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(paddq, 0x0fd4, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(paddsb, 0x0fec, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(paddsw, 0x0fed, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(paddusb, 0x0fdc, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(paddusw, 0x0fdd, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++ALT(DEF_ASM_OP2(movq, 0x660f6e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EVEX | OPC_EN8 | OPC_EVEXW1, OPT_EA, OPT_SSE ))
++ALT(DEF_ASM_OP2(movq, 0xf30f7e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN8 | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE ))
++ALT(DEF_ASM_OP2(movq, 0x660fd6, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN8 | OPC_EVEXW1, OPT_SSE, OPT_EA | OPT_SSE ))
++ALT(DEF_ASM_OP2(movq, 0x0f7e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN8 | OPC_EVEXW1, OPT_MMXSSE, OPT_EA | OPT_REG64 ))
++
++    DEF_ASM_OP2(packssdw, 0x0f6b, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(packsswb, 0x0f63, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(packuswb, 0x0f67, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(paddb, 0x0ffc, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(paddw, 0x0ffd, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(paddd, 0x0ffe, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(paddq, 0x0fd4, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(paddsb, 0x0fec, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(paddsw, 0x0fed, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(paddusb, 0x0fdc, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(paddusw, 0x0fdd, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(pand, 0x0fdb, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(pandn, 0x0fdf, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(pcmpeqb, 0x0f74, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+@@ -569,167 +570,177 @@ ALT(DEF_ASM_OP2(movq, 0x0f7e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128, OPT_MMXSSE, O
+     DEF_ASM_OP2(pcmpgtb, 0x0f64, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(pcmpgtw, 0x0f65, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(pcmpgtd, 0x0f66, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(pmaddwd, 0x0ff5, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(pmulhw, 0x0fe5, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(pmullw, 0x0fd5, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(pmulhuw, 0x0fe4, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(pmuludq, 0x0ff4, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(psadbw, 0x0ff6, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP3(pinsrw, 0x0fc4, 0, OPC_MODRM | OPC_AVXN | OPC_AVX128, OPT_IM8, OPT_EA | OPT_REG32, OPT_MMXSSE )
+-    DEF_ASM_OP3(pextrw, 0x0fc5, 0, OPC_MODRM | OPC_AVX | OPC_AVX128, OPT_IM8, OPT_MMXSSE, OPT_REG32 )
+-ALT(DEF_ASM_OP3(pextrw, 0x6615, 0, OPC_MODRM | OPC_0F3A | OPC_AVX | OPC_AVX128, OPT_IM8, OPT_SSE, OPT_EA ))
++    DEF_ASM_OP2(pmaddwd, 0x0ff5, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(pmulhw, 0x0fe5, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(pmullw, 0x0fd5, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(pmulhuw, 0x0fe4, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(pmuludq, 0x0ff4, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(psadbw, 0x0ff6, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP3(pinsrw, 0x0fc4, 0, OPC_MODRM | OPC_AVXN | OPC_AVX128 | OPC_EN2, OPT_IM8, OPT_EA | OPT_REG32, OPT_MMXSSE )
++    DEF_ASM_OP3(pextrw, 0x0fc5, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_ENV, OPT_IM8, OPT_MMXSSE, OPT_REG32 )
++ALT(DEF_ASM_OP3(pextrw, 0x6615, 0, OPC_MODRM | OPC_0F3A | OPC_AVX | OPC_AVX128 | OPC_EN2, OPT_IM8, OPT_SSE, OPT_EA ))
+     DEF_ASM_OP2(por, 0x0feb, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(psllw, 0x0ff1, 0, OPC_MODRM | OPC_AVXN | OPC_XMMRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-ALT(DEF_ASM_OP2(psllw, 0x0f71, 6, OPC_MODRM | OPC_AVXN, OPT_IM8, OPT_MMXSSE ))
+-    DEF_ASM_OP2(pslld, 0x0ff2, 0, OPC_MODRM | OPC_AVXN | OPC_XMMRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-ALT(DEF_ASM_OP2(pslld, 0x0f72, 6, OPC_MODRM | OPC_AVXN, OPT_IM8, OPT_MMXSSE ))
+-    DEF_ASM_OP2(psllq, 0x0ff3, 0, OPC_MODRM | OPC_AVXN | OPC_XMMRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-ALT(DEF_ASM_OP2(psllq, 0x0f73, 6, OPC_MODRM | OPC_AVXN, OPT_IM8, OPT_MMXSSE ))
+-    DEF_ASM_OP2(psraw, 0x0fe1, 0, OPC_MODRM | OPC_AVXN | OPC_XMMRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-ALT(DEF_ASM_OP2(psraw, 0x0f71, 4, OPC_MODRM | OPC_AVXN, OPT_IM8, OPT_MMXSSE ))
+-    DEF_ASM_OP2(psrad, 0x0fe2, 0, OPC_MODRM | OPC_AVXN | OPC_XMMRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-ALT(DEF_ASM_OP2(psrad, 0x0f72, 4, OPC_MODRM | OPC_AVXN, OPT_IM8, OPT_MMXSSE ))
+-    DEF_ASM_OP2(psrlw, 0x0fd1, 0, OPC_MODRM | OPC_AVXN | OPC_XMMRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-ALT(DEF_ASM_OP2(psrlw, 0x0f71, 2, OPC_MODRM | OPC_AVXN, OPT_IM8, OPT_MMXSSE ))
+-    DEF_ASM_OP2(psrld, 0x0fd2, 0, OPC_MODRM | OPC_AVXN | OPC_XMMRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-ALT(DEF_ASM_OP2(psrld, 0x0f72, 2, OPC_MODRM | OPC_AVXN, OPT_IM8, OPT_MMXSSE ))
+-    DEF_ASM_OP2(psrlq, 0x0fd3, 0, OPC_MODRM | OPC_AVXN | OPC_XMMRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-ALT(DEF_ASM_OP2(psrlq, 0x0f73, 2, OPC_MODRM | OPC_AVXN, OPT_IM8, OPT_MMXSSE ))
+-    DEF_ASM_OP2(psubb, 0x0ff8, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(psubw, 0x0ff9, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(psubd, 0x0ffa, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(psubq, 0x0ffb, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(psubsb, 0x0fe8, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(psubsw, 0x0fe9, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(psubusb, 0x0fd8, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(psubusw, 0x0fd9, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(punpckhbw, 0x0f68, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(punpckhwd, 0x0f69, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(punpckhdq, 0x0f6a, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(punpcklbw, 0x0f60, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(punpcklwd, 0x0f61, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(punpckldq, 0x0f62, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(psllw, 0x0ff1, 0, OPC_MODRM | OPC_AVXN | OPC_XMMRM | OPC_EN16, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++ALT(DEF_ASM_OP2(psllw, 0x0f71, 6, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_IM8, OPT_MMXSSE ))
++ALT(DEF_ASM_OP2(psllw, 0x660f71, 6, OPC_MODRM | OPC_AVXN | OPC_EVEX | OPC_ENV, OPT_IM8, OPT_EA))
++    DEF_ASM_OP2(pslld, 0x0ff2, 0, OPC_MODRM | OPC_AVXN | OPC_XMMRM | OPC_EN16, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++ALT(DEF_ASM_OP2(pslld, 0x0f72, 6, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_IM8, OPT_MMXSSE ))
++ALT(DEF_ASM_OP2(pslld, 0x660f72, 6, OPC_MODRM | OPC_AVXN | OPC_EVEX | OPC_ENV, OPT_IM8, OPT_EA))
++    DEF_ASM_OP2(psllq, 0x0ff3, 0, OPC_MODRM | OPC_AVXN | OPC_XMMRM | OPC_EN16 | OPC_EVEXW1, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++ALT(DEF_ASM_OP2(psllq, 0x0f73, 6, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_IM8, OPT_MMXSSE ))
++ALT(DEF_ASM_OP2(psllq, 0x660f73, 6, OPC_MODRM | OPC_AVXN | OPC_EVEX | OPC_ENV | OPC_EVEXW1, OPT_IM8, OPT_EA))
++    DEF_ASM_OP2(psraw, 0x0fe1, 0, OPC_MODRM | OPC_AVXN | OPC_XMMRM | OPC_EN16, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++ALT(DEF_ASM_OP2(psraw, 0x0f71, 4, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_IM8, OPT_MMXSSE ))
++ALT(DEF_ASM_OP2(psraw, 0x660f71, 4, OPC_MODRM | OPC_AVXN | OPC_EVEX | OPC_ENV, OPT_IM8, OPT_EA))
++    DEF_ASM_OP2(psrad, 0x0fe2, 0, OPC_MODRM | OPC_AVXN | OPC_XMMRM | OPC_EN16, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++ALT(DEF_ASM_OP2(psrad, 0x0f72, 4, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_IM8, OPT_MMXSSE ))
++ALT(DEF_ASM_OP2(psrad, 0x660f72, 4, OPC_MODRM | OPC_AVXN | OPC_EVEX | OPC_ENV, OPT_IM8, OPT_EA))
++    DEF_ASM_OP2(psrlw, 0x0fd1, 0, OPC_MODRM | OPC_AVXN | OPC_XMMRM | OPC_EN16, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++ALT(DEF_ASM_OP2(psrlw, 0x0f71, 2, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_IM8, OPT_MMXSSE ))
++ALT(DEF_ASM_OP2(psrlw, 0x660f71, 2, OPC_MODRM | OPC_AVXN | OPC_EVEX | OPC_ENV, OPT_IM8, OPT_EA))
++    DEF_ASM_OP2(psrld, 0x0fd2, 0, OPC_MODRM | OPC_AVXN | OPC_XMMRM | OPC_EN16, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++ALT(DEF_ASM_OP2(psrld, 0x0f72, 2, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_IM8, OPT_MMXSSE ))
++ALT(DEF_ASM_OP2(psrld, 0x660f72, 2, OPC_MODRM | OPC_AVXN | OPC_EVEX | OPC_ENV, OPT_IM8, OPT_EA))
++    DEF_ASM_OP2(psrlq, 0x0fd3, 0, OPC_MODRM | OPC_AVXN | OPC_XMMRM | OPC_EN16 | OPC_EVEXW1, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++ALT(DEF_ASM_OP2(psrlq, 0x0f73, 2, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_IM8, OPT_MMXSSE ))
++ALT(DEF_ASM_OP2(psrlq, 0x660f73, 2, OPC_MODRM | OPC_AVXN | OPC_EVEX | OPC_ENV | OPC_EVEXW1, OPT_IM8, OPT_EA))
++    DEF_ASM_OP2(psubb, 0x0ff8, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(psubw, 0x0ff9, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(psubd, 0x0ffa, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(psubq, 0x0ffb, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(psubsb, 0x0fe8, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(psubsw, 0x0fe9, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(psubusb, 0x0fd8, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(psubusw, 0x0fd9, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(punpckhbw, 0x0f68, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(punpckhwd, 0x0f69, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(punpckhdq, 0x0f6a, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(punpcklbw, 0x0f60, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(punpcklwd, 0x0f61, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(punpckldq, 0x0f62, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(pxor, 0x0fef, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+ 
+     /* sse */
+     DEF_ASM_OP1(ldmxcsr, 0x0fae, 2, OPC_MODRM, OPT_EA)
+     DEF_ASM_OP1(stmxcsr, 0x0fae, 3, OPC_MODRM, OPT_EA)
+-    DEF_ASM_OP2(movups, 0x0f10, 0, OPC_MODRM | OPC_AVX, OPT_EA | OPT_SSE, OPT_SSE )
+-ALT(DEF_ASM_OP2(movups, 0x0f11, 0, OPC_MODRM | OPC_AVX, OPT_SSE, OPT_EA ))
+-    DEF_ASM_OP2(movaps, 0x0f28, 0, OPC_MODRM | OPC_AVX, OPT_EA | OPT_SSE, OPT_SSE )
+-ALT(DEF_ASM_OP2(movaps, 0x0f29, 0, OPC_MODRM | OPC_AVX, OPT_SSE, OPT_EA ))
++    DEF_ASM_OP2(movups, 0x0f10, 0, OPC_MODRM | OPC_AVX | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE )
++ALT(DEF_ASM_OP2(movups, 0x0f11, 0, OPC_MODRM | OPC_AVX | OPC_ENV, OPT_SSE, OPT_EA ))
++    DEF_ASM_OP2(movaps, 0x0f28, 0, OPC_MODRM | OPC_AVX | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE )
++ALT(DEF_ASM_OP2(movaps, 0x0f29, 0, OPC_MODRM | OPC_AVX | OPC_ENV, OPT_SSE, OPT_EA ))
+     DEF_ASM_OP2(movhps, 0x0f16, 0, OPC_MODRM, OPT_EA | OPT_REG32, OPT_SSE )
+ ALT(DEF_ASM_OP2(movhps, 0x0f17, 0, OPC_MODRM, OPT_SSE, OPT_EA | OPT_REG32 ))
+-    DEF_ASM_OP2(addps, 0x0f58, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE )
++    DEF_ASM_OP2(addps, 0x0f58, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE )
+     DEF_ASM_OP2(cvtpi2ps, 0x0f2a, 0, OPC_MODRM, OPT_EA | OPT_MMX, OPT_SSE )
+     DEF_ASM_OP2(cvtps2pi, 0x0f2d, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_MMX )
+-    DEF_ASM_OP2(cvtss2si, 0xf30f2d, 0, OPC_MODRM | OPC_AVX | OPC_AVX128, OPT_EA | OPT_SSE, OPT_REG32 )
+-ALT(DEF_ASM_OP2(cvtss2si, 0xf30f2d, 0, OPC_MODRM | OPC_48 | OPC_AVX | OPC_AVX128, OPT_EA | OPT_SSE, OPT_REG64 ))
+-    DEF_ASM_OP2(cvtsd2si, 0xf20f2d, 0, OPC_MODRM | OPC_AVX | OPC_AVX128, OPT_EA | OPT_SSE, OPT_REG32 )
+-ALT(DEF_ASM_OP2(cvtsd2si, 0xf20f2d, 0, OPC_MODRM | OPC_48 | OPC_AVX | OPC_AVX128, OPT_EA | OPT_SSE, OPT_REG64 ))
++    DEF_ASM_OP2(cvtss2si, 0xf30f2d, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN4, OPT_EA | OPT_SSE, OPT_REG32 )
++ALT(DEF_ASM_OP2(cvtss2si, 0xf30f2d, 0, OPC_MODRM | OPC_48 | OPC_AVX | OPC_AVX128 | OPC_EN4 | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_REG64 ))
++    DEF_ASM_OP2(cvtsd2si, 0xf20f2d, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN8, OPT_EA | OPT_SSE, OPT_REG32 )
++ALT(DEF_ASM_OP2(cvtsd2si, 0xf20f2d, 0, OPC_MODRM | OPC_48 | OPC_AVX | OPC_AVX128 | OPC_EN8 | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_REG64 ))
+     DEF_ASM_OP2(cvttps2pi, 0x0f2c, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_MMX )
+-    DEF_ASM_OP2(andps, 0x0f54, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE )
+-    DEF_ASM_OP2(divps, 0x0f5e, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE )
+-    DEF_ASM_OP2(maxps, 0x0f5f, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE )
+-    DEF_ASM_OP2(minps, 0x0f5d, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE )
+-    DEF_ASM_OP2(mulps, 0x0f59, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE )
+-    DEF_ASM_OP2(pavgb, 0x0fe0, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(pavgw, 0x0fe3, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(pmaxsw, 0x0fee, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(pmaxub, 0x0fde, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(pminsw, 0x0fea, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(pminub, 0x0fda, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(andps, 0x0f54, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE )
++    DEF_ASM_OP2(divps, 0x0f5e, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE )
++    DEF_ASM_OP2(maxps, 0x0f5f, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE )
++    DEF_ASM_OP2(minps, 0x0f5d, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE )
++    DEF_ASM_OP2(mulps, 0x0f59, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE )
++    DEF_ASM_OP2(pavgb, 0x0fe0, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(pavgw, 0x0fe3, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(pmaxsw, 0x0fee, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(pmaxub, 0x0fde, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(pminsw, 0x0fea, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(pminub, 0x0fda, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(rcpss, 0xf30f53, 0, OPC_MODRM | OPC_AVXN | OPC_AVX128, OPT_EA | OPT_SSE, OPT_SSE )
+     DEF_ASM_OP2(rsqrtps, 0x0f52, 0, OPC_MODRM | OPC_AVX, OPT_EA | OPT_SSE, OPT_SSE )
+-    DEF_ASM_OP2(sqrtps, 0x0f51, 0, OPC_MODRM | OPC_AVX, OPT_EA | OPT_SSE, OPT_SSE )
+-    DEF_ASM_OP2(sqrtss, 0xf30f51, 0, OPC_MODRM | OPC_AVXN | OPC_AVX128, OPT_EA | OPT_SSE, OPT_SSE )
+-    DEF_ASM_OP2(subps, 0x0f5c, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE )
+-    DEF_ASM_OP2(xorps, 0x0f57, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(movhlps, 0x0f12, 0, OPC_MODRM | OPC_AVXN | OPC_AVX128, OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(movlhps, 0x0f16, 0, OPC_MODRM | OPC_AVXN | OPC_AVX128, OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP3(shufps, 0x0fc6, 0, OPC_MODRM | OPC_AVXN, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(andnps, 0x0f55, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(orps, 0x0f56, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(unpcklps, 0x0f14, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(unpckhps, 0x0f15, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(sqrtps, 0x0f51, 0, OPC_MODRM | OPC_AVX | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE )
++    DEF_ASM_OP2(sqrtss, 0xf30f51, 0, OPC_MODRM | OPC_AVXN | OPC_AVX128 | OPC_EN4, OPT_EA | OPT_SSE, OPT_SSE )
++    DEF_ASM_OP2(subps, 0x0f5c, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE )
++    DEF_ASM_OP2(xorps, 0x0f57, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(movhlps, 0x0f12, 0, OPC_MODRM | OPC_AVXN | OPC_AVX128 | OPC_ENV, OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(movlhps, 0x0f16, 0, OPC_MODRM | OPC_AVXN | OPC_AVX128 | OPC_ENV, OPT_SSE, OPT_SSE)
++    DEF_ASM_OP3(shufps, 0x0fc6, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(andnps, 0x0f55, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(orps, 0x0f56, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(unpcklps, 0x0f14, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(unpckhps, 0x0f15, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
+ 
+     /* sse2 */
+     DEF_ASM_OP2(movdqa, 0x660f6f, 0, OPC_MODRM | OPC_AVX, OPT_EA | OPT_SSE, OPT_SSE)
+ ALT(DEF_ASM_OP2(movdqa, 0x660f7f, 0, OPC_MODRM | OPC_AVX, OPT_SSE, OPT_EA))
+     DEF_ASM_OP2(movdqu, 0xf30f6f, 0, OPC_MODRM | OPC_AVX, OPT_EA | OPT_SSE, OPT_SSE)
+ ALT(DEF_ASM_OP2(movdqu, 0xf30f7f, 0, OPC_MODRM | OPC_AVX, OPT_SSE, OPT_EA))
+-    DEF_ASM_OP2(movapd, 0x660f28, 0, OPC_MODRM | OPC_AVX, OPT_EA | OPT_SSE, OPT_SSE)
+-ALT(DEF_ASM_OP2(movapd, 0x660f29, 0, OPC_MODRM | OPC_AVX, OPT_SSE, OPT_EA))
+-    DEF_ASM_OP2(movupd, 0x660f10, 0, OPC_MODRM | OPC_AVX, OPT_EA | OPT_SSE, OPT_SSE)
+-ALT(DEF_ASM_OP2(movupd, 0x660f11, 0, OPC_MODRM | OPC_AVX, OPT_SSE, OPT_EA))
+-    DEF_ASM_OP2(movntdq, 0x660fe7, 0, OPC_MODRM | OPC_AVX, OPT_SSE, OPT_EA)
+-    DEF_ASM_OP2(andpd, 0x660f54, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(andnpd, 0x660f55, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(orpd, 0x660f56, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(xorpd, 0x660f57, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(addpd, 0x660f58, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(mulpd, 0x660f59, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(subpd, 0x660f5c, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(divpd, 0x660f5e, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(unpcklpd, 0x660f14, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(unpckhpd, 0x660f15, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP3(shufpd, 0x660fc6, 0, OPC_MODRM | OPC_AVXN, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(sqrtsd, 0xf20f51, 0, OPC_MODRM | OPC_AVXN | OPC_AVX128, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(punpcklqdq, 0x660f6c, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(punpckhqdq, 0x660f6d, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP3(pshufd, 0x660f70, 0, OPC_MODRM | OPC_AVX, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP3(pshufhw, 0xf30f70, 0, OPC_MODRM | OPC_AVX, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP3(pshuflw, 0xf20f70, 0, OPC_MODRM | OPC_AVX, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pslldq, 0x660f73, 7, OPC_MODRM | OPC_AVXN, OPT_IM8, OPT_SSE)
+-    DEF_ASM_OP2(psrldq, 0x660f73, 3, OPC_MODRM | OPC_AVXN, OPT_IM8, OPT_SSE)
++    DEF_ASM_OP2(movapd, 0x660f28, 0, OPC_MODRM | OPC_AVX | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
++ALT(DEF_ASM_OP2(movapd, 0x660f29, 0, OPC_MODRM | OPC_AVX | OPC_ENV | OPC_EVEXW1, OPT_SSE, OPT_EA))
++    DEF_ASM_OP2(movupd, 0x660f10, 0, OPC_MODRM | OPC_AVX | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
++ALT(DEF_ASM_OP2(movupd, 0x660f11, 0, OPC_MODRM | OPC_AVX | OPC_ENV | OPC_EVEXW1, OPT_SSE, OPT_EA))
++    DEF_ASM_OP2(movntdq, 0x660fe7, 0, OPC_MODRM | OPC_AVX | OPC_ENV, OPT_SSE, OPT_EA)
++    DEF_ASM_OP2(andpd, 0x660f54, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(andnpd, 0x660f55, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(orpd, 0x660f56, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(xorpd, 0x660f57, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(addpd, 0x660f58, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(mulpd, 0x660f59, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(subpd, 0x660f5c, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(divpd, 0x660f5e, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(unpcklpd, 0x660f14, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(unpckhpd, 0x660f15, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP3(shufpd, 0x660fc6, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(sqrtsd, 0xf20f51, 0, OPC_MODRM | OPC_AVXN | OPC_AVX128 | OPC_EN8 | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(punpcklqdq, 0x660f6c, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(punpckhqdq, 0x660f6d, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP3(pshufd, 0x660f70, 0, OPC_MODRM | OPC_AVX | OPC_ENV, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP3(pshufhw, 0xf30f70, 0, OPC_MODRM | OPC_AVX | OPC_ENV, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP3(pshuflw, 0xf20f70, 0, OPC_MODRM | OPC_AVX | OPC_ENV, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pslldq, 0x660f73, 7, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_IM8, OPT_SSE)
++ALT(DEF_ASM_OP2(pslldq, 0x660f73, 7, OPC_MODRM | OPC_AVXN | OPC_EVEX | OPC_ENV, OPT_IM8, OPT_EA))
++    DEF_ASM_OP2(psrldq, 0x660f73, 3, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_IM8, OPT_SSE)
++ALT(DEF_ASM_OP2(psrldq, 0x660f73, 3, OPC_MODRM | OPC_AVXN | OPC_EVEX | OPC_ENV, OPT_IM8, OPT_EA))
+ 
+     /* ssse3 */
+-    DEF_ASM_OP2(pshufb, 0x6600, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pshufb, 0x6600, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(phaddw, 0x6601, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(phaddd, 0x6602, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pmaddubsw, 0x6604, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmaddubsw, 0x6604, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(psignb, 0x6608, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(psignw, 0x6609, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(psignd, 0x660a, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pabsb, 0x661c, 0, OPC_MODRM | OPC_0F38 | OPC_AVX, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pabsw, 0x661d, 0, OPC_MODRM | OPC_0F38 | OPC_AVX, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pabsd, 0x661e, 0, OPC_MODRM | OPC_0F38 | OPC_AVX, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP3(palignr, 0x660f, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pabsb, 0x661c, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pabsw, 0x661d, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pabsd, 0x661e, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP3(palignr, 0x660f, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_ENV, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+ 
+     /* sse4.1 (pcmpgtq: sse4.2); the blends also as "op %xmm0,src,dst" (asm_opcode()) */
+-    DEF_ASM_OP3(pinsrb, 0x6620, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_AVX128, OPT_IM8, OPT_EA | OPT_REG32, OPT_SSE)
+-    DEF_ASM_OP3(pinsrd, 0x6622, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_AVX128, OPT_IM8, OPT_EA | OPT_REG32, OPT_SSE)
+-    DEF_ASM_OP3(pinsrq, 0x6622, 0, OPC_MODRM | OPC_0F3A | OPC_48 | OPC_AVXN | OPC_AVX128, OPT_IM8, OPT_EA | OPT_REG64, OPT_SSE)
+-    DEF_ASM_OP3(pextrb, 0x6614, 0, OPC_MODRM | OPC_0F3A | OPC_AVX | OPC_AVX128, OPT_IM8, OPT_SSE, OPT_EA | OPT_REG32)
+-    DEF_ASM_OP3(pextrd, 0x6616, 0, OPC_MODRM | OPC_0F3A | OPC_AVX | OPC_AVX128, OPT_IM8, OPT_SSE, OPT_EA | OPT_REG32)
+-    DEF_ASM_OP3(pextrq, 0x6616, 0, OPC_MODRM | OPC_0F3A | OPC_48 | OPC_AVX | OPC_AVX128, OPT_IM8, OPT_SSE, OPT_EA | OPT_REG64)
+-    DEF_ASM_OP2(movntdqa, 0x662a, 0, OPC_MODRM | OPC_0F38 | OPC_AVX, OPT_EA, OPT_SSE)
++    DEF_ASM_OP3(pinsrb, 0x6620, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_AVX128 | OPC_EN1, OPT_IM8, OPT_EA | OPT_REG32, OPT_SSE)
++    DEF_ASM_OP3(pinsrd, 0x6622, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_AVX128 | OPC_EN4, OPT_IM8, OPT_EA | OPT_REG32, OPT_SSE)
++    DEF_ASM_OP3(pinsrq, 0x6622, 0, OPC_MODRM | OPC_0F3A | OPC_48 | OPC_AVXN | OPC_AVX128 | OPC_EN8 | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_REG64, OPT_SSE)
++    DEF_ASM_OP3(pextrb, 0x6614, 0, OPC_MODRM | OPC_0F3A | OPC_AVX | OPC_AVX128 | OPC_EN1, OPT_IM8, OPT_SSE, OPT_EA | OPT_REG32)
++    DEF_ASM_OP3(pextrd, 0x6616, 0, OPC_MODRM | OPC_0F3A | OPC_AVX | OPC_AVX128 | OPC_EN4, OPT_IM8, OPT_SSE, OPT_EA | OPT_REG32)
++    DEF_ASM_OP3(pextrq, 0x6616, 0, OPC_MODRM | OPC_0F3A | OPC_48 | OPC_AVX | OPC_AVX128 | OPC_EN8 | OPC_EVEXW1, OPT_IM8, OPT_SSE, OPT_EA | OPT_REG64)
++    DEF_ASM_OP2(movntdqa, 0x662a, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_ENV, OPT_EA, OPT_SSE)
+     DEF_ASM_OP2(ptest, 0x6617, 0, OPC_MODRM | OPC_0F38 | OPC_AVX, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pmovsxbw, 0x6620, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pmovsxbd, 0x6621, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pmovsxbq, 0x6622, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pmovsxwd, 0x6623, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pmovsxwq, 0x6624, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pmovsxdq, 0x6625, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pmuldq, 0x6628, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovsxbw, 0x6620, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM | OPC_ENV2, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovsxbd, 0x6621, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM | OPC_ENV4, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovsxbq, 0x6622, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM | OPC_ENV8, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovsxwd, 0x6623, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM | OPC_ENV2, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovsxwq, 0x6624, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM | OPC_ENV4, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovsxdq, 0x6625, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM | OPC_ENV2, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmuldq, 0x6628, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(pcmpeqq, 0x6629, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(packusdw, 0x662b, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pmovzxbw, 0x6630, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pmovzxbd, 0x6631, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pmovzxbq, 0x6632, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pmovzxwd, 0x6633, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pmovzxwq, 0x6634, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pmovzxdq, 0x6635, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(packusdw, 0x662b, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovzxbw, 0x6630, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM | OPC_ENV2, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovzxbd, 0x6631, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM | OPC_ENV4, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovzxbq, 0x6632, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM | OPC_ENV8, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovzxwd, 0x6633, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM | OPC_ENV2, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovzxwq, 0x6634, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM | OPC_ENV4, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovzxdq, 0x6635, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM | OPC_ENV2, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(pcmpgtq, 0x6637, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pminsb, 0x6638, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pminsd, 0x6639, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pminuw, 0x663a, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pminud, 0x663b, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pmaxsb, 0x663c, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pmaxsd, 0x663d, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pmaxuw, 0x663e, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pmaxud, 0x663f, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pmulld, 0x6640, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pminsb, 0x6638, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pminsd, 0x6639, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pminuw, 0x663a, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pminud, 0x663b, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmaxsb, 0x663c, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmaxsd, 0x663d, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmaxuw, 0x663e, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmaxud, 0x663f, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmulld, 0x6640, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP3(pblendw, 0x660e, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(pblendvb, 0x6610, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(blendvps, 0x6614, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
+@@ -745,18 +756,18 @@ ALT(DEF_ASM_OP2(movupd, 0x660f11, 0, OPC_MODRM | OPC_AVX, OPT_SSE, OPT_EA))
+     DEF_ASM_OP2(sha256msg2, 0xcd, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
+ 
+     /* aes, pclmul */
+-    DEF_ASM_OP2(aesenc, 0x66dc, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(aesenclast, 0x66dd, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(aesdec, 0x66de, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(aesdeclast, 0x66df, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(aesenc, 0x66dc, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(aesenclast, 0x66dd, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(aesdec, 0x66de, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(aesdeclast, 0x66df, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(aesimc, 0x66db, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_AVX128, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP3(aeskeygenassist, 0x66df, 0, OPC_MODRM | OPC_0F3A | OPC_AVX | OPC_AVX128, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP3(pclmulqdq, 0x6644, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP3(pclmulqdq, 0x6644, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_ENV, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+ 
+     /* gfni */
+-    DEF_ASM_OP3(gf2p8affineqb, 0x66ce, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_VEXW, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP3(gf2p8affineinvqb, 0x66cf, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_VEXW, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(gf2p8mulb, 0x66cf, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP3(gf2p8affineqb, 0x66ce, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_VEXW | OPC_ENV | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP3(gf2p8affineinvqb, 0x66cf, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_VEXW | OPC_ENV | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(gf2p8mulb, 0x66cf, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
+ 
+     /* movnti should only accept REG32 and REG64, we accept more */
+     DEF_ASM_OP2(movnti, 0x0fc3, 0, OPC_MODRM, OPT_REG, OPT_EA)
+@@ -778,29 +789,29 @@ ALT(DEF_ASM_OP2(movupd, 0x660f11, 0, OPC_MODRM | OPC_AVX, OPT_SSE, OPT_EA))
+     /* avx and avx2 without an sse form */
+     DEF_ASM_OP0L(vzeroupper, 0x0f77, 0, OPC_VEX)
+     DEF_ASM_OP0L(vzeroall, 0x0f77, 0, OPC_VEX)
+-    DEF_ASM_OP2(vbroadcastss, 0x6618, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_VEC)
+-    DEF_ASM_OP2(vbroadcastsd, 0x6619, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_YMM)
++    DEF_ASM_OP2(vbroadcastss, 0x6618, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM | OPC_EN4, OPT_EA | OPT_SSE, OPT_VEC)
++    DEF_ASM_OP2(vbroadcastsd, 0x6619, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM | OPC_EN8 | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_YMM)
+     DEF_ASM_OP2(vbroadcastf128, 0x661a, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA, OPT_YMM)
+     DEF_ASM_OP2(vbroadcasti128, 0x665a, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA, OPT_YMM)
+-    DEF_ASM_OP2(vpbroadcastb, 0x6678, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_VEC)
+-    DEF_ASM_OP2(vpbroadcastw, 0x6679, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_VEC)
+-    DEF_ASM_OP2(vpbroadcastd, 0x6658, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_VEC)
+-    DEF_ASM_OP2(vpbroadcastq, 0x6659, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_VEC)
+-    DEF_ASM_OP2(vpermd, 0x6636, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS, OPT_EA | OPT_YMM, OPT_YMM)
+-    DEF_ASM_OP2(vpermps, 0x6616, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS, OPT_EA | OPT_YMM, OPT_YMM)
+-    DEF_ASM_OP3(vpermq, 0x6600, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_VEXW, OPT_IM8, OPT_EA | OPT_YMM, OPT_YMM)
+-    DEF_ASM_OP3(vpermpd, 0x6601, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_VEXW, OPT_IM8, OPT_EA | OPT_YMM, OPT_YMM)
++    DEF_ASM_OP2(vpbroadcastb, 0x6678, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM | OPC_EN1, OPT_EA | OPT_SSE, OPT_VEC)
++    DEF_ASM_OP2(vpbroadcastw, 0x6679, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM | OPC_EN2, OPT_EA | OPT_SSE, OPT_VEC)
++    DEF_ASM_OP2(vpbroadcastd, 0x6658, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM | OPC_EN4, OPT_EA | OPT_SSE, OPT_VEC)
++    DEF_ASM_OP2(vpbroadcastq, 0x6659, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM | OPC_EN8 | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_VEC)
++    DEF_ASM_OP2(vpermd, 0x6636, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_ENV, OPT_EA | OPT_YMM, OPT_YMM)
++    DEF_ASM_OP2(vpermps, 0x6616, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_ENV, OPT_EA | OPT_YMM, OPT_YMM)
++    DEF_ASM_OP3(vpermq, 0x6600, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_VEXW | OPC_ENV | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_YMM, OPT_YMM)
++    DEF_ASM_OP3(vpermpd, 0x6601, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_VEXW | OPC_ENV | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_YMM, OPT_YMM)
+     DEF_ASM_OP3(vperm2f128, 0x6606, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_NDS, OPT_IM8, OPT_EA | OPT_YMM, OPT_YMM)
+     DEF_ASM_OP3(vperm2i128, 0x6646, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_NDS, OPT_IM8, OPT_EA | OPT_YMM, OPT_YMM)
+     DEF_ASM_OP3(vinsertf128, 0x6618, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_NDS | OPC_XMMRM, OPT_IM8, OPT_EA | OPT_SSE, OPT_YMM)
+     DEF_ASM_OP3(vinserti128, 0x6638, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_NDS | OPC_XMMRM, OPT_IM8, OPT_EA | OPT_SSE, OPT_YMM)
+     DEF_ASM_OP3(vextractf128, 0x6619, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_XMMRM, OPT_IM8, OPT_YMM, OPT_EA | OPT_SSE)
+     DEF_ASM_OP3(vextracti128, 0x6639, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_XMMRM, OPT_IM8, OPT_YMM, OPT_EA | OPT_SSE)
+-    DEF_ASM_OP2(vpsrlvd, 0x6645, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS, OPT_EA | OPT_VEC, OPT_VEC)
+-    DEF_ASM_OP2(vpsrlvq, 0x6645, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_VEXW, OPT_EA | OPT_VEC, OPT_VEC)
+-    DEF_ASM_OP2(vpsravd, 0x6646, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS, OPT_EA | OPT_VEC, OPT_VEC)
+-    DEF_ASM_OP2(vpsllvd, 0x6647, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS, OPT_EA | OPT_VEC, OPT_VEC)
+-    DEF_ASM_OP2(vpsllvq, 0x6647, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_VEXW, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vpsrlvd, 0x6645, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_ENV, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vpsrlvq, 0x6645, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_VEXW | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vpsravd, 0x6646, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_ENV, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vpsllvd, 0x6647, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_ENV, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vpsllvq, 0x6647, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_VEXW | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_VEC, OPT_VEC)
+     DEF_ASM_OP3(vpblendd, 0x6602, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_NDS, OPT_IM8, OPT_EA | OPT_VEC, OPT_VEC)
+ 
+     /* bmi1, bmi2: VEX on general registers */
+@@ -830,16 +841,16 @@ ALT(DEF_ASM_OP2(mulx, 0xf2f6, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_
+ ALT(DEF_ASM_OP3(rorx, 0xf2f0, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_48, OPT_IM8, OPT_EA | OPT_REG64, OPT_REG64))
+ 
+     /* avx-512vl: EVEX without masks */
+-    DEF_ASM_OP2(vprord, 0x660f72, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_NDS, OPT_IM8, OPT_EA | OPT_VEC)
+-    DEF_ASM_OP2(vprold, 0x660f72, 1, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_NDS, OPT_IM8, OPT_EA | OPT_VEC)
+-    DEF_ASM_OP2(vprorq, 0x660f72, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_NDS | OPC_VEXW, OPT_IM8, OPT_EA | OPT_VEC)
+-    DEF_ASM_OP2(vprolq, 0x660f72, 1, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_NDS | OPC_VEXW, OPT_IM8, OPT_EA | OPT_VEC)
+-    DEF_ASM_OP3(vpternlogd, 0x6625, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS, OPT_IM8, OPT_EA | OPT_VEC, OPT_VEC)
+-    DEF_ASM_OP3(vpternlogq, 0x6625, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_VEXW, OPT_IM8, OPT_EA | OPT_VEC, OPT_VEC)
+-    DEF_ASM_OP2(vpermi2d, 0x6676, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_NDS, OPT_EA | OPT_VEC, OPT_VEC)
+-    DEF_ASM_OP2(vpermi2q, 0x6676, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_NDS | OPC_VEXW, OPT_EA | OPT_VEC, OPT_VEC)
+-    DEF_ASM_OP2(vpermt2d, 0x667e, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_NDS, OPT_EA | OPT_VEC, OPT_VEC)
+-    DEF_ASM_OP2(vpermt2q, 0x667e, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_NDS | OPC_VEXW, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vprord, 0x660f72, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_NDS | OPC_ENV, OPT_IM8, OPT_EA | OPT_VEC)
++    DEF_ASM_OP2(vprold, 0x660f72, 1, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_NDS | OPC_ENV, OPT_IM8, OPT_EA | OPT_VEC)
++    DEF_ASM_OP2(vprorq, 0x660f72, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_NDS | OPC_ENV | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_VEC)
++    DEF_ASM_OP2(vprolq, 0x660f72, 1, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_NDS | OPC_ENV | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_VEC)
++    DEF_ASM_OP3(vpternlogd, 0x6625, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_ENV, OPT_IM8, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP3(vpternlogq, 0x6625, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_ENV | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vpermi2d, 0x6676, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_NDS | OPC_ENV, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vpermi2q, 0x6676, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_NDS | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vpermt2d, 0x667e, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_NDS | OPC_ENV, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vpermt2q, 0x667e, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_NDS | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_VEC, OPT_VEC)
+ 
+     /* Control-Flow Enforcement; endbr64 must be last (TOK_ASM_alllast) */
+     DEF_ASM_OP0L(endbr32, 0xf30f1e, 7, OPC_MODRM | OPC_NO64)
+diff --git a/i386-tok.h b/i386-tok.h
+index 0f3e7ec..013e375 100644
+--- a/i386-tok.h
++++ b/i386-tok.h
+@@ -190,6 +190,70 @@
+  DEF_ASM(ymm13)
+  DEF_ASM(ymm14)
+  DEF_ASM(ymm15)
++ DEF_ASM(xmm16)
++ DEF_ASM(xmm17)
++ DEF_ASM(xmm18)
++ DEF_ASM(xmm19)
++ DEF_ASM(xmm20)
++ DEF_ASM(xmm21)
++ DEF_ASM(xmm22)
++ DEF_ASM(xmm23)
++ DEF_ASM(xmm24)
++ DEF_ASM(xmm25)
++ DEF_ASM(xmm26)
++ DEF_ASM(xmm27)
++ DEF_ASM(xmm28)
++ DEF_ASM(xmm29)
++ DEF_ASM(xmm30)
++ DEF_ASM(xmm31)
++ DEF_ASM(ymm16)
++ DEF_ASM(ymm17)
++ DEF_ASM(ymm18)
++ DEF_ASM(ymm19)
++ DEF_ASM(ymm20)
++ DEF_ASM(ymm21)
++ DEF_ASM(ymm22)
++ DEF_ASM(ymm23)
++ DEF_ASM(ymm24)
++ DEF_ASM(ymm25)
++ DEF_ASM(ymm26)
++ DEF_ASM(ymm27)
++ DEF_ASM(ymm28)
++ DEF_ASM(ymm29)
++ DEF_ASM(ymm30)
++ DEF_ASM(ymm31)
++ DEF_ASM(zmm0)
++ DEF_ASM(zmm1)
++ DEF_ASM(zmm2)
++ DEF_ASM(zmm3)
++ DEF_ASM(zmm4)
++ DEF_ASM(zmm5)
++ DEF_ASM(zmm6)
++ DEF_ASM(zmm7)
++ DEF_ASM(zmm8)
++ DEF_ASM(zmm9)
++ DEF_ASM(zmm10)
++ DEF_ASM(zmm11)
++ DEF_ASM(zmm12)
++ DEF_ASM(zmm13)
++ DEF_ASM(zmm14)
++ DEF_ASM(zmm15)
++ DEF_ASM(zmm16)
++ DEF_ASM(zmm17)
++ DEF_ASM(zmm18)
++ DEF_ASM(zmm19)
++ DEF_ASM(zmm20)
++ DEF_ASM(zmm21)
++ DEF_ASM(zmm22)
++ DEF_ASM(zmm23)
++ DEF_ASM(zmm24)
++ DEF_ASM(zmm25)
++ DEF_ASM(zmm26)
++ DEF_ASM(zmm27)
++ DEF_ASM(zmm28)
++ DEF_ASM(zmm29)
++ DEF_ASM(zmm30)
++ DEF_ASM(zmm31)
+  /* generic two operands */
+  DEF_BWLX(mov)
+ 
+diff --git a/tests/tests2/239_x86_vex.c b/tests/tests2/239_x86_vex.c
+index 31d5b1e..eeb8449 100644
+--- a/tests/tests2/239_x86_vex.c
++++ b/tests/tests2/239_x86_vex.c
+@@ -274,7 +274,43 @@
+     I(a267, "vgf2p8affineqb $1,%ymm1,%ymm2,%ymm3") \
+     I(a268, "vgf2p8affineinvqb $0x11,(%eax),%ymm2,%ymm3") \
+     I(a269, "vgf2p8mulb %xmm1,%xmm2,%xmm3") \
+-    I(a270, "vgf2p8mulb (%eax),%ymm2,%ymm3")
++    I(a270, "vgf2p8mulb (%eax),%ymm2,%ymm3") \
++    I(a271, "vpackssdw 64(%eax),%zmm2,%zmm2") \
++    I(a272, "vpaddw 64(%eax),%zmm2,%zmm2") \
++    I(a273, "vpaddsw 64(%eax),%zmm2,%zmm2") \
++    I(a274, "vpmulhw 64(%eax),%zmm2,%zmm2") \
++    I(a275, "vpsadbw 64(%eax),%zmm2,%zmm2") \
++    I(a276, "vpsraw 64(%eax),%zmm2,%zmm2") \
++    I(a277, "vpsrlq 64(%eax),%zmm2,%zmm2") \
++    I(a278, "vpsubq 64(%eax),%zmm2,%zmm2") \
++    I(a279, "vpsubusw 64(%eax),%zmm2,%zmm2") \
++    I(a280, "vpunpcklbw 64(%eax),%zmm2,%zmm2") \
++    I(a281, "vmovaps 64(%eax),%zmm2") \
++    I(a282, "vmaxps 64(%eax),%zmm2,%zmm2") \
++    I(a283, "vpavgw 64(%eax),%zmm2,%zmm2") \
++    I(a284, "vpminub 64(%eax),%zmm2,%zmm2") \
++    I(a285, "vshufps $1,64(%eax),%zmm2,%zmm2") \
++    I(a286, "vunpckhps 64(%eax),%zmm2,%zmm2") \
++    I(a287, "vandpd 64(%eax),%zmm2,%zmm2") \
++    I(a288, "vaddpd 64(%eax),%zmm2,%zmm2") \
++    I(a289, "vunpcklpd 64(%eax),%zmm2,%zmm2") \
++    I(a290, "vpunpckhqdq 64(%eax),%zmm2,%zmm2") \
++    I(a291, "vpslldq $1,64(%eax),%zmm2") \
++    I(a292, "vpabsb 64(%eax),%zmm2") \
++    I(a293, "vpmovsxwd 64(%eax),%zmm2") \
++    I(a294, "vpackusdw 64(%eax),%zmm2,%zmm2") \
++    I(a295, "vpmovzxwd 64(%eax),%zmm2") \
++    I(a296, "vpminsd 64(%eax),%zmm2,%zmm2") \
++    I(a297, "vpmaxsd 64(%eax),%zmm2,%zmm2") \
++    I(a298, "vaesenc 64(%eax),%zmm2,%zmm2") \
++    I(a299, "vpclmulqdq $1,64(%eax),%zmm2,%zmm2") \
++    I(a300, "vbroadcastss 64(%eax),%zmm2") \
++    I(a301, "vpbroadcastd 64(%eax),%zmm2") \
++    I(a302, "vpermq $1,64(%eax),%zmm2") \
++    I(a303, "vpsravd 64(%eax),%zmm2,%zmm2") \
++    I(a304, "vprold $1,64(%eax),%zmm2") \
++    I(a305, "vpternlogq $1,64(%eax),%zmm2,%zmm2") \
++    I(a306, "vpermt2q 64(%eax),%zmm2,%zmm2")
+ 
+ #define INSNS64 \
+     I(b0, "vmovd %r11d,%xmm9") \
+@@ -345,7 +381,177 @@
+     I(b65, "vpermt2q %xmm1,%xmm9,%xmm2") \
+     I(b66, "vpternlogd $1,32(%rip),%xmm1,%xmm2") \
+     I(b67, "vgf2p8affineinvqb $2,%ymm9,%ymm10,%ymm11") \
+-    I(b68, "vgf2p8mulb (%r9),%ymm12,%ymm13")
++    I(b68, "vgf2p8mulb (%r9),%ymm12,%ymm13") \
++    I(b69, "vmovd %ecx,%xmm17") \
++    I(b70, "vmovq %rcx,%xmm17") \
++    I(b71, "vpackssdw 64(%rax),%xmm26,%xmm18") \
++    I(b72, "vpacksswb %zmm17,%zmm26,%zmm18") \
++    I(b73, "vpackuswb %xmm17,%xmm26,%xmm18") \
++    I(b74, "vpaddb 64(%rax),%xmm26,%xmm18") \
++    I(b75, "vpaddw %zmm17,%zmm26,%zmm18") \
++    I(b76, "vpaddd %xmm17,%xmm26,%xmm18") \
++    I(b77, "vpaddq 64(%rax),%xmm26,%xmm18") \
++    I(b78, "vpaddsb %zmm17,%zmm26,%zmm18") \
++    I(b79, "vpaddsw %xmm17,%xmm26,%xmm18") \
++    I(b80, "vpaddusb 64(%rax),%xmm26,%xmm18") \
++    I(b81, "vpaddusw %zmm17,%zmm26,%zmm18") \
++    I(b82, "vpmaddwd %xmm17,%xmm26,%xmm18") \
++    I(b83, "vpmulhw 64(%rax),%xmm26,%xmm18") \
++    I(b84, "vpmullw %zmm17,%zmm26,%zmm18") \
++    I(b85, "vpmulhuw %xmm17,%xmm26,%xmm18") \
++    I(b86, "vpmuludq 64(%rax),%xmm26,%xmm18") \
++    I(b87, "vpsadbw %zmm17,%zmm26,%zmm18") \
++    I(b88, "vpinsrw $1,%ecx,%xmm26,%xmm17") \
++    I(b89, "vpextrw $1,%xmm17,%ecx") \
++    I(b90, "vpsllw %xmm17,%zmm26,%zmm18") \
++    I(b91, "vpslld %xmm17,%xmm26,%xmm18") \
++    I(b92, "vpsllq 64(%rax),%xmm26,%xmm18") \
++    I(b93, "vpsraw %xmm17,%zmm26,%zmm18") \
++    I(b94, "vpsrad %xmm17,%xmm26,%xmm18") \
++    I(b95, "vpsrlw 64(%rax),%xmm26,%xmm18") \
++    I(b96, "vpsrld %xmm17,%zmm26,%zmm18") \
++    I(b97, "vpsrlq %xmm17,%xmm26,%xmm18") \
++    I(b98, "vpsubb 64(%rax),%xmm26,%xmm18") \
++    I(b99, "vpsubw %zmm17,%zmm26,%zmm18") \
++    I(b100, "vpsubd %xmm17,%xmm26,%xmm18") \
++    I(b101, "vpsubq 64(%rax),%xmm26,%xmm18") \
++    I(b102, "vpsubsb %zmm17,%zmm26,%zmm18") \
++    I(b103, "vpsubsw %xmm17,%xmm26,%xmm18") \
++    I(b104, "vpsubusb 64(%rax),%xmm26,%xmm18") \
++    I(b105, "vpsubusw %zmm17,%zmm26,%zmm18") \
++    I(b106, "vpunpckhbw %xmm17,%xmm26,%xmm18") \
++    I(b107, "vpunpckhwd 64(%rax),%xmm26,%xmm18") \
++    I(b108, "vpunpckhdq %zmm17,%zmm26,%zmm18") \
++    I(b109, "vpunpcklbw %xmm17,%xmm26,%xmm18") \
++    I(b110, "vpunpcklwd 64(%rax),%xmm26,%xmm18") \
++    I(b111, "vpunpckldq %zmm17,%zmm26,%zmm18") \
++    I(b112, "vmovups %xmm17,%xmm18") \
++    I(b113, "vmovaps 64(%rax),%xmm18") \
++    I(b114, "vaddps %zmm17,%zmm26,%zmm18") \
++    I(b115, "vcvtss2si %xmm17,%ecx") \
++    I(b116, "vcvtsd2si 64(%rax),%ecx") \
++    I(b117, "vandps %zmm17,%zmm26,%zmm18") \
++    I(b118, "vdivps %xmm17,%xmm26,%xmm18") \
++    I(b119, "vmaxps 64(%rax),%xmm26,%xmm18") \
++    I(b120, "vminps %zmm17,%zmm26,%zmm18") \
++    I(b121, "vmulps %xmm17,%xmm26,%xmm18") \
++    I(b122, "vpavgb 64(%rax),%xmm26,%xmm18") \
++    I(b123, "vpavgw %zmm17,%zmm26,%zmm18") \
++    I(b124, "vpmaxsw %xmm17,%xmm26,%xmm18") \
++    I(b125, "vpmaxub 64(%rax),%xmm26,%xmm18") \
++    I(b126, "vpminsw %zmm17,%zmm26,%zmm18") \
++    I(b127, "vpminub %xmm17,%xmm26,%xmm18") \
++    I(b128, "vsqrtps 64(%rax),%xmm18") \
++    I(b129, "vsqrtss %xmm17,%xmm26,%xmm18") \
++    I(b130, "vsubps %xmm17,%xmm26,%xmm18") \
++    I(b131, "vxorps 64(%rax),%xmm26,%xmm18") \
++    I(b132, "vmovhlps %xmm17,%xmm26,%xmm18") \
++    I(b133, "vmovlhps %xmm17,%xmm26,%xmm18") \
++    I(b134, "vshufps $1,64(%rax),%xmm26,%xmm18") \
++    I(b135, "vandnps %zmm17,%zmm26,%zmm18") \
++    I(b136, "vorps %xmm17,%xmm26,%xmm18") \
++    I(b137, "vunpcklps 64(%rax),%xmm26,%xmm18") \
++    I(b138, "vunpckhps %zmm17,%zmm26,%zmm18") \
++    I(b139, "vmovapd %xmm17,%xmm18") \
++    I(b140, "vmovupd 64(%rax),%xmm18") \
++    I(b141, "vandpd %xmm17,%xmm26,%xmm18") \
++    I(b142, "vandnpd 64(%rax),%xmm26,%xmm18") \
++    I(b143, "vorpd %zmm17,%zmm26,%zmm18") \
++    I(b144, "vxorpd %xmm17,%xmm26,%xmm18") \
++    I(b145, "vaddpd 64(%rax),%xmm26,%xmm18") \
++    I(b146, "vmulpd %zmm17,%zmm26,%zmm18") \
++    I(b147, "vsubpd %xmm17,%xmm26,%xmm18") \
++    I(b148, "vdivpd 64(%rax),%xmm26,%xmm18") \
++    I(b149, "vunpcklpd %zmm17,%zmm26,%zmm18") \
++    I(b150, "vunpckhpd %xmm17,%xmm26,%xmm18") \
++    I(b151, "vshufpd $1,64(%rax),%xmm26,%xmm18") \
++    I(b152, "vsqrtsd %xmm17,%xmm26,%xmm18") \
++    I(b153, "vpunpcklqdq %xmm17,%xmm26,%xmm18") \
++    I(b154, "vpunpckhqdq 64(%rax),%xmm26,%xmm18") \
++    I(b155, "vpshufd $1,%zmm17,%zmm18") \
++    I(b156, "vpshufhw $1,%xmm17,%xmm18") \
++    I(b157, "vpshuflw $1,64(%rax),%xmm18") \
++    I(b158, "vpslldq $1,%zmm17,%zmm26") \
++    I(b159, "vpsrldq $1,%xmm17,%xmm26") \
++    I(b160, "vpshufb 64(%rax),%xmm26,%xmm18") \
++    I(b161, "vpmaddubsw %zmm17,%zmm26,%zmm18") \
++    I(b162, "vpabsb %xmm17,%xmm18") \
++    I(b163, "vpabsw 64(%rax),%xmm18") \
++    I(b164, "vpabsd %zmm17,%zmm18") \
++    I(b165, "vpalignr $1,%xmm17,%xmm26,%xmm18") \
++    I(b166, "vpinsrb $1,%ecx,%xmm26,%xmm17") \
++    I(b167, "vpinsrd $1,%ecx,%xmm26,%xmm17") \
++    I(b168, "vpinsrq $1,%rcx,%xmm26,%xmm17") \
++    I(b169, "vpextrb $1,%xmm17,%ecx") \
++    I(b170, "vpextrd $1,%xmm17,%ecx") \
++    I(b171, "vpextrq $1,%xmm17,%rcx") \
++    I(b172, "vpmovsxbw %ymm17,%zmm18") \
++    I(b173, "vpmovsxbd %xmm17,%xmm18") \
++    I(b174, "vpmovsxbq 64(%rax),%xmm18") \
++    I(b175, "vpmovsxwd %ymm17,%zmm18") \
++    I(b176, "vpmovsxwq %xmm17,%xmm18") \
++    I(b177, "vpmovsxdq 64(%rax),%xmm18") \
++    I(b178, "vpmuldq %zmm17,%zmm26,%zmm18") \
++    I(b179, "vpackusdw %xmm17,%xmm26,%xmm18") \
++    I(b180, "vpmovzxbw 64(%rax),%xmm18") \
++    I(b181, "vpmovzxbd %xmm17,%zmm18") \
++    I(b182, "vpmovzxbq %xmm17,%xmm18") \
++    I(b183, "vpmovzxwd 64(%rax),%xmm18") \
++    I(b184, "vpmovzxwq %xmm17,%zmm18") \
++    I(b185, "vpmovzxdq %xmm17,%xmm18") \
++    I(b186, "vpminsb 64(%rax),%xmm26,%xmm18") \
++    I(b187, "vpminsd %zmm17,%zmm26,%zmm18") \
++    I(b188, "vpminuw %xmm17,%xmm26,%xmm18") \
++    I(b189, "vpminud 64(%rax),%xmm26,%xmm18") \
++    I(b190, "vpmaxsb %zmm17,%zmm26,%zmm18") \
++    I(b191, "vpmaxsd %xmm17,%xmm26,%xmm18") \
++    I(b192, "vpmaxuw 64(%rax),%xmm26,%xmm18") \
++    I(b193, "vpmaxud %zmm17,%zmm26,%zmm18") \
++    I(b194, "vpmulld %xmm17,%xmm26,%xmm18") \
++    I(b195, "vaesenc 64(%rax),%xmm26,%xmm18") \
++    I(b196, "vaesenclast %zmm17,%zmm26,%zmm18") \
++    I(b197, "vaesdec %xmm17,%xmm26,%xmm18") \
++    I(b198, "vaesdeclast 64(%rax),%xmm26,%xmm18") \
++    I(b199, "vpclmulqdq $1,%zmm17,%zmm26,%zmm18") \
++    I(b200, "vgf2p8affineqb $1,%xmm17,%xmm26,%xmm18") \
++    I(b201, "vgf2p8affineinvqb $1,64(%rax),%xmm26,%xmm18") \
++    I(b202, "vgf2p8mulb %zmm17,%zmm26,%zmm18") \
++    I(b203, "vbroadcastss %xmm17,%xmm18") \
++    I(b204, "vbroadcastsd 64(%rax),%ymm18") \
++    I(b205, "vpbroadcastb %xmm17,%zmm18") \
++    I(b206, "vpbroadcastw %xmm17,%xmm18") \
++    I(b207, "vpbroadcastd 64(%rax),%xmm18") \
++    I(b208, "vpbroadcastq %xmm17,%zmm18") \
++    I(b209, "vpermd %ymm17,%ymm26,%ymm18") \
++    I(b210, "vpermps 64(%rax),%ymm26,%ymm18") \
++    I(b211, "vpermq $1,%zmm17,%zmm18") \
++    I(b212, "vpermpd $1,%ymm17,%ymm18") \
++    I(b213, "vpsrlvd 64(%rax),%xmm26,%xmm18") \
++    I(b214, "vpsrlvq %zmm17,%zmm26,%zmm18") \
++    I(b215, "vpsravd %xmm17,%xmm26,%xmm18") \
++    I(b216, "vpsllvd 64(%rax),%xmm26,%xmm18") \
++    I(b217, "vpsllvq %zmm17,%zmm26,%zmm18") \
++    I(b218, "vprord $1,%xmm17,%xmm26") \
++    I(b219, "vprold $1,64(%rax),%xmm26") \
++    I(b220, "vprorq $1,%zmm17,%zmm26") \
++    I(b221, "vprolq $1,%xmm17,%xmm26") \
++    I(b222, "vpternlogd $1,64(%rax),%xmm26,%xmm18") \
++    I(b223, "vpternlogq $1,%zmm17,%zmm26,%zmm18") \
++    I(b224, "vpermi2d %xmm17,%xmm26,%xmm18") \
++    I(b225, "vpermi2q 64(%rax),%xmm26,%xmm18") \
++    I(b226, "vpermt2d %zmm17,%zmm26,%zmm18") \
++    I(b227, "vpermt2q %xmm17,%xmm26,%xmm18") \
++    I(b228, "vmovq 8(%rax),%xmm18") \
++    I(b229, "vmovq (%rax),%xmm1") \
++    I(b230, "vpsllw $1,(%rax),%xmm1") \
++    I(b231, "vpsrldq $3,64(%rax),%zmm2") \
++    I(b232, "vpmovzxbw %ymm1,%zmm2") \
++    I(b233, "vpmovzxbd %xmm1,%zmm2") \
++    I(b234, "vpsllw %xmm1,%zmm2,%zmm3") \
++    I(b235, "vpaddd 0x1000(%rax),%zmm1,%zmm2") \
++    I(b236, "vpaddd 4(%rax),%zmm1,%zmm2") \
++    I(b237, "vpaddq 0x40(%rax),%zmm1,%zmm2") \
++    I(b238, "vpaddq 0x40(%rax),%xmm1,%xmm2")
+ 
+ #define INSNS INSNS32 INSNS64
+ 
+diff --git a/tests/tests2/239_x86_vex.expect b/tests/tests2/239_x86_vex.expect
+index 72b9ca7..4fa6e80 100644
+--- a/tests/tests2/239_x86_vex.expect
++++ b/tests/tests2/239_x86_vex.expect
+@@ -269,6 +269,42 @@ vgf2p8affineqb $1,%ymm1,%ymm2,%ymm3: c4 e3 ed ce d9 01
+ vgf2p8affineinvqb $0x11,(%eax),%ymm2,%ymm3: c4 e3 ed cf 18 11
+ vgf2p8mulb %xmm1,%xmm2,%xmm3: c4 e2 69 cf d9
+ vgf2p8mulb (%eax),%ymm2,%ymm3: c4 e2 6d cf 18
++vpackssdw 64(%eax),%zmm2,%zmm2: 62 f1 6d 48 6b 50 01
++vpaddw 64(%eax),%zmm2,%zmm2: 62 f1 6d 48 fd 50 01
++vpaddsw 64(%eax),%zmm2,%zmm2: 62 f1 6d 48 ed 50 01
++vpmulhw 64(%eax),%zmm2,%zmm2: 62 f1 6d 48 e5 50 01
++vpsadbw 64(%eax),%zmm2,%zmm2: 62 f1 6d 48 f6 50 01
++vpsraw 64(%eax),%zmm2,%zmm2: 62 f1 6d 48 e1 50 04
++vpsrlq 64(%eax),%zmm2,%zmm2: 62 f1 ed 48 d3 50 04
++vpsubq 64(%eax),%zmm2,%zmm2: 62 f1 ed 48 fb 50 01
++vpsubusw 64(%eax),%zmm2,%zmm2: 62 f1 6d 48 d9 50 01
++vpunpcklbw 64(%eax),%zmm2,%zmm2: 62 f1 6d 48 60 50 01
++vmovaps 64(%eax),%zmm2: 62 f1 7c 48 28 50 01
++vmaxps 64(%eax),%zmm2,%zmm2: 62 f1 6c 48 5f 50 01
++vpavgw 64(%eax),%zmm2,%zmm2: 62 f1 6d 48 e3 50 01
++vpminub 64(%eax),%zmm2,%zmm2: 62 f1 6d 48 da 50 01
++vshufps $1,64(%eax),%zmm2,%zmm2: 62 f1 6c 48 c6 50 01 01
++vunpckhps 64(%eax),%zmm2,%zmm2: 62 f1 6c 48 15 50 01
++vandpd 64(%eax),%zmm2,%zmm2: 62 f1 ed 48 54 50 01
++vaddpd 64(%eax),%zmm2,%zmm2: 62 f1 ed 48 58 50 01
++vunpcklpd 64(%eax),%zmm2,%zmm2: 62 f1 ed 48 14 50 01
++vpunpckhqdq 64(%eax),%zmm2,%zmm2: 62 f1 ed 48 6d 50 01
++vpslldq $1,64(%eax),%zmm2: 62 f1 6d 48 73 78 01 01
++vpabsb 64(%eax),%zmm2: 62 f2 7d 48 1c 50 01
++vpmovsxwd 64(%eax),%zmm2: 62 f2 7d 48 23 50 02
++vpackusdw 64(%eax),%zmm2,%zmm2: 62 f2 6d 48 2b 50 01
++vpmovzxwd 64(%eax),%zmm2: 62 f2 7d 48 33 50 02
++vpminsd 64(%eax),%zmm2,%zmm2: 62 f2 6d 48 39 50 01
++vpmaxsd 64(%eax),%zmm2,%zmm2: 62 f2 6d 48 3d 50 01
++vaesenc 64(%eax),%zmm2,%zmm2: 62 f2 6d 48 dc 50 01
++vpclmulqdq $1,64(%eax),%zmm2,%zmm2: 62 f3 6d 48 44 50 01 01
++vbroadcastss 64(%eax),%zmm2: 62 f2 7d 48 18 50 10
++vpbroadcastd 64(%eax),%zmm2: 62 f2 7d 48 58 50 10
++vpermq $1,64(%eax),%zmm2: 62 f3 fd 48 00 50 01 01
++vpsravd 64(%eax),%zmm2,%zmm2: 62 f2 6d 48 46 50 01
++vprold $1,64(%eax),%zmm2: 62 f1 6d 48 72 48 01 01
++vpternlogq $1,64(%eax),%zmm2,%zmm2: 62 f3 ed 48 25 50 01 01
++vpermt2q 64(%eax),%zmm2,%zmm2: 62 f2 ed 48 7e 50 01
+ vmovd %r11d,%xmm9: c4 41 79 6e cb
+ vpaddw %xmm9,%xmm11,%xmm12: c4 41 21 fd e1
+ vpaddusw %xmm9,%xmm11,%xmm12: c4 41 21 dd e1
+@@ -338,3 +374,173 @@ vpermt2q %xmm1,%xmm9,%xmm2: 62 f2 b5 08 7e d1
+ vpternlogd $1,32(%rip),%xmm1,%xmm2: 62 f3 75 08 25 15 20 00 00 00 01
+ vgf2p8affineinvqb $2,%ymm9,%ymm10,%ymm11: c4 43 ad cf d9 02
+ vgf2p8mulb (%r9),%ymm12,%ymm13: c4 42 1d cf 29
++vmovd %ecx,%xmm17: 62 e1 7d 08 6e c9
++vmovq %rcx,%xmm17: 62 e1 fd 08 6e c9
++vpackssdw 64(%rax),%xmm26,%xmm18: 62 e1 2d 00 6b 50 04
++vpacksswb %zmm17,%zmm26,%zmm18: 62 a1 2d 40 63 d1
++vpackuswb %xmm17,%xmm26,%xmm18: 62 a1 2d 00 67 d1
++vpaddb 64(%rax),%xmm26,%xmm18: 62 e1 2d 00 fc 50 04
++vpaddw %zmm17,%zmm26,%zmm18: 62 a1 2d 40 fd d1
++vpaddd %xmm17,%xmm26,%xmm18: 62 a1 2d 00 fe d1
++vpaddq 64(%rax),%xmm26,%xmm18: 62 e1 ad 00 d4 50 04
++vpaddsb %zmm17,%zmm26,%zmm18: 62 a1 2d 40 ec d1
++vpaddsw %xmm17,%xmm26,%xmm18: 62 a1 2d 00 ed d1
++vpaddusb 64(%rax),%xmm26,%xmm18: 62 e1 2d 00 dc 50 04
++vpaddusw %zmm17,%zmm26,%zmm18: 62 a1 2d 40 dd d1
++vpmaddwd %xmm17,%xmm26,%xmm18: 62 a1 2d 00 f5 d1
++vpmulhw 64(%rax),%xmm26,%xmm18: 62 e1 2d 00 e5 50 04
++vpmullw %zmm17,%zmm26,%zmm18: 62 a1 2d 40 d5 d1
++vpmulhuw %xmm17,%xmm26,%xmm18: 62 a1 2d 00 e4 d1
++vpmuludq 64(%rax),%xmm26,%xmm18: 62 e1 ad 00 f4 50 04
++vpsadbw %zmm17,%zmm26,%zmm18: 62 a1 2d 40 f6 d1
++vpinsrw $1,%ecx,%xmm26,%xmm17: 62 e1 2d 00 c4 c9 01
++vpextrw $1,%xmm17,%ecx: 62 b1 7d 08 c5 c9 01
++vpsllw %xmm17,%zmm26,%zmm18: 62 a1 2d 40 f1 d1
++vpslld %xmm17,%xmm26,%xmm18: 62 a1 2d 00 f2 d1
++vpsllq 64(%rax),%xmm26,%xmm18: 62 e1 ad 00 f3 50 04
++vpsraw %xmm17,%zmm26,%zmm18: 62 a1 2d 40 e1 d1
++vpsrad %xmm17,%xmm26,%xmm18: 62 a1 2d 00 e2 d1
++vpsrlw 64(%rax),%xmm26,%xmm18: 62 e1 2d 00 d1 50 04
++vpsrld %xmm17,%zmm26,%zmm18: 62 a1 2d 40 d2 d1
++vpsrlq %xmm17,%xmm26,%xmm18: 62 a1 ad 00 d3 d1
++vpsubb 64(%rax),%xmm26,%xmm18: 62 e1 2d 00 f8 50 04
++vpsubw %zmm17,%zmm26,%zmm18: 62 a1 2d 40 f9 d1
++vpsubd %xmm17,%xmm26,%xmm18: 62 a1 2d 00 fa d1
++vpsubq 64(%rax),%xmm26,%xmm18: 62 e1 ad 00 fb 50 04
++vpsubsb %zmm17,%zmm26,%zmm18: 62 a1 2d 40 e8 d1
++vpsubsw %xmm17,%xmm26,%xmm18: 62 a1 2d 00 e9 d1
++vpsubusb 64(%rax),%xmm26,%xmm18: 62 e1 2d 00 d8 50 04
++vpsubusw %zmm17,%zmm26,%zmm18: 62 a1 2d 40 d9 d1
++vpunpckhbw %xmm17,%xmm26,%xmm18: 62 a1 2d 00 68 d1
++vpunpckhwd 64(%rax),%xmm26,%xmm18: 62 e1 2d 00 69 50 04
++vpunpckhdq %zmm17,%zmm26,%zmm18: 62 a1 2d 40 6a d1
++vpunpcklbw %xmm17,%xmm26,%xmm18: 62 a1 2d 00 60 d1
++vpunpcklwd 64(%rax),%xmm26,%xmm18: 62 e1 2d 00 61 50 04
++vpunpckldq %zmm17,%zmm26,%zmm18: 62 a1 2d 40 62 d1
++vmovups %xmm17,%xmm18: 62 a1 7c 08 10 d1
++vmovaps 64(%rax),%xmm18: 62 e1 7c 08 28 50 04
++vaddps %zmm17,%zmm26,%zmm18: 62 a1 2c 40 58 d1
++vcvtss2si %xmm17,%ecx: 62 b1 7e 08 2d c9
++vcvtsd2si 64(%rax),%ecx: c5 fb 2d 48 40
++vandps %zmm17,%zmm26,%zmm18: 62 a1 2c 40 54 d1
++vdivps %xmm17,%xmm26,%xmm18: 62 a1 2c 00 5e d1
++vmaxps 64(%rax),%xmm26,%xmm18: 62 e1 2c 00 5f 50 04
++vminps %zmm17,%zmm26,%zmm18: 62 a1 2c 40 5d d1
++vmulps %xmm17,%xmm26,%xmm18: 62 a1 2c 00 59 d1
++vpavgb 64(%rax),%xmm26,%xmm18: 62 e1 2d 00 e0 50 04
++vpavgw %zmm17,%zmm26,%zmm18: 62 a1 2d 40 e3 d1
++vpmaxsw %xmm17,%xmm26,%xmm18: 62 a1 2d 00 ee d1
++vpmaxub 64(%rax),%xmm26,%xmm18: 62 e1 2d 00 de 50 04
++vpminsw %zmm17,%zmm26,%zmm18: 62 a1 2d 40 ea d1
++vpminub %xmm17,%xmm26,%xmm18: 62 a1 2d 00 da d1
++vsqrtps 64(%rax),%xmm18: 62 e1 7c 08 51 50 04
++vsqrtss %xmm17,%xmm26,%xmm18: 62 a1 2e 00 51 d1
++vsubps %xmm17,%xmm26,%xmm18: 62 a1 2c 00 5c d1
++vxorps 64(%rax),%xmm26,%xmm18: 62 e1 2c 00 57 50 04
++vmovhlps %xmm17,%xmm26,%xmm18: 62 a1 2c 00 12 d1
++vmovlhps %xmm17,%xmm26,%xmm18: 62 a1 2c 00 16 d1
++vshufps $1,64(%rax),%xmm26,%xmm18: 62 e1 2c 00 c6 50 04 01
++vandnps %zmm17,%zmm26,%zmm18: 62 a1 2c 40 55 d1
++vorps %xmm17,%xmm26,%xmm18: 62 a1 2c 00 56 d1
++vunpcklps 64(%rax),%xmm26,%xmm18: 62 e1 2c 00 14 50 04
++vunpckhps %zmm17,%zmm26,%zmm18: 62 a1 2c 40 15 d1
++vmovapd %xmm17,%xmm18: 62 a1 fd 08 28 d1
++vmovupd 64(%rax),%xmm18: 62 e1 fd 08 10 50 04
++vandpd %xmm17,%xmm26,%xmm18: 62 a1 ad 00 54 d1
++vandnpd 64(%rax),%xmm26,%xmm18: 62 e1 ad 00 55 50 04
++vorpd %zmm17,%zmm26,%zmm18: 62 a1 ad 40 56 d1
++vxorpd %xmm17,%xmm26,%xmm18: 62 a1 ad 00 57 d1
++vaddpd 64(%rax),%xmm26,%xmm18: 62 e1 ad 00 58 50 04
++vmulpd %zmm17,%zmm26,%zmm18: 62 a1 ad 40 59 d1
++vsubpd %xmm17,%xmm26,%xmm18: 62 a1 ad 00 5c d1
++vdivpd 64(%rax),%xmm26,%xmm18: 62 e1 ad 00 5e 50 04
++vunpcklpd %zmm17,%zmm26,%zmm18: 62 a1 ad 40 14 d1
++vunpckhpd %xmm17,%xmm26,%xmm18: 62 a1 ad 00 15 d1
++vshufpd $1,64(%rax),%xmm26,%xmm18: 62 e1 ad 00 c6 50 04 01
++vsqrtsd %xmm17,%xmm26,%xmm18: 62 a1 af 00 51 d1
++vpunpcklqdq %xmm17,%xmm26,%xmm18: 62 a1 ad 00 6c d1
++vpunpckhqdq 64(%rax),%xmm26,%xmm18: 62 e1 ad 00 6d 50 04
++vpshufd $1,%zmm17,%zmm18: 62 a1 7d 48 70 d1 01
++vpshufhw $1,%xmm17,%xmm18: 62 a1 7e 08 70 d1 01
++vpshuflw $1,64(%rax),%xmm18: 62 e1 7f 08 70 50 04 01
++vpslldq $1,%zmm17,%zmm26: 62 b1 2d 40 73 f9 01
++vpsrldq $1,%xmm17,%xmm26: 62 b1 2d 00 73 d9 01
++vpshufb 64(%rax),%xmm26,%xmm18: 62 e2 2d 00 00 50 04
++vpmaddubsw %zmm17,%zmm26,%zmm18: 62 a2 2d 40 04 d1
++vpabsb %xmm17,%xmm18: 62 a2 7d 08 1c d1
++vpabsw 64(%rax),%xmm18: 62 e2 7d 08 1d 50 04
++vpabsd %zmm17,%zmm18: 62 a2 7d 48 1e d1
++vpalignr $1,%xmm17,%xmm26,%xmm18: 62 a3 2d 00 0f d1 01
++vpinsrb $1,%ecx,%xmm26,%xmm17: 62 e3 2d 00 20 c9 01
++vpinsrd $1,%ecx,%xmm26,%xmm17: 62 e3 2d 00 22 c9 01
++vpinsrq $1,%rcx,%xmm26,%xmm17: 62 e3 ad 00 22 c9 01
++vpextrb $1,%xmm17,%ecx: 62 e3 7d 08 14 c9 01
++vpextrd $1,%xmm17,%ecx: 62 e3 7d 08 16 c9 01
++vpextrq $1,%xmm17,%rcx: 62 e3 fd 08 16 c9 01
++vpmovsxbw %ymm17,%zmm18: 62 a2 7d 48 20 d1
++vpmovsxbd %xmm17,%xmm18: 62 a2 7d 08 21 d1
++vpmovsxbq 64(%rax),%xmm18: 62 e2 7d 08 22 50 20
++vpmovsxwd %ymm17,%zmm18: 62 a2 7d 48 23 d1
++vpmovsxwq %xmm17,%xmm18: 62 a2 7d 08 24 d1
++vpmovsxdq 64(%rax),%xmm18: 62 e2 7d 08 25 50 08
++vpmuldq %zmm17,%zmm26,%zmm18: 62 a2 ad 40 28 d1
++vpackusdw %xmm17,%xmm26,%xmm18: 62 a2 2d 00 2b d1
++vpmovzxbw 64(%rax),%xmm18: 62 e2 7d 08 30 50 08
++vpmovzxbd %xmm17,%zmm18: 62 a2 7d 48 31 d1
++vpmovzxbq %xmm17,%xmm18: 62 a2 7d 08 32 d1
++vpmovzxwd 64(%rax),%xmm18: 62 e2 7d 08 33 50 08
++vpmovzxwq %xmm17,%zmm18: 62 a2 7d 48 34 d1
++vpmovzxdq %xmm17,%xmm18: 62 a2 7d 08 35 d1
++vpminsb 64(%rax),%xmm26,%xmm18: 62 e2 2d 00 38 50 04
++vpminsd %zmm17,%zmm26,%zmm18: 62 a2 2d 40 39 d1
++vpminuw %xmm17,%xmm26,%xmm18: 62 a2 2d 00 3a d1
++vpminud 64(%rax),%xmm26,%xmm18: 62 e2 2d 00 3b 50 04
++vpmaxsb %zmm17,%zmm26,%zmm18: 62 a2 2d 40 3c d1
++vpmaxsd %xmm17,%xmm26,%xmm18: 62 a2 2d 00 3d d1
++vpmaxuw 64(%rax),%xmm26,%xmm18: 62 e2 2d 00 3e 50 04
++vpmaxud %zmm17,%zmm26,%zmm18: 62 a2 2d 40 3f d1
++vpmulld %xmm17,%xmm26,%xmm18: 62 a2 2d 00 40 d1
++vaesenc 64(%rax),%xmm26,%xmm18: 62 e2 2d 00 dc 50 04
++vaesenclast %zmm17,%zmm26,%zmm18: 62 a2 2d 40 dd d1
++vaesdec %xmm17,%xmm26,%xmm18: 62 a2 2d 00 de d1
++vaesdeclast 64(%rax),%xmm26,%xmm18: 62 e2 2d 00 df 50 04
++vpclmulqdq $1,%zmm17,%zmm26,%zmm18: 62 a3 2d 40 44 d1 01
++vgf2p8affineqb $1,%xmm17,%xmm26,%xmm18: 62 a3 ad 00 ce d1 01
++vgf2p8affineinvqb $1,64(%rax),%xmm26,%xmm18: 62 e3 ad 00 cf 50 04 01
++vgf2p8mulb %zmm17,%zmm26,%zmm18: 62 a2 2d 40 cf d1
++vbroadcastss %xmm17,%xmm18: 62 a2 7d 08 18 d1
++vbroadcastsd 64(%rax),%ymm18: 62 e2 fd 28 19 50 08
++vpbroadcastb %xmm17,%zmm18: 62 a2 7d 48 78 d1
++vpbroadcastw %xmm17,%xmm18: 62 a2 7d 08 79 d1
++vpbroadcastd 64(%rax),%xmm18: 62 e2 7d 08 58 50 10
++vpbroadcastq %xmm17,%zmm18: 62 a2 fd 48 59 d1
++vpermd %ymm17,%ymm26,%ymm18: 62 a2 2d 20 36 d1
++vpermps 64(%rax),%ymm26,%ymm18: 62 e2 2d 20 16 50 02
++vpermq $1,%zmm17,%zmm18: 62 a3 fd 48 00 d1 01
++vpermpd $1,%ymm17,%ymm18: 62 a3 fd 28 01 d1 01
++vpsrlvd 64(%rax),%xmm26,%xmm18: 62 e2 2d 00 45 50 04
++vpsrlvq %zmm17,%zmm26,%zmm18: 62 a2 ad 40 45 d1
++vpsravd %xmm17,%xmm26,%xmm18: 62 a2 2d 00 46 d1
++vpsllvd 64(%rax),%xmm26,%xmm18: 62 e2 2d 00 47 50 04
++vpsllvq %zmm17,%zmm26,%zmm18: 62 a2 ad 40 47 d1
++vprord $1,%xmm17,%xmm26: 62 b1 2d 00 72 c1 01
++vprold $1,64(%rax),%xmm26: 62 f1 2d 00 72 48 04 01
++vprorq $1,%zmm17,%zmm26: 62 b1 ad 40 72 c1 01
++vprolq $1,%xmm17,%xmm26: 62 b1 ad 00 72 c9 01
++vpternlogd $1,64(%rax),%xmm26,%xmm18: 62 e3 2d 00 25 50 04 01
++vpternlogq $1,%zmm17,%zmm26,%zmm18: 62 a3 ad 40 25 d1 01
++vpermi2d %xmm17,%xmm26,%xmm18: 62 a2 2d 00 76 d1
++vpermi2q 64(%rax),%xmm26,%xmm18: 62 e2 ad 00 76 50 04
++vpermt2d %zmm17,%zmm26,%zmm18: 62 a2 2d 40 7e d1
++vpermt2q %xmm17,%xmm26,%xmm18: 62 a2 ad 00 7e d1
++vmovq 8(%rax),%xmm18: 62 e1 fd 08 6e 50 01
++vmovq (%rax),%xmm1: c5 fa 7e 08
++vpsllw $1,(%rax),%xmm1: 62 f1 75 08 71 30 01
++vpsrldq $3,64(%rax),%zmm2: 62 f1 6d 48 73 58 01 03
++vpmovzxbw %ymm1,%zmm2: 62 f2 7d 48 30 d1
++vpmovzxbd %xmm1,%zmm2: 62 f2 7d 48 31 d1
++vpsllw %xmm1,%zmm2,%zmm3: 62 f1 6d 48 f1 d9
++vpaddd 0x1000(%rax),%zmm1,%zmm2: 62 f1 75 48 fe 50 40
++vpaddd 4(%rax),%zmm1,%zmm2: 62 f1 75 48 fe 90 04 00 00 00
++vpaddq 0x40(%rax),%zmm1,%zmm2: 62 f1 f5 48 d4 50 01
++vpaddq 0x40(%rax),%xmm1,%xmm2: c5 f1 d4 50 40
+diff --git a/tests/tests2/240_x86_asm_errors.c b/tests/tests2/240_x86_asm_errors.c
+index 0f78917..b5022c8 100644
+--- a/tests/tests2/240_x86_asm_errors.c
++++ b/tests/tests2/240_x86_asm_errors.c
+@@ -77,4 +77,34 @@ void f(void)
+ {
+     __asm__("push $0xffffff80");
+ }
++
++#elif defined test_evex_no_evex_form
++void f(void)
++{
++    __asm__("vpand %zmm1,%zmm2,%zmm3");
++}
++
++#elif defined test_evex_xmm16_sse
++void f(void)
++{
++    __asm__("paddb %xmm16,%xmm1");
++}
++
++#elif defined test_evex_zmm_avx128
++void f(void)
++{
++    __asm__("vpinsrd $1,%eax,%zmm1,%zmm2");
++}
++
++#elif defined test_evex_rm_width
++void f(void)
++{
++    __asm__("vpmovzxbw %xmm1,%zmm2");
++}
++
++#elif defined test_evex_shift_memory_sse
++void f(void)
++{
++    __asm__("psllw $1,(%rax)");
++}
+ #endif
+diff --git a/tests/tests2/240_x86_asm_errors.expect b/tests/tests2/240_x86_asm_errors.expect
+index 5058cd4..3f8e9b3 100644
+--- a/tests/tests2/240_x86_asm_errors.expect
++++ b/tests/tests2/240_x86_asm_errors.expect
+@@ -36,3 +36,18 @@
+ 
+ [test_push_imm32_not_sign_extended]
+ 240_x86_asm_errors.c:77: error: operand out of range with opcode 'push'
++
++[test_evex_no_evex_form]
++240_x86_asm_errors.c:83: error: bad operand with opcode 'vpand'
++
++[test_evex_xmm16_sse]
++240_x86_asm_errors.c:89: error: bad operand with opcode 'paddb'
++
++[test_evex_zmm_avx128]
++240_x86_asm_errors.c:95: error: bad operand with opcode 'vpinsrd'
++
++[test_evex_rm_width]
++240_x86_asm_errors.c:101: error: bad operand with opcode 'vpmovzxbw'
++
++[test_evex_shift_memory_sse]
++240_x86_asm_errors.c:107: error: bad operand with opcode 'psllw'

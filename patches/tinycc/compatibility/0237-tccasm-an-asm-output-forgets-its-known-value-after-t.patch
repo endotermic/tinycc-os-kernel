@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 11:35:42 +0200
+Subject: [PATCH] tccasm: an asm output forgets its known value after the
+ inputs
+
+    long p = 5;
+    asm("mov %1, %0" : "=r"(p) : "i"(p));
+
+failed with "asm constraint 1 ('i') could not be satisfied": the
+output operand made p unknown before the input was parsed.  The
+inputs take the values before the asm; the outputs are forgotten
+after all operands, and an asm goto's labels get the state after
+that.
+---
+ tccasm.c                                 |  8 ++++++--
+ tests/tests2/300_asm_known_output.c      | 15 +++++++++++++++
+ tests/tests2/300_asm_known_output.expect |  1 +
+ tests/tests2/Makefile                    |  2 +-
+ 4 files changed, 23 insertions(+), 3 deletions(-)
+ create mode 100644 tests/tests2/300_asm_known_output.c
+ create mode 100644 tests/tests2/300_asm_known_output.expect
+
+diff --git a/tccasm.c b/tccasm.c
+index 07876c2..8ad7d99 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -3149,7 +3149,6 @@ static void parse_asm_operands(ASMOperand *operands, int *nb_operands_ptr,
+             if (is_output) {
+                 if (!(vtop->type.t & VT_ARRAY))
+                     test_lvalue();
+-                kinval(vtop); /* the asm changes it */
+             } else {
+                 /* a known local is its value, unless memory is wanted */
+                 if (!strpbrk(op->constraint, "moVQ"))
+@@ -3266,7 +3265,6 @@ ST_FUNC void asm_instr(void)
+                             if (csym->r == LABEL_DECLARED)
+                               csym->r = LABEL_FORWARD;
+                         }
+-                        known_goto(csym);
+                         next();
+                         asmname = asm_get_prefix_name(tcc_state, "LG.",
+                                                       ++asmgoto_n);
+@@ -3283,6 +3281,12 @@ ST_FUNC void asm_instr(void)
+             }
+         }
+     }
++    /* the asm changes its outputs (the inputs took their values), then
++       goes to its labels */
++    for (i = 0; i < nb_outputs; i++)
++        kinval(operands[i].vt);
++    for (i = 0; i < nb_labels; i++)
++        known_goto(label_find(operands[nb_operands + i].id));
+     skip(')');
+     /* NOTE: we do not eat the ';' so that we can restore the current
+        token after the assembler parsing */
+diff --git a/tests/tests2/300_asm_known_output.c b/tests/tests2/300_asm_known_output.c
+new file mode 100644
+index 0000000..2a3ab78
+--- /dev/null
++++ b/tests/tests2/300_asm_known_output.c
+@@ -0,0 +1,15 @@
++/* an asm output that is also an input: the input is the value before
++   the asm (a known local is its constant), the output is unknown after */
++#include <stdio.h>
++
++int main(void)
++{
++    long p = 5, q = 0;
++
++    __asm__("mov %1, %0" : "=r"(p) : "i"(p));
++    __asm__("add $2, %0" : "=r"(q) : "0"(q));
++    if (q == 0)
++        printf("wrong ");
++    printf("%ld %ld\n", p, q);
++    return 0;
++}
+diff --git a/tests/tests2/300_asm_known_output.expect b/tests/tests2/300_asm_known_output.expect
+new file mode 100644
+index 0000000..69010fb
+--- /dev/null
++++ b/tests/tests2/300_asm_known_output.expect
+@@ -0,0 +1 @@
++5 2
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 7de871f..aa1e2c0 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -45,7 +45,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 184_asm_binary_const.test # x86 asm
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+- SKIP += 191_asm_modifier_a.test 297_asm_constraint_range.test 298_asm_default_size.test 299_asm_modifier_a_sym.test # x86 asm
++ SKIP += 191_asm_modifier_a.test 297_asm_constraint_range.test 298_asm_default_size.test 299_asm_modifier_a_sym.test 300_asm_known_output.test # x86 asm
+  SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 279_asm_set_alias.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test 286_asm_dead_code.test # x86 asm
+  SKIP += 255_output_asm.test 256_output_asm_text.test # -S on x86 only
+  SKIP += 192_shift_by_one.test # x86 code

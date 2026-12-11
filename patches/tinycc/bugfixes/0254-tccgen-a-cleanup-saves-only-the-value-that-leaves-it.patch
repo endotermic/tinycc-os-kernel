@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 13:21:57 +0200
+Subject: [PATCH] tccgen: a cleanup saves only the value that leaves its scope
+
+    r = ({ int *q __attribute__((cleanup(f))) = &a; 5; });
+
+left r unchanged: save_lvalues(), run before each cleanup call, copied
+every symbol lvalue on the value stack to a temporary, the destination
+of the assignment included, and the store went to the copy.  With a
+goto out of the scope,
+
+    r = ({ int x __attribute__((cleanup(f))) = 4; if (c) goto out; x; });
+
+the copy of x was made on the goto's path only, and r got whatever
+the temporary held.
+
+Only the value of the statement expression or of the return must be
+read before the cleanups, and it is vtop.  It is now copied once, on
+its own path: by prev_scope() at the end of a statement expression,
+and by a return when there are cleanups.  The inliner's vbase, which
+kept save_lvalues() off the expression around an inlined call, is not
+needed any more.
+---
+ tccgen.c                              | 33 ++++++++++++++-------------
+ tests/tests2/317_cleanup_value.c      | 33 +++++++++++++++++++++++++++
+ tests/tests2/317_cleanup_value.expect |  1 +
+ 3 files changed, 51 insertions(+), 16 deletions(-)
+ create mode 100644 tests/tests2/317_cleanup_value.c
+ create mode 100644 tests/tests2/317_cleanup_value.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index e168df1..57f0fc7 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -4479,7 +4479,6 @@ static struct inl {
+     int top; /* local_scope of the parameters */
+     Sym *ret; /* the result variable */
+     Sym *hide; /* local_stack where the caller's locals were hidden */
+-    SValue *vbase; /* the values of the expression around the call */
+     int nend; /* paths to the end so far, with the state kend */
+     struct known kend;
+ } *cur_inl;
+@@ -8285,19 +8284,18 @@ static void end_switch(void)
+ /* ------------------------------------------------------------------------- */
+ /* __attribute__((cleanup(fn))) */
+ 
+-/* protect symbol lvalues from further modification  */
+-static void save_lvalues(void)
++/* the value of a statement expression or of a return is read before
++   the cleanup functions run.  Only that one: an lvalue below it on the
++   value stack is the enclosing expression's, maybe a location (the
++   destination of an assignment) */
++static void save_lvalue(void)
+ {
+-    /* in an inlined body, not those of the expression around the call */
+-    SValue *sv = vtop, *stop = cur_inl ? cur_inl->vbase : vstack - 1;
+-    while (sv > stop) {
+-        if (sv->sym && (sv->r & VT_LVAL)) {
+-            int align, size = type_size(&sv->type, &align);
+-            int r2, l = get_temp_local_var(size, align, &r2);
+-            vset(&sv->type, VT_LOCAL | VT_LVAL, l), vtop->r2 = r2;
+-            vpushv(sv), *sv = vtop[-1], vstore(), --vtop;
+-        }
+-        --sv;
++    SValue *sv = vtop;
++    if (sv->sym && (sv->r & VT_LVAL)) {
++        int align, size = type_size(&sv->type, &align);
++        int r2, l = get_temp_local_var(size, align, &r2);
++        vset(&sv->type, VT_LOCAL | VT_LVAL, l), vtop->r2 = r2;
++        vpushv(sv), *sv = vtop[-1], vstore(), --vtop;
+     }
+ }
+ 
+@@ -8309,7 +8307,6 @@ static void try_call_scope_cleanup(Sym *stop)
+ 	Sym *vs = cls->cleanup_sym;
+         if (nocode_wanted == 1)
+             fold_pure = 0;
+-	save_lvalues();
+ 	vpushsym(&fs->type, fs);
+ 	vset(&vs->type, vs->r, vs->c);
+ 	vtop->sym = vs;
+@@ -8407,8 +8404,11 @@ static void prev_scope(struct scope *o, int is_expr)
+ {
+     vla_leave(o->prev);
+ 
+-    if (o->cl.s != o->prev->cl.s)
++    if (o->cl.s != o->prev->cl.s) {
++        if (is_expr)
++            save_lvalue(); /* not on the paths of the gotos out */
+         block_cleanup(o->prev);
++    }
+ 
+     if (debug_modes)
+         tcc_debug_end_scope(o->lstk, !is_expr);
+@@ -9044,7 +9044,6 @@ static int inline_call(int nb_args)
+     known.n = size;
+     for (i = nb_args - np; i >= 0; i--)
+         vpop(); /* the function, the address of a structure result */
+-    c.vbase = vtop;
+ 
+     /* the body */
+     c.prev = cur_inl, cur_inl = &c;
+@@ -9347,6 +9346,8 @@ again:
+             tcc_warning("'return' with no value");
+             b = 0;
+         }
++        if (b && cur_scope->cl.s != root_scope->cl.s)
++            save_lvalue();
+         leave_scope(root_scope);
+         if (cur_inl) {
+             /* an inlined body: the value goes to the result variable */
+diff --git a/tests/tests2/317_cleanup_value.c b/tests/tests2/317_cleanup_value.c
+new file mode 100644
+index 0000000..7006a99
+--- /dev/null
++++ b/tests/tests2/317_cleanup_value.c
+@@ -0,0 +1,33 @@
++/* the value of a statement expression or of a return is read before
++   the cleanup functions run, and an assignment of one still reaches
++   its destination */
++#include <stdio.h>
++
++static int n;
++static void f(int *p) { n++; *p = 9; }
++static void fp(int **p) { n++; }
++
++static int g(int c)
++{
++    int r = ({ int x __attribute__((cleanup(f))) = 4; if (c) goto out; x; });
++    return r;
++out:
++    return -1;
++}
++
++static int h(void)
++{
++    int x __attribute__((cleanup(f))) = 3;
++    return x;
++}
++
++int main(void)
++{
++    int a = 0, r = 1, s = 1, b, c, d;
++
++    r = ({ int *q __attribute__((cleanup(fp))) = &a; 5; });
++    s += ({ int *q __attribute__((cleanup(fp))) = &a; 5; });
++    b = g(0), c = g(1), d = h();
++    printf("%d %d %d %d %d %d\n", r, s, b, c, d, n);
++    return 0;
++}
+diff --git a/tests/tests2/317_cleanup_value.expect b/tests/tests2/317_cleanup_value.expect
+new file mode 100644
+index 0000000..93b70a3
+--- /dev/null
++++ b/tests/tests2/317_cleanup_value.expect
+@@ -0,0 +1 @@
++5 6 4 -1 3 5

@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 11:39:22 +0200
+Subject: [PATCH] x86-asm: movq between xmm registers as GNU as
+
+The load form, f3 0f 7e, as GNU as and the other moves.
+---
+ i386-asm.h                         | 2 +-
+ tests/tests2/159_x86_64_asm.c      | 5 ++++-
+ tests/tests2/159_x86_64_asm.expect | 3 +++
+ tests/tests2/232_i386_asm.c        | 5 ++++-
+ tests/tests2/232_i386_asm.expect   | 3 +++
+ 5 files changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/i386-asm.h b/i386-asm.h
+index 82d639e..cf78356 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -545,8 +545,8 @@ ALT(DEF_ASM_OP2(movq, 0x0f6f, 0, OPC_MODRM, OPT_EA | OPT_MMX, OPT_MMX ))
+ ALT(DEF_ASM_OP2(movd, 0x0f7e, 0, OPC_MODRM, OPT_MMXSSE, OPT_EA | OPT_REG32 ))
+ ALT(DEF_ASM_OP2(movd, 0x0f7e, 0, OPC_MODRM, OPT_MMXSSE, OPT_EA | OPT_REG64 ))
+ ALT(DEF_ASM_OP2(movq, 0x0f7f, 0, OPC_MODRM, OPT_MMX, OPT_EA | OPT_MMX ))
+-ALT(DEF_ASM_OP2(movq, 0x660fd6, 0, OPC_MODRM, OPT_SSE, OPT_EA | OPT_SSE ))
+ ALT(DEF_ASM_OP2(movq, 0xf30f7e, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE ))
++ALT(DEF_ASM_OP2(movq, 0x660fd6, 0, OPC_MODRM, OPT_SSE, OPT_EA | OPT_SSE ))
+ ALT(DEF_ASM_OP2(movq, 0x0f7e, 0, OPC_MODRM, OPT_MMXSSE, OPT_EA | OPT_REG64 ))
+ 
+     DEF_ASM_OP2(packssdw, 0x0f6b, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index bdbfef6..a65aeb5 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -149,7 +149,10 @@
+     I(pavg1, "pavgb %xmm1,%xmm2") \
+     I(pavg2, "pavgw (%rax),%xmm10") \
+     I(pavg3, "pavgb %mm1,%mm2") \
+-    I(rcp1, "rcpss %xmm1,%xmm2")
++    I(rcp1, "rcpss %xmm1,%xmm2") \
++    I(movq1, "movq %xmm1,%xmm2") \
++    I(movq2, "movq %xmm9,(%rax)") \
++    I(movq3, "movq (%rax),%xmm9")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 73ef154..66a2358 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -140,3 +140,6 @@ pavgb %xmm1,%xmm2: 66 0f e0 d1
+ pavgw (%rax),%xmm10: 66 44 0f e3 10
+ pavgb %mm1,%mm2: 0f e0 d1
+ rcpss %xmm1,%xmm2: f3 0f 53 d1
++movq %xmm1,%xmm2: f3 0f 7e d1
++movq %xmm9,(%rax): 66 44 0f d6 08
++movq (%rax),%xmm9: f3 44 0f 7e 08
+diff --git a/tests/tests2/232_i386_asm.c b/tests/tests2/232_i386_asm.c
+index b7114a2..a2016ea 100644
+--- a/tests/tests2/232_i386_asm.c
++++ b/tests/tests2/232_i386_asm.c
+@@ -92,7 +92,10 @@
+     I(pavg1, "pavgb %xmm1,%xmm2") \
+     I(pavg2, "pavgw (%eax),%xmm3") \
+     I(pavg3, "pavgw %mm1,%mm2") \
+-    I(rcp1, "rcpss 4(%eax),%xmm2")
++    I(rcp1, "rcpss 4(%eax),%xmm2") \
++    I(movq1, "movq %xmm1,%xmm2") \
++    I(movq2, "movq %xmm1,(%eax)") \
++    I(movq3, "movq (%eax),%xmm1")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/232_i386_asm.expect b/tests/tests2/232_i386_asm.expect
+index 9835a13..1de8008 100644
+--- a/tests/tests2/232_i386_asm.expect
++++ b/tests/tests2/232_i386_asm.expect
+@@ -89,3 +89,6 @@ pavgb %xmm1,%xmm2: 66 0f e0 d1
+ pavgw (%eax),%xmm3: 66 0f e3 18
+ pavgw %mm1,%mm2: 0f e3 d1
+ rcpss 4(%eax),%xmm2: f3 0f 53 50 04
++movq %xmm1,%xmm2: f3 0f 7e d1
++movq %xmm1,(%eax): 66 0f d6 08
++movq (%eax),%xmm1: f3 0f 7e 08

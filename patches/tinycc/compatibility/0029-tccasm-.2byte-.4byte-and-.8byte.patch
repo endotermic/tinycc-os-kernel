@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 13:51:20 +0200
+Subject: [PATCH] tccasm: .2byte, .4byte and .8byte
+
+They start with a dot and a digit, so they come as preprocessing
+numbers and were taken for a local label: "':' expected".  They are
+.short, .long and .quad.
+---
+ tccasm.c                         | 23 +++++++++++++-------
+ tests/tests2/189_asm_data.c      | 37 ++++++++++++++++++++++++++++++++
+ tests/tests2/189_asm_data.expect |  3 +++
+ tests/tests2/99_fastcall.output  |  1 -
+ tests/tests2/Makefile            |  1 +
+ 5 files changed, 56 insertions(+), 9 deletions(-)
+ create mode 100644 tests/tests2/189_asm_data.c
+ create mode 100644 tests/tests2/189_asm_data.expect
+ delete mode 100644 tests/tests2/99_fastcall.output
+
+diff --git a/tccasm.c b/tccasm.c
+index a9929fb..b740925 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -1108,14 +1108,21 @@ static int tcc_assemble_internal(TCCState *s1, int do_preprocess, int global)
+             const char *p;
+             int n;
+             p = tokc.str.data;
+-            n = strtoul(p, (char **)&p, 10);
+-            if (*p != '\0')
+-                expect("':'");
+-            /* new local label */
+-            asm_new_label(s1, asm_get_local_label_name(s1, n), 1);
+-            next();
+-            skip(':');
+-            goto redo;
++            if (p[0] == '.' && strchr("248", p[1]) && !strcmp(p + 2, "byte")) {
++                /* .2byte, .4byte, .8byte */
++                tok = p[1] == '2' ? TOK_ASMDIR_short
++                    : p[1] == '4' ? TOK_ASMDIR_long : TOK_ASMDIR_quad;
++                asm_parse_directive(s1, global);
++            } else {
++                n = strtoul(p, (char **)&p, 10);
++                if (*p != '\0')
++                    expect("':'");
++                /* new local label */
++                asm_new_label(s1, asm_get_local_label_name(s1, n), 1);
++                next();
++                skip(':');
++                goto redo;
++            }
+         } else if (tok >= TOK_IDENT) {
+             /* instruction or label */
+             opcode = tok;
+diff --git a/tests/tests2/189_asm_data.c b/tests/tests2/189_asm_data.c
+new file mode 100644
+index 0000000..184e157
+--- /dev/null
++++ b/tests/tests2/189_asm_data.c
+@@ -0,0 +1,37 @@
++/* the bytes of some assembler directives and prefixes, compared with
++   GNU as */
++
++#include <stdio.h>
++
++#ifdef __leading_underscore
++# define _ "_"
++#else
++# define _
++#endif
++
++#define ITEMS \
++    I(byte2, ".2byte 0x1234, 5") \
++    I(byte4, ".4byte 0x11223344") \
++    I(byte8, ".8byte 0x0102030405060708")
++
++#define I(n, s) extern unsigned char n[], n##_end[];
++ITEMS
++#undef I
++#define I(n, s) _#n ":" s "\n" _#n "_end:\n"
++__asm__(".data\n" ITEMS ".text\n");
++#undef I
++
++static void dump(const char *s, unsigned char *p, unsigned char *e)
++{
++    printf("%s:", s);
++    while (p < e)
++        printf(" %02x", *p++);
++    printf("\n");
++}
++
++int main(void)
++{
++#define I(n, s) dump(s, n, n##_end);
++    ITEMS
++    return 0;
++}
+diff --git a/tests/tests2/189_asm_data.expect b/tests/tests2/189_asm_data.expect
+new file mode 100644
+index 0000000..5de9c98
+--- /dev/null
++++ b/tests/tests2/189_asm_data.expect
+@@ -0,0 +1,3 @@
++.2byte 0x1234, 5: 34 12 05 00
++.4byte 0x11223344: 44 33 22 11
++.8byte 0x0102030405060708: 08 07 06 05 04 03 02 01
+diff --git a/tests/tests2/99_fastcall.output b/tests/tests2/99_fastcall.output
+deleted file mode 100644
+index e7d8232..0000000
+--- a/tests/tests2/99_fastcall.output
++++ /dev/null
+@@ -1 +0,0 @@
+-99_fastcall.c:40: error: bad operand with opcode 'pushl'
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 97c93a1..cb02c93 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -32,6 +32,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 178_asm_out_reload.test # x86 asm
+  SKIP += 182_asm_align_max.test # x86 asm
+  SKIP += 184_asm_binary_const.test # x86 asm
++ SKIP += 189_asm_data.test # x86 asm
+ endif
+ ifeq ($(CONFIG_backtrace),no)
+  SKIP += 113_btdll.test

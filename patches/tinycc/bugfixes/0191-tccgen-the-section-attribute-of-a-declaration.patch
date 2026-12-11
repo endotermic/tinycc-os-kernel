@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 18:37:32 +0200
+Subject: [PATCH] tccgen: the section attribute of a declaration
+
+As gcc: a section attribute on a declaration only is used by the
+definition that comes later,
+
+    void f(void) __attribute__((section(".text.x")));
+    void f(void) {}
+
+f went to .text, and the section was left empty.  The same with
+variables.  The section of a declaration is now kept and given to the
+symbol's later definition.
+---
+ tccgen.c                             | 42 ++++++++++++++++++++++++++++
+ tests/tests2/263_section_decl.c      | 30 ++++++++++++++++++++
+ tests/tests2/263_section_decl.expect |  1 +
+ tests/tests2/Makefile                |  4 +--
+ 4 files changed, 75 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/263_section_decl.c
+ create mode 100644 tests/tests2/263_section_decl.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 01a2846..79ba816 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -434,6 +434,15 @@ typedef struct { int v, target; } Alias;
+ static Alias **pending_aliases;
+ static int nb_pending_aliases;
+ 
++/* the section attribute of a declaration, for the definition that
++   comes later without it (as gcc) */
++static struct decl_section {
++    Sym *sym;
++    Section *sec;
++    int new_section;
++} *decl_sections;
++static int nb_decl_sections;
++
+ static void put_alias(int v, int target, int last)
+ {
+     ElfSym *esym = elfsym(sym_find(target));
+@@ -497,6 +506,8 @@ ST_FUNC void tccgen_finish(TCCState *s1)
+     dynarray_reset(&asm_reg_aliases, &nb_asm_reg_aliases);
+     asm_finish();
+ #endif
++    tcc_free(decl_sections);
++    decl_sections = NULL, nb_decl_sections = 0;
+     sym_pop(&global_stack, NULL, 0);
+     sym_pop(&local_stack, NULL, 0);
+     /* free preprocessor macros */
+@@ -1362,10 +1373,39 @@ static void patch_type(Sym *sym, CType *type)
+ }
+ 
+ /* Merge some storage attributes.  */
++static void decl_section(Sym *sym, AttributeDef *ad, int record)
++{
++    struct decl_section *d = decl_sections;
++    int i;
++
++    for (i = 0; i < nb_decl_sections; i++, d++)
++        if (d->sym == sym)
++            break;
++    if (ad->section) {
++        if (!record)
++            return;
++        if (i == nb_decl_sections) {
++            decl_sections = tcc_realloc(decl_sections, (i + 1) * sizeof *d);
++            d = &decl_sections[nb_decl_sections++];
++            d->sym = sym, d->new_section = 0;
++        } else if (d->sec != ad->section)
++            d->new_section = 0;
++        d->sec = ad->section;
++        /* the flags of a section made by a declaration are set by the
++           definition, as if it had made it */
++        d->new_section |= ad->new_section;
++    } else if (i < nb_decl_sections) {
++        ad->section = d->sec;
++        ad->new_section = d->new_section;
++    }
++}
++
+ static void patch_storage(Sym *sym, AttributeDef *ad, CType *type)
+ {
+     if (type)
+         patch_type(sym, type);
++    if (nb_decl_sections)
++        decl_section(sym, ad, 0);
+ 
+ #ifdef TCC_TARGET_PE
+     if (sym->a.dllimport != ad->a.dllimport)
+@@ -1448,6 +1488,8 @@ static Sym *external_sym(int v, CType *type, int r, AttributeDef *ad)
+     } else {
+         patch_storage(s, ad, type);
+     }
++    if (ad->section && (type->t & VT_EXTERN))
++        decl_section(s, ad, 1);
+     if (local_stack) {
+         /* make sure that type->ref is on global stack */
+         move_ref_to_global(s);
+diff --git a/tests/tests2/263_section_decl.c b/tests/tests2/263_section_decl.c
+new file mode 100644
+index 0000000..f83ded8
+--- /dev/null
++++ b/tests/tests2/263_section_decl.c
+@@ -0,0 +1,30 @@
++/* a section attribute on a declaration only applies to the definition
++   that comes later, as with gcc */
++#include <stdio.h>
++
++void f(void) __attribute__((section("t263f")));
++static void h(void) __attribute__((section("t263f")));
++extern int x __attribute__((section("t263d")));
++extern int y __attribute__((section("t263d")));
++extern char __start_t263f[], __stop_t263f[];
++extern char __start_t263d[], __stop_t263d[];
++
++void f(void) {}
++static void h(void) {}
++int x = 1;
++int y = 2;
++
++static int in(void *p, char *start, char *stop)
++{
++    return (char *)p >= start && (char *)p < stop;
++}
++
++int main(void)
++{
++    printf("f %d h %d x %d y %d\n",
++           in((void *)f, __start_t263f, __stop_t263f),
++           in((void *)h, __start_t263f, __stop_t263f),
++           in(&x, __start_t263d, __stop_t263d),
++           in(&y, __start_t263d, __stop_t263d));
++    return 0;
++}
+diff --git a/tests/tests2/263_section_decl.expect b/tests/tests2/263_section_decl.expect
+new file mode 100644
+index 0000000..9872169
+--- /dev/null
++++ b/tests/tests2/263_section_decl.expect
+@@ -0,0 +1 @@
++f 1 h 1 x 1 y 1
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 2cf8a60..00319f3 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -84,7 +84,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 212_builtin_trap.test # fork
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+- SKIP += 215_section_align.test 262_asm_symbols.test # ELF sections
++ SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test # ELF sections
+  SKIP += 257_int128.test # no __int128
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+@@ -98,7 +98,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 148_linker_symbols.test # ELF linker tests
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+- SKIP += 215_section_align.test 262_asm_symbols.test # ELF sections
++ SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test # ELF sections
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+ endif
+ ifeq ($(CONFIG_pie),yes)

@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 11:47:22 +0200
+Subject: [PATCH] tccgen: inline a static function given a constant that it
+ tests
+
+    static int alloc(int order, gfp_t gfp)
+    {
+        if (order)
+            return alloc_thp(order, gfp);
+        ...
+    }
+    ... alloc(0, gfp) ...
+
+referenced alloc_thp, which exists only with THP: gcc inlines a small
+static function called with a constant and drops the dead branch.
+inline_call() does that too for a static function when an argument
+is a constant (also a known local) for a parameter that the body
+tests: in the condition of an if, while, for or switch, or next to
+!, ?, &&, ||, == or !=.  Not for a body longer than 1024 token words,
+nor from within the body of such a call: inlining every such call
+makes the code much bigger.
+---
+ tcc.h                                       |  1 +
+ tccgen.c                                    | 53 ++++++++++++++++++---
+ tests/tests2/304_inline_static_const.c      | 39 +++++++++++++++
+ tests/tests2/304_inline_static_const.expect |  2 +
+ 4 files changed, 89 insertions(+), 6 deletions(-)
+ create mode 100644 tests/tests2/304_inline_static_const.c
+ create mode 100644 tests/tests2/304_inline_static_const.expect
+
+diff --git a/tcc.h b/tcc.h
+index 562a7e8..118efca 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -703,6 +703,7 @@ typedef struct InlineFunc {
+     char is_static; /* not inline: emitted only if used */
+     char busy; /* being compiled or inlined */
+     signed char inl; /* inline_call(): 1 yes, -1 no, 0 not known yet */
++    unsigned cond; /* bit i: the body tests parameter i (inline_call()) */
+     char filename[1];
+ } InlineFunc;
+ 
+diff --git a/tccgen.c b/tccgen.c
+index 7b32c92..47eafc1 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -4305,7 +4305,7 @@ static struct inl {
+     int nend; /* paths to the end so far, with the state kend */
+     struct known kend;
+ } *cur_inl;
+-static int inl_depth, inl_loc_min;
++static int inl_depth, inl_static, inl_loc_min;
+ 
+ /* a path to the end of the inlined body */
+ static void inl_end(struct inl *c)
+@@ -8568,6 +8568,7 @@ static int inline_call(int nb_args)
+     InlineFunc *fn;
+     struct { int v; Sym *s; } *labels;
+     int np, i, nh, nl, size, align, saved_loc, saved_ntlv;
++    unsigned cst = 0;
+     int saved_func_var, saved_func_old;
+     const char *saved_funcname;
+     char saved_file[sizeof file->filename];
+@@ -8579,7 +8580,7 @@ static int inline_call(int nb_args)
+     struct inl c;
+     TokenString ts;
+ 
+-    if (nocode_wanted || local_scope == 0 || !fs->f.func_alwinl
++    if (nocode_wanted || local_scope == 0
+         || fs->f.func_type != FUNC_NEW || inl_depth >= 24
+         || (fv->r & (VT_VALMASK | VT_LVAL | VT_SYM)) != (VT_CONST | VT_SYM)
+         || fv->sym->a.weak || !(fn = inline_find(fv->sym))
+@@ -8590,19 +8591,57 @@ static int inline_call(int nb_args)
+             return 0;
+     if (np > nb_args || nb_args > np + 1)
+         return 0;
++    if (!fs->f.func_alwinl) {
++        /* a static function given a constant for a parameter that its
++           body tests: gcc inlines it, and the dead branch goes; not a
++           long one, nor from the body of one (that would inline more
++           than code needs) */
++        if (!(fv->sym->type.t & VT_STATIC) || inl_static
++            || fn->func_str->len > 1024)
++            return 0;
++        for (cst = i = 0; i < np && i < 32; i++) {
++            kval(vtop - i);
++            if ((vtop[-i].r & (VT_VALMASK | VT_LVAL)) == VT_CONST)
++                cst |= 1u << (np - 1 - i);
++        }
++        if (!cst)
++            return 0;
++    }
+     if (!fn->inl) {
+-        /* a static local in the body: not inlined */
++        /* the parameters the body tests (bit i: in a condition, next to
++           ! ? && || == or !=); a static local in it: not inlined */
++        int prev = 0, prev2 = 0, cond = 0, clevel = 0, plevel = 0, v;
+         ts = *fn->func_str;
+         unget_tok(0);
+         begin_macro(&ts, 0);
+-        for (fn->inl = 1, next(); tok != TOK_EOF; next())
++        for (fn->inl = 1, next(); tok != TOK_EOF; prev2 = prev, prev = tok, next()) {
+             if (tok == TOK_STATIC)
+                 fn->inl = -1;
++            plevel += (tok == '(') - (tok == ')');
++            if (cond && plevel < clevel)
++                cond = 0;
++            if (tok == '(' && (prev == TOK_IF || prev == TOK_WHILE
++                               || prev == TOK_SWITCH || prev == TOK_FOR))
++                cond = 1, clevel = plevel;
++            v = 0;
++            if (tok >= TOK_UIDENT && prev != '.' && prev != TOK_ARROW
++                && (cond || prev == '!' || prev == TOK_LAND || prev == TOK_LOR
++                    || prev == TOK_EQ || prev == TOK_NE
++                    || (prev == '(' && prev2 == '!')))
++                v = tok;
++            else if (prev >= TOK_UIDENT && prev2 != '.' && prev2 != TOK_ARROW
++                     && (tok == '?' || tok == TOK_LAND || tok == TOK_LOR
++                         || tok == TOK_EQ || tok == TOK_NE))
++                v = prev;
++            for (i = 0, sa = fn->ftype->next; v && sa && i < 32; sa = sa->next, i++)
++                if ((sa->v & ~SYM_FIELD) == v)
++                    fn->cond |= 1u << i;
++        }
+         end_macro();
+         next();
+-        if (fn->inl < 0)
+-            return 0;
+     }
++    if (fn->inl < 0 || (!fs->f.func_alwinl && !(cst & fn->cond)))
++        return 0;
+ 
+     /* no value in a register across the body, as across a call */
+     save_regs(0);
+@@ -8679,6 +8718,7 @@ static int inline_call(int nb_args)
+     /* the body */
+     c.prev = cur_inl, cur_inl = &c;
+     inl_depth++, fn->busy = 1;
++    inl_static += !fs->f.func_alwinl;
+     saved_funcname = funcname, funcname = get_tok_str(fn->fsym->v, NULL);
+     saved_func_vt = func_vt, func_vt = fs->type;
+     saved_func_var = func_var, func_var = 0;
+@@ -8737,6 +8777,7 @@ static int inline_call(int nb_args)
+     global_label_stack = saved_glabels, local_label_stack = saved_llabels;
+     cur_inl = c.prev;
+     inl_depth--, fn->busy = 0;
++    inl_static -= !fs->f.func_alwinl;
+     next();
+ 
+     /* the result */
+diff --git a/tests/tests2/304_inline_static_const.c b/tests/tests2/304_inline_static_const.c
+new file mode 100644
+index 0000000..c372e2f
+--- /dev/null
++++ b/tests/tests2/304_inline_static_const.c
+@@ -0,0 +1,39 @@
++/* a static function given a constant for a parameter that it tests is
++   compiled in place, as gcc does: the dead branch goes */
++#include <stdio.h>
++
++extern int undefined_fn(int);
++int n = 3;
++
++static int alloc(int order, int flags)
++{
++    if (order)
++        return undefined_fn(order); /* no THP: alloc(0, ...) only */
++    return flags + 1;
++}
++
++static int pick(int x)
++{
++    return x == 2 ? 20 : n;
++}
++
++static int fib(int k)
++{
++    if (k < 2)
++        return k;
++    return fib(k - 1) + fib(k - 2);
++}
++
++static int twice(int a)
++{
++    return alloc(0, a) * 2; /* not inlined from an inlined body */
++}
++
++int main(void)
++{
++    int order = 0;
++
++    printf("%d %d %d\n", alloc(0, n), alloc(order, 4), pick(2));
++    printf("%d %d %d\n", pick(n), fib(10), twice(4));
++    return 0;
++}
+diff --git a/tests/tests2/304_inline_static_const.expect b/tests/tests2/304_inline_static_const.expect
+new file mode 100644
+index 0000000..eacde8e
+--- /dev/null
++++ b/tests/tests2/304_inline_static_const.expect
+@@ -0,0 +1,2 @@
++4 5 20
++3 55 10

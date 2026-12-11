@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 17:25:37 +0200
+Subject: [PATCH] x86_64-asm: xorps, movhlps and shufps
+
+SSE instructions that busybox's SHA code uses.
+---
+ tests/tests2/159_x86_64_asm.c      | 9 ++++++++-
+ tests/tests2/159_x86_64_asm.expect | 7 +++++++
+ x86_64-asm.h                       | 3 +++
+ 3 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 8fd70d6..bc47ab3 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -89,7 +89,14 @@
+     I(xmm8d, "paddd %xmm8,%xmm0") \
+     I(xmm8e, "paddd 16(%rax),%xmm15") \
+     I(xmm8f, "movq %xmm10,%rax") \
+-    I(xmm8g, "movd %ecx,%xmm11")
++    I(xmm8g, "movd %ecx,%xmm11") \
++    I(xorps1, "xorps %xmm1,%xmm0") \
++    I(xorps2, "xorps %xmm9,%xmm10") \
++    I(xorps3, "xorps 16(%rdi),%xmm3") \
++    I(movhlps1, "movhlps %xmm1,%xmm0") \
++    I(movhlps2, "movhlps %xmm11,%xmm13") \
++    I(shufps1, "shufps $0x1b,%xmm1,%xmm0") \
++    I(shufps2, "shufps $0xe4,(%rax),%xmm9")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index b3591e6..3084ce7 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -79,3 +79,10 @@ paddd %xmm8,%xmm0: 66 41 0f fe c0
+ paddd 16(%rax),%xmm15: 66 44 0f fe 78 10
+ movq %xmm10,%rax: 66 4c 0f 7e d0
+ movd %ecx,%xmm11: 66 44 0f 6e d9
++xorps %xmm1,%xmm0: 0f 57 c1
++xorps %xmm9,%xmm10: 45 0f 57 d1
++xorps 16(%rdi),%xmm3: 0f 57 5f 10
++movhlps %xmm1,%xmm0: 0f 12 c1
++movhlps %xmm11,%xmm13: 45 0f 12 eb
++shufps $0x1b,%xmm1,%xmm0: 0f c6 c1 1b
++shufps $0xe4,(%rax),%xmm9: 44 0f c6 08 e4
+diff --git a/x86_64-asm.h b/x86_64-asm.h
+index 7d53568..14cb11b 100644
+--- a/x86_64-asm.h
++++ b/x86_64-asm.h
+@@ -573,6 +573,9 @@ ALT(DEF_ASM_OP2(cvtsd2si, 0xf20f2d, 0, OPC_MODRM | OPC_48, OPT_EA | OPT_SSE, OPT
+     DEF_ASM_OP2(sqrtps, 0x0f51, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )
+     DEF_ASM_OP2(sqrtss, 0xf30f51, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )
+     DEF_ASM_OP2(subps, 0x0f5c, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )
++    DEF_ASM_OP2(xorps, 0x0f57, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(movhlps, 0x0f12, 0, OPC_MODRM, OPT_SSE, OPT_SSE)
++    DEF_ASM_OP3(shufps, 0x0fc6, 0, OPC_MODRM, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+ 
+     /* sse2 */
+     DEF_ASM_OP2(andpd, 0x660f54, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)

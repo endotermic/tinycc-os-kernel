@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 10:06:38 +0200
+Subject: [PATCH] tccgen: fold calls of an empty void function
+
+    void apply(int *p) { }
+    ...
+    apply(undefined_var);
+
+referenced undefined_var: gcc -O2 inlines the call and drops the
+argument, and code relies on that (an architecture hook that does
+nothing, called with symbols only another architecture defines).
+
+The calls of a void function defined as "{ }" after its definition
+are now folded like those of the static functions of the previous
+commit: the arguments are evaluated, no call is made.  Not for a weak
+definition, nor in a shared library, where another definition may
+replace the symbol.
+---
+ tccgen.c                               | 11 +++++++++++
+ tests/tests2/292_empty_function.c      | 24 ++++++++++++++++++++++++
+ tests/tests2/292_empty_function.expect |  1 +
+ 3 files changed, 36 insertions(+)
+ create mode 100644 tests/tests2/292_empty_function.c
+ create mode 100644 tests/tests2/292_empty_function.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index db533d0..9553204 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -10063,6 +10063,17 @@ static int decl(int l)
+                         fold_function(sym, fn->func_str);
+                 } else {
+                     cur_text_section = sec;
++                    f = &sym->type.ref->f;
++                    if ((sym->type.ref->type.t & VT_BTYPE) == VT_VOID
++                        && !sym->a.weak
++                        && tcc_state->output_type != TCC_OUTPUT_DLL) {
++                        /* calls of "{ }" are folded too (fold_function()),
++                           unless the symbol may be replaced */
++                        next();
++                        f->func_fold = tok == '}';
++                        sym->type.ref->c = 0;
++                        unget_tok('{');
++                    }
+                     gen_function(sym);
+                 }
+                 break;
+diff --git a/tests/tests2/292_empty_function.c b/tests/tests2/292_empty_function.c
+new file mode 100644
+index 0000000..065ab49
+--- /dev/null
++++ b/tests/tests2/292_empty_function.c
+@@ -0,0 +1,24 @@
++/* a call of an empty void function is folded: its arguments are
++   evaluated, what they name need not exist */
++#include <stdio.h>
++
++extern int undefined_var[];
++int calls;
++
++void apply(int *p) { }
++void count(int x) { }
++__attribute__((weak)) void hook(int *p) { }
++
++static int next(void) { return ++calls; }
++
++int main(void)
++{
++    void (*fp)(int) = count;
++    apply(undefined_var);
++    count(next());
++    count(next() + next());
++    fp(next());
++    hook(&calls);
++    printf("%d\n", calls);
++    return 0;
++}
+diff --git a/tests/tests2/292_empty_function.expect b/tests/tests2/292_empty_function.expect
+new file mode 100644
+index 0000000..b8626c4
+--- /dev/null
++++ b/tests/tests2/292_empty_function.expect
+@@ -0,0 +1 @@
++4

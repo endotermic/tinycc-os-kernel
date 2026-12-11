@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 15:44:19 +0200
+Subject: [PATCH] x86_64-gen: address hidden and internal symbols directly
+
+Such a symbol is defined in the same module, so it needs no GOT entry:
+like a static one it is loaded, stored and taken the address of
+RIP-relative (R_X86_64_PC32), as gcc does, also with -fPIC.
+
+Through the GOT the code gets the link-time address that the linker
+puts there, which breaks code that runs before it is at its link
+address (the Linux kernel's startup code, which uses hidden symbols for
+that).  The test reads the relocations of the object.
+---
+ tests/tests2/219_hidden_direct.c      | 55 +++++++++++++++++++++++++++
+ tests/tests2/219_hidden_direct.expect |  6 +++
+ tests/tests2/Makefile                 |  7 ++++
+ x86_64-gen.c                          | 15 ++++++--
+ 4 files changed, 80 insertions(+), 3 deletions(-)
+ create mode 100644 tests/tests2/219_hidden_direct.c
+ create mode 100644 tests/tests2/219_hidden_direct.expect
+
+diff --git a/tests/tests2/219_hidden_direct.c b/tests/tests2/219_hidden_direct.c
+new file mode 100644
+index 0000000..7144b7c
+--- /dev/null
++++ b/tests/tests2/219_hidden_direct.c
+@@ -0,0 +1,55 @@
++#ifdef READER
++/* print the relocations of .text in an x86_64 ELF object */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <elf.h>
++
++int main(int argc, char **argv)
++{
++    FILE *f = fopen(argv[1], "rb");
++    Elf64_Ehdr *eh;
++    Elf64_Shdr *sh;
++    char *buf, *shstr;
++    long size;
++    int i;
++
++    fseek(f, 0, SEEK_END), size = ftell(f), rewind(f);
++    buf = malloc(size), fread(buf, 1, size, f), fclose(f);
++    eh = (Elf64_Ehdr *)buf;
++    sh = (Elf64_Shdr *)(buf + eh->e_shoff);
++    shstr = buf + sh[eh->e_shstrndx].sh_offset;
++    for (i = 0; i < eh->e_shnum; i++) {
++        Elf64_Rela *r = (Elf64_Rela *)(buf + sh[i].sh_offset);
++        Elf64_Sym *sym = (Elf64_Sym *)(buf + sh[sh[i].sh_link].sh_offset);
++        char *str = buf + sh[sh[sh[i].sh_link].sh_link].sh_offset;
++        int j, n = sh[i].sh_size / sizeof *r;
++        if (sh[i].sh_type != SHT_RELA || strcmp(shstr + sh[i].sh_name, ".rela.text"))
++            continue;
++        for (j = 0; j < n; j++) {
++            Elf64_Sym *s = sym + ELF64_R_SYM(r[j].r_info);
++            int t = ELF64_R_TYPE(r[j].r_info);
++            printf("%s %s %s\n", str + s->st_name,
++                   ELF64_ST_VISIBILITY(s->st_other) == STV_HIDDEN ? "hidden"
++                   : ELF64_ST_VISIBILITY(s->st_other) == STV_INTERNAL ? "internal"
++                   : ELF64_ST_VISIBILITY(s->st_other) == STV_PROTECTED ? "protected"
++                   : "default",
++                   t == R_X86_64_PC32 ? "direct" : t == R_X86_64_GOTPCREL ? "got" : "other");
++        }
++    }
++    return 0;
++}
++#else
++/* hidden and internal symbols are addressed directly, not through the GOT */
++extern int def;
++extern int hid __attribute__((visibility("hidden")));
++extern int in __attribute__((visibility("internal")));
++extern int pro __attribute__((visibility("protected")));
++
++int get_def(void) { return def; }
++int get_hid(void) { return hid; }
++int get_in(void) { return in; }
++int get_pro(void) { return pro; }
++void set_hid(int v) { hid = v; }
++int *addr_hid(void) { return &hid; }
++#endif
+diff --git a/tests/tests2/219_hidden_direct.expect b/tests/tests2/219_hidden_direct.expect
+new file mode 100644
+index 0000000..956e142
+--- /dev/null
++++ b/tests/tests2/219_hidden_direct.expect
+@@ -0,0 +1,6 @@
++def default got
++hid hidden direct
++in internal direct
++pro protected got
++hid hidden direct
++hid hidden direct
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index f7ba146..c6f2c4b 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -22,6 +22,7 @@ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 169_asm_const_operand.test # x86_64 asm
+  SKIP += 180_asm_imm_addend.test # x86_64 asm
+  SKIP += 176_x86_64_reloc8.test # x86_64 ELF objects
++ SKIP += 219_hidden_direct.test # x86_64 ELF objects
+ endif
+ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 85_asm-outside-function.test # x86 asm
+@@ -71,6 +72,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 212_builtin_trap.test # fork
++ SKIP += 219_hidden_direct.test
+  SKIP += 215_section_align.test # ELF sections
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+@@ -85,6 +87,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 215_section_align.test # ELF sections
++ SKIP += 219_hidden_direct.test
+ endif
+ ifeq ($(CONFIG_pie),yes)
+  SKIP += 148_linker_symbols.test # PIE executables do not use copy relocations
+@@ -202,6 +205,10 @@ GEN-ALWAYS =
+     $(TCC) $*-1.o $*-3.o $*.a -Wl,-z,muldefs -o $*.exe && ./$*.exe && \
+     { ! $(TCC) $*-1.o $*-3.o -o $*.exe 2>/dev/null; } && echo error without )
+ 
++# the relocations of the object tcc writes
++219_hidden_direct.test: T1 = \
++    $(TCC) -c $1 -o $*.o && $(TCC) -DREADER -run $1 $*.o
++
+ # constructor/destructor
+ 108_constructor.test: NORUN = true
+ 
+diff --git a/x86_64-gen.c b/x86_64-gen.c
+index 471429a..1a393c1 100644
+--- a/x86_64-gen.c
++++ b/x86_64-gen.c
+@@ -277,6 +277,15 @@ ST_FUNC void gen_addrpc32(int r, Sym *sym, int c)
+     gen_le32(c-4);
+ }
+ 
++#ifndef TCC_TARGET_PE
++/* static and hidden/internal symbols are addressed directly, as with gcc */
++static int sym_is_local(Sym *s)
++{
++    return (s->type.t & VT_STATIC)
++        || s->a.visibility == STV_HIDDEN || s->a.visibility == STV_INTERNAL;
++}
++#endif
++
+ /* output got address with relocation */
+ static void gen_gotpcrel(int r, Sym *sym, int c)
+ {
+@@ -386,7 +395,7 @@ void load(int r, SValue *sv)
+ #ifndef TCC_TARGET_PE
+     /* we use indirect access via got */
+     if ((fr & (VT_VALMASK|VT_SYM|VT_LVAL)) == (VT_CONST|VT_SYM|VT_LVAL)
+-        && !(sv->sym->type.t & (VT_STATIC|VT_TLS))) {
++        && !sym_is_local(sv->sym) && !(sv->sym->type.t & VT_TLS)) {
+         /* use the result register as a temporal register */
+         int tr = r | TREG_MEM;
+         if (is_float(ft)) {
+@@ -486,7 +495,7 @@ void load(int r, SValue *sv)
+                     /* add $tpoff,r */
+                     orex(1,0,r,0x81), oad(0xC0 | REG_VALUE(r), 0);
+                     greloca(cur_text_section, sv->sym, ind - 4, R_X86_64_TPOFF32, fc);
+-                } else if (sv->sym->type.t & VT_STATIC) {
++                } else if (sym_is_local(sv->sym)) {
+                     orex(1,0,r,0x8d);
+                     o(0x05 + REG_VALUE(r) * 8); /* lea xx(%rip), r */
+                     gen_addrpc32(fr, sv->sym, fc);
+@@ -589,7 +598,7 @@ void store(int r, SValue *v)
+ #ifndef TCC_TARGET_PE
+     /* we need to access the variable via got */
+     if ((fr & (VT_VALMASK|VT_SYM)) == (VT_CONST|VT_SYM)
+-        && !(v->sym->type.t & (VT_STATIC|VT_TLS))) {
++        && !sym_is_local(v->sym) && !(v->sym->type.t & VT_TLS)) {
+         /* mov xx(%rip), %r11 */
+         o(0x1d8b4c);
+         gen_gotpcrel(TREG_R11, v->sym, v->c.i);

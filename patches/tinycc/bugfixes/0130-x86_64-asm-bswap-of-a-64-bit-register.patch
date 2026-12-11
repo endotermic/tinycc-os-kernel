@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 12:28:55 +0200
+Subject: [PATCH] x86_64-asm: bswap of a 64-bit register
+
+bswap %rax was refused, only bswapq took a 64-bit register.
+---
+ i386-asm.h                         | 1 +
+ tests/tests2/159_x86_64_asm.c      | 4 +++-
+ tests/tests2/159_x86_64_asm.expect | 2 ++
+ 3 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/i386-asm.h b/i386-asm.h
+index 6133386..17e1f6c 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -502,6 +502,7 @@ ALT(DEF_ASM_OP1(str, 0x0f00, 1, OPC_MODRM | OPC_48, OPT_REG64))
+     /* bswap can't be applied to 16bit regs */
+     DEF_ASM_OP1(bswap, 0x0fc8, 0, OPC_REG, OPT_REG32 )
+     DEF_ASM_OP1(bswapl, 0x0fc8, 0, OPC_REG, OPT_REG32 )
++ALT(DEF_ASM_OP1(bswap, 0x0fc8, 0, OPC_REG | OPC_48, OPT_REG64 ))
+     DEF_ASM_OP1(bswapq, 0x0fc8, 0, OPC_REG | OPC_48, OPT_REG64 )
+ 
+ ALT(DEF_ASM_OP2(xaddb, 0x0fc0, 0, OPC_MODRM | OPC_BWLX, OPT_REG, OPT_REG | OPT_EA ))
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index f8d7aec..1dd9b87 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -157,7 +157,9 @@
+     I(imm8b, "and $0xffffffff,%eax") \
+     I(imm8c, "addl $0xffffff80,(%rax)") \
+     I(imm8d, "add $0xff80,%ax") \
+-    I(imm8e, "imul $0xffffff80,%eax,%ecx")
++    I(imm8e, "imul $0xffffff80,%eax,%ecx") \
++    I(bswap1, "bswap %rax") \
++    I(bswap2, "bswap %r10")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 6b3b0c7..26f5153 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -148,3 +148,5 @@ and $0xffffffff,%eax: 83 e0 ff
+ addl $0xffffff80,(%rax): 83 00 80
+ add $0xff80,%ax: 66 83 c0 80
+ imul $0xffffff80,%eax,%ecx: 6b c8 80
++bswap %rax: 48 0f c8
++bswap %r10: 49 0f ca

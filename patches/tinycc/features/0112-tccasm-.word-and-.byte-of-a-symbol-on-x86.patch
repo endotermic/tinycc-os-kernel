@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 18:32:35 +0200
+Subject: [PATCH] tccasm: .word and .byte of a symbol on x86
+
+    .word start_of_setup
+    .byte 1f - .
+
+gave "constant expected".  As GNU as, they get 16- and 8-bit absolute
+or PC-relative relocations; the i386 linker learns R_386_8 and
+R_386_PC8.
+---
+ i386-link.c                          | 12 ++++++++++
+ tccasm.c                             | 35 +++++++++++++++++++++++-----
+ tests/tests2/234_asm_word_sym.c      | 25 ++++++++++++++++++++
+ tests/tests2/234_asm_word_sym.expect |  1 +
+ tests/tests2/Makefile                |  1 +
+ 5 files changed, 68 insertions(+), 6 deletions(-)
+ create mode 100644 tests/tests2/234_asm_word_sym.c
+ create mode 100644 tests/tests2/234_asm_word_sym.expect
+
+diff --git a/i386-link.c b/i386-link.c
+index 1f93ddc..fd96d9c 100644
+--- a/i386-link.c
++++ b/i386-link.c
+@@ -33,6 +33,7 @@ ST_FUNC int code_reloc (int reloc_type)
+ {
+     switch (reloc_type) {
+ 	case R_386_RELATIVE:
++	case R_386_8:
+ 	case R_386_16:
+         case R_386_32:
+ 	case R_386_GOTPC:
+@@ -47,6 +48,7 @@ ST_FUNC int code_reloc (int reloc_type)
+ 	case R_386_TLS_LE:
+             return 0;
+ 
++	case R_386_PC8:
+ 	case R_386_PC16:
+ 	case R_386_PC32:
+ 	case R_386_PLT32:
+@@ -63,6 +65,7 @@ ST_FUNC int gotplt_entry_type (int reloc_type)
+ {
+     switch (reloc_type) {
+ 	case R_386_RELATIVE:
++	case R_386_8:
+ 	case R_386_16:
+ 	case R_386_GLOB_DAT:
+ 	case R_386_JMP_SLOT:
+@@ -75,6 +78,7 @@ ST_FUNC int gotplt_entry_type (int reloc_type)
+ 	       See our caller for comments.  */
+             return AUTO_GOTPLT_ENTRY;
+ 
++	case R_386_PC8:
+ 	case R_386_PC16:
+ 	case R_386_PC32:
+             return AUTO_GOTPLT_ENTRY;
+@@ -236,6 +240,14 @@ ST_FUNC void relocate(TCCState *s1, ElfW_Rel *rel, int type, unsigned char *ptr,
+                 tcc_error_noabort("relocation '%d' out of range", type);
+             write16le(ptr, val);
+             return;
++        case R_386_PC8:
++            val -= addr;
++        case R_386_8:
++            val += (int8_t)*ptr;
++            if (val + 0x80 > 0x17f)
++                tcc_error_noabort("relocation '%d' out of range", type);
++            *ptr = val;
++            return;
+         case R_386_RELATIVE:
+ #ifdef TCC_TARGET_PE
+             add32le(ptr, val - s1->pe_imagebase);
+diff --git a/tccasm.c b/tccasm.c
+index 12d6890..c2bddc6 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -522,6 +522,30 @@ static void pop_section(TCCState *s1)
+     use_section1(s1, prev);
+ }
+ 
++/* .byte or .word of a symbol */
++static void asm_gen_small(ExprValue *pe, int size)
++{
++#if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
++    int v = pe->v + (pe->pcrel ? ind : 0), type;
++# ifdef TCC_TARGET_I386
++    type = size == 1 ? (pe->pcrel ? R_386_PC8 : R_386_8)
++                     : (pe->pcrel ? R_386_PC16 : R_386_16);
++    greloc(cur_text_section, pe->sym, ind, type); /* REL: the addend in place */
++# else
++    type = size == 1 ? (pe->pcrel ? R_X86_64_PC8 : R_X86_64_8)
++                     : (pe->pcrel ? R_X86_64_PC16 : R_X86_64_16);
++    greloca(cur_text_section, pe->sym, ind, type, v);
++    v = 0;
++# endif
++    if (size == 1)
++        g(v);
++    else
++        gen_le16(v);
++#else
++    expect("constant");
++#endif
++}
++
+ static void asm_parse_directive(TCCState *s1, int global)
+ {
+     int n, offset, v, size, tok1, c;
+@@ -681,13 +705,12 @@ static void asm_parse_directive(TCCState *s1, int global)
+ 		} else if (size == 8) {
+ 		    gen_expr64(&e);
+ #endif
++                } else if (e.sym) {
++                    asm_gen_small(&e, size);
++                } else if (size == 1) {
++                    g(e.v);
+                 } else {
+-                    if (e.sym)
+-                        expect("constant");
+-                    if (size == 1)
+-                        g(e.v);
+-                    else
+-                        gen_le16(e.v);
++                    gen_le16(e.v);
+                 }
+             } else {
+                 ind += size;
+diff --git a/tests/tests2/234_asm_word_sym.c b/tests/tests2/234_asm_word_sym.c
+new file mode 100644
+index 0000000..8930822
+--- /dev/null
++++ b/tests/tests2/234_asm_word_sym.c
+@@ -0,0 +1,25 @@
++/* .word and .byte of a symbol: relocations the linker resolves */
++#include <stdio.h>
++
++#if defined __leading_underscore
++# define _ "_"
++#else
++# define _
++#endif
++
++extern unsigned char wb[];
++__asm__(".data\n"
++        ".globl " _ "wb\n"
++        _ "wb: .word 1f - .\n"
++        "  .byte 1f - .\n"
++        "  .word " _ "t1 - .\n"
++        "1: .byte 0\n"
++        ".globl " _ "t1\n"
++        _ "t1: .byte 0\n"
++        ".text\n");
++
++int main(void)
++{
++    printf("%d %d %d\n", wb[0] | wb[1] << 8, wb[2], wb[3] | wb[4] << 8);
++    return 0;
++}
+diff --git a/tests/tests2/234_asm_word_sym.expect b/tests/tests2/234_asm_word_sym.expect
+new file mode 100644
+index 0000000..87422f1
+--- /dev/null
++++ b/tests/tests2/234_asm_word_sym.expect
+@@ -0,0 +1 @@
++5 3 3
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index e564b67..732d9fe 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -38,6 +38,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
++ SKIP += 234_asm_word_sym.test # x86 asm
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf
+  SKIP += 225_asm_flag_output.test # x86 asm

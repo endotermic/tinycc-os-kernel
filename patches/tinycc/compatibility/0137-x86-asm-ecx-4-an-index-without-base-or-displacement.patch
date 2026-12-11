@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 13:24:12 +0200
+Subject: [PATCH] x86-asm: (,%ecx,4), an index without base or displacement
+
+The parenthesis was taken for the start of a displacement expression:
+"bad expression syntax".  As GNU as, the displacement is 0.
+---
+ i386-asm.c                         | 3 ++-
+ tests/tests2/159_x86_64_asm.c      | 4 +++-
+ tests/tests2/159_x86_64_asm.expect | 2 ++
+ tests/tests2/232_i386_asm.c        | 4 +++-
+ tests/tests2/232_i386_asm.expect   | 2 ++
+ 5 files changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 08a529a..760095c 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -493,7 +493,8 @@ static void parse_operand(TCCState *s1, Operand *op)
+             op->e = e;
+         } else {
+             next();
+-            if (tok == '%') {
++            if (tok == '%' || tok == ',') {
++                /* (%base...) or (,%index,scale) */
+                 unget_tok('(');
+                 op->e.v = 0;
+                 op->e.sym = NULL;
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 4555b39..54a0c52 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -161,7 +161,9 @@
+     I(bswap1, "bswap %rax") \
+     I(bswap2, "bswap %r10") \
+     I(callseg1, "call *%gs:16") \
+-    I(callseg2, "jmp *%fs:(%rax)")
++    I(callseg2, "jmp *%fs:(%rax)") \
++    I(idx1, "mov (,%rax,8),%rbx") \
++    I(idx2, "lea (, %r9, 2),%rax")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 5468061..2335910 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -152,3 +152,5 @@ bswap %rax: 48 0f c8
+ bswap %r10: 49 0f ca
+ call *%gs:16: 65 ff 14 25 10 00 00 00
+ jmp *%fs:(%rax): 64 ff 20
++mov (,%rax,8),%rbx: 48 8b 1c c5 00 00 00 00
++lea (, %r9, 2),%rax: 4a 8d 04 4d 00 00 00 00
+diff --git a/tests/tests2/232_i386_asm.c b/tests/tests2/232_i386_asm.c
+index 8febe25..f752ad5 100644
+--- a/tests/tests2/232_i386_asm.c
++++ b/tests/tests2/232_i386_asm.c
+@@ -105,7 +105,9 @@
+     I(imm8g, "pushw $0xff80") \
+     I(callseg1, "call *%gs:16") \
+     I(callseg2, "jmp *%fs:(%eax)") \
+-    I(callseg3, "call *%es:4(%ebx,%ecx,2)")
++    I(callseg3, "call *%es:4(%ebx,%ecx,2)") \
++    I(idx1, "leal (,%ecx,4),%ecx") \
++    I(idx2, "lea 8(,%ecx,2),%edx")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/232_i386_asm.expect b/tests/tests2/232_i386_asm.expect
+index 22f7b20..332f184 100644
+--- a/tests/tests2/232_i386_asm.expect
++++ b/tests/tests2/232_i386_asm.expect
+@@ -102,3 +102,5 @@ pushw $0xff80: 66 6a 80
+ call *%gs:16: 65 ff 15 10 00 00 00
+ jmp *%fs:(%eax): 64 ff 20
+ call *%es:4(%ebx,%ecx,2): 26 ff 54 4b 04
++leal (,%ecx,4),%ecx: 8d 0c 8d 00 00 00 00
++lea 8(,%ecx,2),%edx: 8d 14 4d 08 00 00 00

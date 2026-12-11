@@ -1,0 +1,540 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 13:06:09 +0200
+Subject: [PATCH] x86-asm: the AVX-512 instructions without a VEX form
+
+vpandd/q, vpandnd/q, vpord/q, vpxord/q, vmovdqa32/64, vmovdqu8/16/32/64,
+vbroadcast, vinsert and vextract of 32x4, 64x2, 32x8 and 64x4 (i and f),
+vshufi/f32x4 and 64x2, vpcmp[u]b/w/d/q to a mask register, vpbroadcast
+from a general register.  OPT_ZMM: a zmm operand only.
+
+The instructions of the AVX-512 files of lib/crypto/x86 and
+arch/x86/crypto in Linux (aes-ctr, aes-xts, chacha, aes-gcm, aria) are
+assembled as GNU as does, 2248 of them, one at a time.
+---
+ i386-asm.c                             |   5 +-
+ i386-asm.h                             |  62 +++++++++
+ tests/tests2/239_x86_vex.c             | 170 ++++++++++++++++++++++++-
+ tests/tests2/239_x86_vex.expect        | 166 ++++++++++++++++++++++++
+ tests/tests2/240_x86_asm_errors.c      |  24 ++++
+ tests/tests2/240_x86_asm_errors.expect |  12 ++
+ 6 files changed, 436 insertions(+), 3 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 9a3be6f..cfe07b2 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1103,6 +1103,9 @@ again:
+             case OPT_VEC:
+                 v = OP_SSE | OP_YMM;
+                 break;
++            case OPT_ZMM:
++                v = zmm >> j & 1 ? OP_YMM : 0;
++                break;
+ 	    case OPT_DISP:
+ 	    case OPT_DISP8:
+ 		v = OP_ADDR;
+@@ -1134,7 +1137,7 @@ again:
+ 	    alltypes |= ops[j].type;
+         }
+         /* VEX.vvvv: a register like the destination, else like the
+-           first source (kandw), else a vector one (the
++           first source (vpcmpuq to %k1, kandw), else a vector one (the
+            memory destination of vpsllw $1,(%rax),%xmm1) */
+         if (vi >= 0) {
+             v = op_type[pa->nb_ops - 1] & (OP_SSE | OP_YMM | OP_REG32 | OP_REG64);
+diff --git a/i386-asm.h b/i386-asm.h
+index 024b0d6..670ae91 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -906,6 +906,68 @@ ALT(DEF_ASM_OP2(kmovq, 0xf20f93, 0, OPC_MODRM | OPC_VEX | OPC_VEXW, OPT_KREG, OP
+     DEF_ASM_OP2(ktestd, 0x660f99, 0, OPC_MODRM | OPC_VEX | OPC_VEXW, OPT_KREG, OPT_KREG)
+     DEF_ASM_OP2(ktestq, 0x0f99, 0, OPC_MODRM | OPC_VEX | OPC_VEXW, OPT_KREG, OPT_KREG)
+ 
++    /* avx-512: instructions without a vex form */
++    DEF_ASM_OP2(vpandd, 0x660fdb, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_NDS | OPC_ENV, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vpandq, 0x660fdb, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_NDS | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vpandnd, 0x660fdf, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_NDS | OPC_ENV, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vpandnq, 0x660fdf, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_NDS | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vpord, 0x660feb, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_NDS | OPC_ENV, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vporq, 0x660feb, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_NDS | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vpxord, 0x660fef, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_NDS | OPC_ENV, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vpxorq, 0x660fef, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_NDS | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vmovdqa32, 0x660f6f, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_ENV, OPT_EA | OPT_VEC, OPT_VEC)
++ALT(DEF_ASM_OP2(vmovdqa32, 0x660f7f, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_ENV, OPT_VEC, OPT_EA))
++    DEF_ASM_OP2(vmovdqa64, 0x660f6f, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_VEC, OPT_VEC)
++ALT(DEF_ASM_OP2(vmovdqa64, 0x660f7f, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_ENV | OPC_EVEXW1, OPT_VEC, OPT_EA))
++    DEF_ASM_OP2(vmovdqu8, 0xf20f6f, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_ENV, OPT_EA | OPT_VEC, OPT_VEC)
++ALT(DEF_ASM_OP2(vmovdqu8, 0xf20f7f, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_ENV, OPT_VEC, OPT_EA))
++    DEF_ASM_OP2(vmovdqu16, 0xf20f6f, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_VEC, OPT_VEC)
++ALT(DEF_ASM_OP2(vmovdqu16, 0xf20f7f, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_ENV | OPC_EVEXW1, OPT_VEC, OPT_EA))
++    DEF_ASM_OP2(vmovdqu32, 0xf30f6f, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_ENV, OPT_EA | OPT_VEC, OPT_VEC)
++ALT(DEF_ASM_OP2(vmovdqu32, 0xf30f7f, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_ENV, OPT_VEC, OPT_EA))
++    DEF_ASM_OP2(vmovdqu64, 0xf30f6f, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_VEC, OPT_VEC)
++ALT(DEF_ASM_OP2(vmovdqu64, 0xf30f7f, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_ENV | OPC_EVEXW1, OPT_VEC, OPT_EA))
++    DEF_ASM_OP2(vbroadcasti32x4, 0x665a, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_EN16, OPT_EA, OPT_YMM)
++    DEF_ASM_OP2(vbroadcasti64x2, 0x665a, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_EN16 | OPC_EVEXW1, OPT_EA, OPT_YMM)
++    DEF_ASM_OP2(vbroadcasti32x8, 0x665b, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_ENV2, OPT_EA, OPT_ZMM)
++    DEF_ASM_OP2(vbroadcasti64x4, 0x665b, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_ENV2 | OPC_EVEXW1, OPT_EA, OPT_ZMM)
++    DEF_ASM_OP2(vbroadcastf32x4, 0x661a, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_EN16, OPT_EA, OPT_YMM)
++    DEF_ASM_OP2(vbroadcastf64x2, 0x661a, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_EN16 | OPC_EVEXW1, OPT_EA, OPT_YMM)
++    DEF_ASM_OP2(vbroadcastf32x8, 0x661b, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_ENV2, OPT_EA, OPT_ZMM)
++    DEF_ASM_OP2(vbroadcastf64x4, 0x661b, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_ENV2 | OPC_EVEXW1, OPT_EA, OPT_ZMM)
++    DEF_ASM_OP3(vinserti32x4, 0x6638, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_XMMRM | OPC_EN16, OPT_IM8, OPT_EA | OPT_SSE, OPT_YMM)
++    DEF_ASM_OP3(vinserti64x2, 0x6638, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_XMMRM | OPC_EN16 | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_SSE, OPT_YMM)
++    DEF_ASM_OP3(vinserti32x8, 0x663a, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_XMMRM | OPC_ENV2, OPT_IM8, OPT_EA | OPT_YMM, OPT_ZMM)
++    DEF_ASM_OP3(vinserti64x4, 0x663a, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_XMMRM | OPC_ENV2 | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_YMM, OPT_ZMM)
++    DEF_ASM_OP3(vextracti32x4, 0x6639, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_XMMRM | OPC_EN16, OPT_IM8, OPT_YMM, OPT_EA | OPT_SSE)
++    DEF_ASM_OP3(vextracti64x2, 0x6639, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_XMMRM | OPC_EN16 | OPC_EVEXW1, OPT_IM8, OPT_YMM, OPT_EA | OPT_SSE)
++    DEF_ASM_OP3(vextracti32x8, 0x663b, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_XMMRM | OPC_ENV2, OPT_IM8, OPT_ZMM, OPT_EA | OPT_YMM)
++    DEF_ASM_OP3(vextracti64x4, 0x663b, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_XMMRM | OPC_ENV2 | OPC_EVEXW1, OPT_IM8, OPT_ZMM, OPT_EA | OPT_YMM)
++    DEF_ASM_OP3(vinsertf32x4, 0x6618, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_XMMRM | OPC_EN16, OPT_IM8, OPT_EA | OPT_SSE, OPT_YMM)
++    DEF_ASM_OP3(vinsertf64x2, 0x6618, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_XMMRM | OPC_EN16 | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_SSE, OPT_YMM)
++    DEF_ASM_OP3(vinsertf32x8, 0x661a, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_XMMRM | OPC_ENV2, OPT_IM8, OPT_EA | OPT_YMM, OPT_ZMM)
++    DEF_ASM_OP3(vinsertf64x4, 0x661a, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_XMMRM | OPC_ENV2 | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_YMM, OPT_ZMM)
++    DEF_ASM_OP3(vextractf32x4, 0x6619, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_XMMRM | OPC_EN16, OPT_IM8, OPT_YMM, OPT_EA | OPT_SSE)
++    DEF_ASM_OP3(vextractf64x2, 0x6619, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_XMMRM | OPC_EN16 | OPC_EVEXW1, OPT_IM8, OPT_YMM, OPT_EA | OPT_SSE)
++    DEF_ASM_OP3(vextractf32x8, 0x661b, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_XMMRM | OPC_ENV2, OPT_IM8, OPT_ZMM, OPT_EA | OPT_YMM)
++    DEF_ASM_OP3(vextractf64x4, 0x661b, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_XMMRM | OPC_ENV2 | OPC_EVEXW1, OPT_IM8, OPT_ZMM, OPT_EA | OPT_YMM)
++    DEF_ASM_OP3(vshufi32x4, 0x6643, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_ENV, OPT_IM8, OPT_EA | OPT_YMM, OPT_YMM)
++    DEF_ASM_OP3(vshufi64x2, 0x6643, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_ENV | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_YMM, OPT_YMM)
++    DEF_ASM_OP3(vshuff32x4, 0x6623, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_ENV, OPT_IM8, OPT_EA | OPT_YMM, OPT_YMM)
++    DEF_ASM_OP3(vshuff64x2, 0x6623, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_ENV | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_YMM, OPT_YMM)
++    DEF_ASM_OP3(vpcmpb, 0x663f, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_ENV, OPT_IM8, OPT_EA | OPT_VEC, OPT_KREG)
++    DEF_ASM_OP3(vpcmpw, 0x663f, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_ENV | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_VEC, OPT_KREG)
++    DEF_ASM_OP3(vpcmpd, 0x661f, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_ENV, OPT_IM8, OPT_EA | OPT_VEC, OPT_KREG)
++    DEF_ASM_OP3(vpcmpq, 0x661f, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_ENV | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_VEC, OPT_KREG)
++    DEF_ASM_OP3(vpcmpub, 0x663e, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_ENV, OPT_IM8, OPT_EA | OPT_VEC, OPT_KREG)
++    DEF_ASM_OP3(vpcmpuw, 0x663e, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_ENV | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_VEC, OPT_KREG)
++    DEF_ASM_OP3(vpcmpud, 0x661e, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_ENV, OPT_IM8, OPT_EA | OPT_VEC, OPT_KREG)
++    DEF_ASM_OP3(vpcmpuq, 0x661e, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F3A | OPC_NDS | OPC_ENV | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_VEC, OPT_KREG)
++ALT(DEF_ASM_OP2(vpbroadcastb, 0x667a, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_ENV, OPT_REG32, OPT_VEC))
++ALT(DEF_ASM_OP2(vpbroadcastw, 0x667b, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_ENV, OPT_REG32, OPT_VEC))
++ALT(DEF_ASM_OP2(vpbroadcastd, 0x667c, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_ENV, OPT_REG32, OPT_VEC))
++ALT(DEF_ASM_OP2(vpbroadcastq, 0x667c, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_ENV | OPC_EVEXW1, OPT_REG64, OPT_VEC))
++
+     /* Control-Flow Enforcement; endbr64 must be last (TOK_ASM_alllast) */
+     DEF_ASM_OP0L(endbr32, 0xf30f1e, 7, OPC_MODRM | OPC_NO64)
+     DEF_ASM_OP0L(endbr64, 0xf30f1e, 7, OPC_MODRM)
+diff --git a/tests/tests2/239_x86_vex.c b/tests/tests2/239_x86_vex.c
+index 1c866ee..54297f5 100644
+--- a/tests/tests2/239_x86_vex.c
++++ b/tests/tests2/239_x86_vex.c
+@@ -374,7 +374,48 @@
+     I(a367, "vpmovzxbw %ymm1,%zmm2{%k1}{z}") \
+     I(a368, "vpbroadcastb %xmm1,%zmm2{%k1}") \
+     I(a369, "vpbroadcastb 0x100(%ecx),%zmm4{%k5}{z}") \
+-    I(a370, "vpsllq $3,%zmm1,%zmm2{%k1}")
++    I(a370, "vpsllq $3,%zmm1,%zmm2{%k1}") \
++    I(a371, "vpandd %zmm1,%zmm2,%zmm3") \
++    I(a372, "vpandq %zmm1,%zmm2,%zmm3") \
++    I(a373, "vpandnd %zmm1,%zmm2,%zmm3") \
++    I(a374, "vpandnq %zmm1,%zmm2,%zmm3") \
++    I(a375, "vpord %zmm1,%zmm2,%zmm3") \
++    I(a376, "vporq %zmm1,%zmm2,%zmm3") \
++    I(a377, "vpxord %zmm1,%zmm2,%zmm3") \
++    I(a378, "vpxorq %zmm1,%zmm2,%zmm3") \
++    I(a379, "vmovdqa32 %zmm1,%zmm2") \
++    I(a380, "vmovdqa32 %xmm1,%xmm7") \
++    I(a381, "vmovdqa64 %zmm1,%zmm2") \
++    I(a382, "vmovdqa64 %xmm1,%xmm7") \
++    I(a383, "vmovdqu8 %zmm1,%zmm2") \
++    I(a384, "vmovdqu8 %xmm1,%xmm7") \
++    I(a385, "vmovdqu16 %zmm1,%zmm2") \
++    I(a386, "vmovdqu16 %xmm1,%xmm7") \
++    I(a387, "vmovdqu32 %zmm1,%zmm2") \
++    I(a388, "vmovdqu32 %xmm1,%xmm7") \
++    I(a389, "vmovdqu64 %zmm1,%zmm2") \
++    I(a390, "vmovdqu64 %xmm1,%xmm7") \
++    I(a391, "vbroadcasti32x4 0x100(%eax),%zmm5") \
++    I(a392, "vbroadcasti32x8 0x40(%eax),%zmm1") \
++    I(a393, "vinserti32x4 $1,16(%eax),%ymm2,%ymm3") \
++    I(a394, "vinserti64x4 $1,0x20(%eax),%zmm2,%zmm3") \
++    I(a395, "vextracti64x2 $3,%zmm7,%xmm2{%k1}") \
++    I(a396, "vshufi32x4 $1,%zmm1,%zmm2,%zmm3") \
++    I(a397, "vbroadcastf32x4 0x100(%eax),%zmm5") \
++    I(a398, "vbroadcastf32x8 0x40(%eax),%zmm1") \
++    I(a399, "vinsertf32x4 $1,16(%eax),%ymm2,%ymm3") \
++    I(a400, "vinsertf64x4 $1,0x20(%eax),%zmm2,%zmm3") \
++    I(a401, "vextractf64x2 $3,%zmm7,%xmm2{%k1}") \
++    I(a402, "vshuff32x4 $1,%zmm1,%zmm2,%zmm3") \
++    I(a403, "vpcmpb $1,%zmm1,%zmm2,%k1") \
++    I(a404, "vpcmpw $1,%zmm1,%zmm2,%k1") \
++    I(a405, "vpcmpd $1,%zmm1,%zmm2,%k1") \
++    I(a406, "vpcmpq $1,%zmm1,%zmm2,%k1") \
++    I(a407, "vpcmpub $1,%zmm1,%zmm2,%k1") \
++    I(a408, "vpcmpuw $1,%zmm1,%zmm2,%k1") \
++    I(a409, "vpcmpud $1,%zmm1,%zmm2,%k1") \
++    I(a410, "vpcmpuq $1,%zmm1,%zmm2,%k1") \
++    I(a411, "vpbroadcastb %eax,%zmm1")
+ 
+ #define INSNS64 \
+     I(b0, "vmovd %r11d,%xmm9") \
+@@ -692,7 +733,132 @@
+     I(b312, "vzeroupper") \
+     I(b313, "vpslldq $1,(%rax),%zmm1") \
+     I(b314, "vsqrtss %xmm1,%xmm2,%xmm3{%k1}") \
+-    I(b315, "vsqrtss 4(%rax),%xmm2,%xmm3{%k1}{z}")
++    I(b315, "vsqrtss 4(%rax),%xmm2,%xmm3{%k1}{z}") \
++    I(b316, "vpandd %zmm1,%zmm2,%zmm3") \
++    I(b317, "vpandd 64(%rax),%ymm2,%ymm23{%k1}") \
++    I(b318, "vpandd %xmm17,%xmm2,%xmm3{%k2}{z}") \
++    I(b319, "vpandq %zmm1,%zmm2,%zmm3") \
++    I(b320, "vpandq 64(%rax),%ymm2,%ymm23{%k1}") \
++    I(b321, "vpandq %xmm17,%xmm2,%xmm3{%k2}{z}") \
++    I(b322, "vpandnd %zmm1,%zmm2,%zmm3") \
++    I(b323, "vpandnd 64(%rax),%ymm2,%ymm23{%k1}") \
++    I(b324, "vpandnd %xmm17,%xmm2,%xmm3{%k2}{z}") \
++    I(b325, "vpandnq %zmm1,%zmm2,%zmm3") \
++    I(b326, "vpandnq 64(%rax),%ymm2,%ymm23{%k1}") \
++    I(b327, "vpandnq %xmm17,%xmm2,%xmm3{%k2}{z}") \
++    I(b328, "vpord %zmm1,%zmm2,%zmm3") \
++    I(b329, "vpord 64(%rax),%ymm2,%ymm23{%k1}") \
++    I(b330, "vpord %xmm17,%xmm2,%xmm3{%k2}{z}") \
++    I(b331, "vporq %zmm1,%zmm2,%zmm3") \
++    I(b332, "vporq 64(%rax),%ymm2,%ymm23{%k1}") \
++    I(b333, "vporq %xmm17,%xmm2,%xmm3{%k2}{z}") \
++    I(b334, "vpxord %zmm1,%zmm2,%zmm3") \
++    I(b335, "vpxord 64(%rax),%ymm2,%ymm23{%k1}") \
++    I(b336, "vpxord %xmm17,%xmm2,%xmm3{%k2}{z}") \
++    I(b337, "vpxorq %zmm1,%zmm2,%zmm3") \
++    I(b338, "vpxorq 64(%rax),%ymm2,%ymm23{%k1}") \
++    I(b339, "vpxorq %xmm17,%xmm2,%xmm3{%k2}{z}") \
++    I(b340, "vmovdqa32 %zmm1,%zmm2") \
++    I(b341, "vmovdqa32 (%rax),%zmm2{%k1}{z}") \
++    I(b342, "vmovdqa32 %ymm18,0x40(%rax){%k1}") \
++    I(b343, "vmovdqa32 %xmm1,%xmm17") \
++    I(b344, "vmovdqa32 %zmm17,%zmm1") \
++    I(b345, "vmovdqa32 0x100(%r9),%xmm3") \
++    I(b346, "vmovdqa64 %zmm1,%zmm2") \
++    I(b347, "vmovdqa64 (%rax),%zmm2{%k1}{z}") \
++    I(b348, "vmovdqa64 %ymm18,0x40(%rax){%k1}") \
++    I(b349, "vmovdqa64 %xmm1,%xmm17") \
++    I(b350, "vmovdqa64 %zmm17,%zmm1") \
++    I(b351, "vmovdqa64 0x100(%r9),%xmm3") \
++    I(b352, "vmovdqu8 %zmm1,%zmm2") \
++    I(b353, "vmovdqu8 (%rax),%zmm2{%k1}{z}") \
++    I(b354, "vmovdqu8 %ymm18,0x40(%rax){%k1}") \
++    I(b355, "vmovdqu8 %xmm1,%xmm17") \
++    I(b356, "vmovdqu8 %zmm17,%zmm1") \
++    I(b357, "vmovdqu8 0x100(%r9),%xmm3") \
++    I(b358, "vmovdqu16 %zmm1,%zmm2") \
++    I(b359, "vmovdqu16 (%rax),%zmm2{%k1}{z}") \
++    I(b360, "vmovdqu16 %ymm18,0x40(%rax){%k1}") \
++    I(b361, "vmovdqu16 %xmm1,%xmm17") \
++    I(b362, "vmovdqu16 %zmm17,%zmm1") \
++    I(b363, "vmovdqu16 0x100(%r9),%xmm3") \
++    I(b364, "vmovdqu32 %zmm1,%zmm2") \
++    I(b365, "vmovdqu32 (%rax),%zmm2{%k1}{z}") \
++    I(b366, "vmovdqu32 %ymm18,0x40(%rax){%k1}") \
++    I(b367, "vmovdqu32 %xmm1,%xmm17") \
++    I(b368, "vmovdqu32 %zmm17,%zmm1") \
++    I(b369, "vmovdqu32 0x100(%r9),%xmm3") \
++    I(b370, "vmovdqu64 %zmm1,%zmm2") \
++    I(b371, "vmovdqu64 (%rax),%zmm2{%k1}{z}") \
++    I(b372, "vmovdqu64 %ymm18,0x40(%rax){%k1}") \
++    I(b373, "vmovdqu64 %xmm1,%xmm17") \
++    I(b374, "vmovdqu64 %zmm17,%zmm1") \
++    I(b375, "vmovdqu64 0x100(%r9),%xmm3") \
++    I(b376, "vbroadcasti32x4 0x100(%r8),%zmm15") \
++    I(b377, "vbroadcasti32x4 -0x10(%r11),%ymm23{%k1}") \
++    I(b378, "vbroadcasti64x2 32(%rax),%zmm1") \
++    I(b379, "vbroadcasti32x8 0x40(%rax),%zmm1") \
++    I(b380, "vbroadcasti64x4 (%rax),%zmm1{%k1}{z}") \
++    I(b381, "vinserti32x4 $1,%xmm1,%zmm2,%zmm3") \
++    I(b382, "vinserti32x4 $1,16(%rax),%ymm2,%ymm3") \
++    I(b383, "vinserti64x2 $3,%xmm17,%zmm2,%zmm3{%k1}") \
++    I(b384, "vinserti32x8 $1,%ymm1,%zmm2,%zmm3") \
++    I(b385, "vinserti64x4 $1,0x20(%rax),%zmm2,%zmm3") \
++    I(b386, "vextracti32x4 $1,%zmm1,%xmm2") \
++    I(b387, "vextracti32x4 $1,%ymm1,16(%rax)") \
++    I(b388, "vextracti64x2 $3,%zmm17,%xmm2{%k1}") \
++    I(b389, "vextracti32x8 $1,%zmm1,%ymm2") \
++    I(b390, "vextracti64x4 $1,%zmm1,0x20(%rax)") \
++    I(b391, "vshufi32x4 $1,%zmm1,%zmm2,%zmm3") \
++    I(b392, "vshufi64x2 $0x44,64(%rax),%zmm2,%zmm3{%k1}") \
++    I(b393, "vshufi64x2 $1,%ymm1,%ymm2,%ymm3") \
++    I(b394, "vbroadcastf32x4 0x100(%r8),%zmm15") \
++    I(b395, "vbroadcastf32x4 -0x10(%r11),%ymm23{%k1}") \
++    I(b396, "vbroadcastf64x2 32(%rax),%zmm1") \
++    I(b397, "vbroadcastf32x8 0x40(%rax),%zmm1") \
++    I(b398, "vbroadcastf64x4 (%rax),%zmm1{%k1}{z}") \
++    I(b399, "vinsertf32x4 $1,%xmm1,%zmm2,%zmm3") \
++    I(b400, "vinsertf32x4 $1,16(%rax),%ymm2,%ymm3") \
++    I(b401, "vinsertf64x2 $3,%xmm17,%zmm2,%zmm3{%k1}") \
++    I(b402, "vinsertf32x8 $1,%ymm1,%zmm2,%zmm3") \
++    I(b403, "vinsertf64x4 $1,0x20(%rax),%zmm2,%zmm3") \
++    I(b404, "vextractf32x4 $1,%zmm1,%xmm2") \
++    I(b405, "vextractf32x4 $1,%ymm1,16(%rax)") \
++    I(b406, "vextractf64x2 $3,%zmm17,%xmm2{%k1}") \
++    I(b407, "vextractf32x8 $1,%zmm1,%ymm2") \
++    I(b408, "vextractf64x4 $1,%zmm1,0x20(%rax)") \
++    I(b409, "vshuff32x4 $1,%zmm1,%zmm2,%zmm3") \
++    I(b410, "vshuff64x2 $0x44,64(%rax),%zmm2,%zmm3{%k1}") \
++    I(b411, "vshuff64x2 $1,%ymm1,%ymm2,%ymm3") \
++    I(b412, "vpcmpb $1,%zmm1,%zmm2,%k1") \
++    I(b413, "vpcmpb $2,64(%rax),%ymm2,%k3{%k1}") \
++    I(b414, "vpcmpb $4,%xmm17,%xmm18,%k7") \
++    I(b415, "vpcmpw $1,%zmm1,%zmm2,%k1") \
++    I(b416, "vpcmpw $2,64(%rax),%ymm2,%k3{%k1}") \
++    I(b417, "vpcmpw $4,%xmm17,%xmm18,%k7") \
++    I(b418, "vpcmpd $1,%zmm1,%zmm2,%k1") \
++    I(b419, "vpcmpd $2,64(%rax),%ymm2,%k3{%k1}") \
++    I(b420, "vpcmpd $4,%xmm17,%xmm18,%k7") \
++    I(b421, "vpcmpq $1,%zmm1,%zmm2,%k1") \
++    I(b422, "vpcmpq $2,64(%rax),%ymm2,%k3{%k1}") \
++    I(b423, "vpcmpq $4,%xmm17,%xmm18,%k7") \
++    I(b424, "vpcmpub $1,%zmm1,%zmm2,%k1") \
++    I(b425, "vpcmpub $2,64(%rax),%ymm2,%k3{%k1}") \
++    I(b426, "vpcmpub $4,%xmm17,%xmm18,%k7") \
++    I(b427, "vpcmpuw $1,%zmm1,%zmm2,%k1") \
++    I(b428, "vpcmpuw $2,64(%rax),%ymm2,%k3{%k1}") \
++    I(b429, "vpcmpuw $4,%xmm17,%xmm18,%k7") \
++    I(b430, "vpcmpud $1,%zmm1,%zmm2,%k1") \
++    I(b431, "vpcmpud $2,64(%rax),%ymm2,%k3{%k1}") \
++    I(b432, "vpcmpud $4,%xmm17,%xmm18,%k7") \
++    I(b433, "vpcmpuq $1,%zmm1,%zmm2,%k1") \
++    I(b434, "vpcmpuq $2,64(%rax),%ymm2,%k3{%k1}") \
++    I(b435, "vpcmpuq $4,%xmm17,%xmm18,%k7") \
++    I(b436, "vpbroadcastb %eax,%zmm1") \
++    I(b437, "vpbroadcastw %ecx,%ymm2{%k1}") \
++    I(b438, "vpbroadcastd %r9d,%xmm17") \
++    I(b439, "vpbroadcastq %rax,%zmm3") \
++    I(b440, "vpbroadcastq %r10,%xmm1{%k1}{z}")
+ 
+ #define INSNS INSNS32 INSNS64
+ 
+diff --git a/tests/tests2/239_x86_vex.expect b/tests/tests2/239_x86_vex.expect
+index 719b6f9..129a732 100644
+--- a/tests/tests2/239_x86_vex.expect
++++ b/tests/tests2/239_x86_vex.expect
+@@ -369,6 +369,47 @@ vpmovzxbw %ymm1,%zmm2{%k1}{z}: 62 f2 7d c9 30 d1
+ vpbroadcastb %xmm1,%zmm2{%k1}: 62 f2 7d 49 78 d1
+ vpbroadcastb 0x100(%ecx),%zmm4{%k5}{z}: 62 f2 7d cd 78 a1 00 01 00 00
+ vpsllq $3,%zmm1,%zmm2{%k1}: 62 f1 ed 49 73 f1 03
++vpandd %zmm1,%zmm2,%zmm3: 62 f1 6d 48 db d9
++vpandq %zmm1,%zmm2,%zmm3: 62 f1 ed 48 db d9
++vpandnd %zmm1,%zmm2,%zmm3: 62 f1 6d 48 df d9
++vpandnq %zmm1,%zmm2,%zmm3: 62 f1 ed 48 df d9
++vpord %zmm1,%zmm2,%zmm3: 62 f1 6d 48 eb d9
++vporq %zmm1,%zmm2,%zmm3: 62 f1 ed 48 eb d9
++vpxord %zmm1,%zmm2,%zmm3: 62 f1 6d 48 ef d9
++vpxorq %zmm1,%zmm2,%zmm3: 62 f1 ed 48 ef d9
++vmovdqa32 %zmm1,%zmm2: 62 f1 7d 48 6f d1
++vmovdqa32 %xmm1,%xmm7: 62 f1 7d 08 6f f9
++vmovdqa64 %zmm1,%zmm2: 62 f1 fd 48 6f d1
++vmovdqa64 %xmm1,%xmm7: 62 f1 fd 08 6f f9
++vmovdqu8 %zmm1,%zmm2: 62 f1 7f 48 6f d1
++vmovdqu8 %xmm1,%xmm7: 62 f1 7f 08 6f f9
++vmovdqu16 %zmm1,%zmm2: 62 f1 ff 48 6f d1
++vmovdqu16 %xmm1,%xmm7: 62 f1 ff 08 6f f9
++vmovdqu32 %zmm1,%zmm2: 62 f1 7e 48 6f d1
++vmovdqu32 %xmm1,%xmm7: 62 f1 7e 08 6f f9
++vmovdqu64 %zmm1,%zmm2: 62 f1 fe 48 6f d1
++vmovdqu64 %xmm1,%xmm7: 62 f1 fe 08 6f f9
++vbroadcasti32x4 0x100(%eax),%zmm5: 62 f2 7d 48 5a 68 10
++vbroadcasti32x8 0x40(%eax),%zmm1: 62 f2 7d 48 5b 48 02
++vinserti32x4 $1,16(%eax),%ymm2,%ymm3: 62 f3 6d 28 38 58 01 01
++vinserti64x4 $1,0x20(%eax),%zmm2,%zmm3: 62 f3 ed 48 3a 58 01 01
++vextracti64x2 $3,%zmm7,%xmm2{%k1}: 62 f3 fd 49 39 fa 03
++vshufi32x4 $1,%zmm1,%zmm2,%zmm3: 62 f3 6d 48 43 d9 01
++vbroadcastf32x4 0x100(%eax),%zmm5: 62 f2 7d 48 1a 68 10
++vbroadcastf32x8 0x40(%eax),%zmm1: 62 f2 7d 48 1b 48 02
++vinsertf32x4 $1,16(%eax),%ymm2,%ymm3: 62 f3 6d 28 18 58 01 01
++vinsertf64x4 $1,0x20(%eax),%zmm2,%zmm3: 62 f3 ed 48 1a 58 01 01
++vextractf64x2 $3,%zmm7,%xmm2{%k1}: 62 f3 fd 49 19 fa 03
++vshuff32x4 $1,%zmm1,%zmm2,%zmm3: 62 f3 6d 48 23 d9 01
++vpcmpb $1,%zmm1,%zmm2,%k1: 62 f3 6d 48 3f c9 01
++vpcmpw $1,%zmm1,%zmm2,%k1: 62 f3 ed 48 3f c9 01
++vpcmpd $1,%zmm1,%zmm2,%k1: 62 f3 6d 48 1f c9 01
++vpcmpq $1,%zmm1,%zmm2,%k1: 62 f3 ed 48 1f c9 01
++vpcmpub $1,%zmm1,%zmm2,%k1: 62 f3 6d 48 3e c9 01
++vpcmpuw $1,%zmm1,%zmm2,%k1: 62 f3 ed 48 3e c9 01
++vpcmpud $1,%zmm1,%zmm2,%k1: 62 f3 6d 48 1e c9 01
++vpcmpuq $1,%zmm1,%zmm2,%k1: 62 f3 ed 48 1e c9 01
++vpbroadcastb %eax,%zmm1: 62 f2 7d 48 7a c8
+ vmovd %r11d,%xmm9: c4 41 79 6e cb
+ vpaddw %xmm9,%xmm11,%xmm12: c4 41 21 fd e1
+ vpaddusw %xmm9,%xmm11,%xmm12: c4 41 21 dd e1
+@@ -685,3 +726,128 @@ vzeroupper: c5 f8 77
+ vpslldq $1,(%rax),%zmm1: 62 f1 75 48 73 38 01
+ vsqrtss %xmm1,%xmm2,%xmm3{%k1}: 62 f1 6e 09 51 d9
+ vsqrtss 4(%rax),%xmm2,%xmm3{%k1}{z}: 62 f1 6e 89 51 58 01
++vpandd %zmm1,%zmm2,%zmm3: 62 f1 6d 48 db d9
++vpandd 64(%rax),%ymm2,%ymm23{%k1}: 62 e1 6d 29 db 78 02
++vpandd %xmm17,%xmm2,%xmm3{%k2}{z}: 62 b1 6d 8a db d9
++vpandq %zmm1,%zmm2,%zmm3: 62 f1 ed 48 db d9
++vpandq 64(%rax),%ymm2,%ymm23{%k1}: 62 e1 ed 29 db 78 02
++vpandq %xmm17,%xmm2,%xmm3{%k2}{z}: 62 b1 ed 8a db d9
++vpandnd %zmm1,%zmm2,%zmm3: 62 f1 6d 48 df d9
++vpandnd 64(%rax),%ymm2,%ymm23{%k1}: 62 e1 6d 29 df 78 02
++vpandnd %xmm17,%xmm2,%xmm3{%k2}{z}: 62 b1 6d 8a df d9
++vpandnq %zmm1,%zmm2,%zmm3: 62 f1 ed 48 df d9
++vpandnq 64(%rax),%ymm2,%ymm23{%k1}: 62 e1 ed 29 df 78 02
++vpandnq %xmm17,%xmm2,%xmm3{%k2}{z}: 62 b1 ed 8a df d9
++vpord %zmm1,%zmm2,%zmm3: 62 f1 6d 48 eb d9
++vpord 64(%rax),%ymm2,%ymm23{%k1}: 62 e1 6d 29 eb 78 02
++vpord %xmm17,%xmm2,%xmm3{%k2}{z}: 62 b1 6d 8a eb d9
++vporq %zmm1,%zmm2,%zmm3: 62 f1 ed 48 eb d9
++vporq 64(%rax),%ymm2,%ymm23{%k1}: 62 e1 ed 29 eb 78 02
++vporq %xmm17,%xmm2,%xmm3{%k2}{z}: 62 b1 ed 8a eb d9
++vpxord %zmm1,%zmm2,%zmm3: 62 f1 6d 48 ef d9
++vpxord 64(%rax),%ymm2,%ymm23{%k1}: 62 e1 6d 29 ef 78 02
++vpxord %xmm17,%xmm2,%xmm3{%k2}{z}: 62 b1 6d 8a ef d9
++vpxorq %zmm1,%zmm2,%zmm3: 62 f1 ed 48 ef d9
++vpxorq 64(%rax),%ymm2,%ymm23{%k1}: 62 e1 ed 29 ef 78 02
++vpxorq %xmm17,%xmm2,%xmm3{%k2}{z}: 62 b1 ed 8a ef d9
++vmovdqa32 %zmm1,%zmm2: 62 f1 7d 48 6f d1
++vmovdqa32 (%rax),%zmm2{%k1}{z}: 62 f1 7d c9 6f 10
++vmovdqa32 %ymm18,0x40(%rax){%k1}: 62 e1 7d 29 7f 50 02
++vmovdqa32 %xmm1,%xmm17: 62 e1 7d 08 6f c9
++vmovdqa32 %zmm17,%zmm1: 62 b1 7d 48 6f c9
++vmovdqa32 0x100(%r9),%xmm3: 62 d1 7d 08 6f 59 10
++vmovdqa64 %zmm1,%zmm2: 62 f1 fd 48 6f d1
++vmovdqa64 (%rax),%zmm2{%k1}{z}: 62 f1 fd c9 6f 10
++vmovdqa64 %ymm18,0x40(%rax){%k1}: 62 e1 fd 29 7f 50 02
++vmovdqa64 %xmm1,%xmm17: 62 e1 fd 08 6f c9
++vmovdqa64 %zmm17,%zmm1: 62 b1 fd 48 6f c9
++vmovdqa64 0x100(%r9),%xmm3: 62 d1 fd 08 6f 59 10
++vmovdqu8 %zmm1,%zmm2: 62 f1 7f 48 6f d1
++vmovdqu8 (%rax),%zmm2{%k1}{z}: 62 f1 7f c9 6f 10
++vmovdqu8 %ymm18,0x40(%rax){%k1}: 62 e1 7f 29 7f 50 02
++vmovdqu8 %xmm1,%xmm17: 62 e1 7f 08 6f c9
++vmovdqu8 %zmm17,%zmm1: 62 b1 7f 48 6f c9
++vmovdqu8 0x100(%r9),%xmm3: 62 d1 7f 08 6f 59 10
++vmovdqu16 %zmm1,%zmm2: 62 f1 ff 48 6f d1
++vmovdqu16 (%rax),%zmm2{%k1}{z}: 62 f1 ff c9 6f 10
++vmovdqu16 %ymm18,0x40(%rax){%k1}: 62 e1 ff 29 7f 50 02
++vmovdqu16 %xmm1,%xmm17: 62 e1 ff 08 6f c9
++vmovdqu16 %zmm17,%zmm1: 62 b1 ff 48 6f c9
++vmovdqu16 0x100(%r9),%xmm3: 62 d1 ff 08 6f 59 10
++vmovdqu32 %zmm1,%zmm2: 62 f1 7e 48 6f d1
++vmovdqu32 (%rax),%zmm2{%k1}{z}: 62 f1 7e c9 6f 10
++vmovdqu32 %ymm18,0x40(%rax){%k1}: 62 e1 7e 29 7f 50 02
++vmovdqu32 %xmm1,%xmm17: 62 e1 7e 08 6f c9
++vmovdqu32 %zmm17,%zmm1: 62 b1 7e 48 6f c9
++vmovdqu32 0x100(%r9),%xmm3: 62 d1 7e 08 6f 59 10
++vmovdqu64 %zmm1,%zmm2: 62 f1 fe 48 6f d1
++vmovdqu64 (%rax),%zmm2{%k1}{z}: 62 f1 fe c9 6f 10
++vmovdqu64 %ymm18,0x40(%rax){%k1}: 62 e1 fe 29 7f 50 02
++vmovdqu64 %xmm1,%xmm17: 62 e1 fe 08 6f c9
++vmovdqu64 %zmm17,%zmm1: 62 b1 fe 48 6f c9
++vmovdqu64 0x100(%r9),%xmm3: 62 d1 fe 08 6f 59 10
++vbroadcasti32x4 0x100(%r8),%zmm15: 62 52 7d 48 5a 78 10
++vbroadcasti32x4 -0x10(%r11),%ymm23{%k1}: 62 c2 7d 29 5a 7b ff
++vbroadcasti64x2 32(%rax),%zmm1: 62 f2 fd 48 5a 48 02
++vbroadcasti32x8 0x40(%rax),%zmm1: 62 f2 7d 48 5b 48 02
++vbroadcasti64x4 (%rax),%zmm1{%k1}{z}: 62 f2 fd c9 5b 08
++vinserti32x4 $1,%xmm1,%zmm2,%zmm3: 62 f3 6d 48 38 d9 01
++vinserti32x4 $1,16(%rax),%ymm2,%ymm3: 62 f3 6d 28 38 58 01 01
++vinserti64x2 $3,%xmm17,%zmm2,%zmm3{%k1}: 62 b3 ed 49 38 d9 03
++vinserti32x8 $1,%ymm1,%zmm2,%zmm3: 62 f3 6d 48 3a d9 01
++vinserti64x4 $1,0x20(%rax),%zmm2,%zmm3: 62 f3 ed 48 3a 58 01 01
++vextracti32x4 $1,%zmm1,%xmm2: 62 f3 7d 48 39 ca 01
++vextracti32x4 $1,%ymm1,16(%rax): 62 f3 7d 28 39 48 01 01
++vextracti64x2 $3,%zmm17,%xmm2{%k1}: 62 e3 fd 49 39 ca 03
++vextracti32x8 $1,%zmm1,%ymm2: 62 f3 7d 48 3b ca 01
++vextracti64x4 $1,%zmm1,0x20(%rax): 62 f3 fd 48 3b 48 01 01
++vshufi32x4 $1,%zmm1,%zmm2,%zmm3: 62 f3 6d 48 43 d9 01
++vshufi64x2 $0x44,64(%rax),%zmm2,%zmm3{%k1}: 62 f3 ed 49 43 58 01 44
++vshufi64x2 $1,%ymm1,%ymm2,%ymm3: 62 f3 ed 28 43 d9 01
++vbroadcastf32x4 0x100(%r8),%zmm15: 62 52 7d 48 1a 78 10
++vbroadcastf32x4 -0x10(%r11),%ymm23{%k1}: 62 c2 7d 29 1a 7b ff
++vbroadcastf64x2 32(%rax),%zmm1: 62 f2 fd 48 1a 48 02
++vbroadcastf32x8 0x40(%rax),%zmm1: 62 f2 7d 48 1b 48 02
++vbroadcastf64x4 (%rax),%zmm1{%k1}{z}: 62 f2 fd c9 1b 08
++vinsertf32x4 $1,%xmm1,%zmm2,%zmm3: 62 f3 6d 48 18 d9 01
++vinsertf32x4 $1,16(%rax),%ymm2,%ymm3: 62 f3 6d 28 18 58 01 01
++vinsertf64x2 $3,%xmm17,%zmm2,%zmm3{%k1}: 62 b3 ed 49 18 d9 03
++vinsertf32x8 $1,%ymm1,%zmm2,%zmm3: 62 f3 6d 48 1a d9 01
++vinsertf64x4 $1,0x20(%rax),%zmm2,%zmm3: 62 f3 ed 48 1a 58 01 01
++vextractf32x4 $1,%zmm1,%xmm2: 62 f3 7d 48 19 ca 01
++vextractf32x4 $1,%ymm1,16(%rax): 62 f3 7d 28 19 48 01 01
++vextractf64x2 $3,%zmm17,%xmm2{%k1}: 62 e3 fd 49 19 ca 03
++vextractf32x8 $1,%zmm1,%ymm2: 62 f3 7d 48 1b ca 01
++vextractf64x4 $1,%zmm1,0x20(%rax): 62 f3 fd 48 1b 48 01 01
++vshuff32x4 $1,%zmm1,%zmm2,%zmm3: 62 f3 6d 48 23 d9 01
++vshuff64x2 $0x44,64(%rax),%zmm2,%zmm3{%k1}: 62 f3 ed 49 23 58 01 44
++vshuff64x2 $1,%ymm1,%ymm2,%ymm3: 62 f3 ed 28 23 d9 01
++vpcmpb $1,%zmm1,%zmm2,%k1: 62 f3 6d 48 3f c9 01
++vpcmpb $2,64(%rax),%ymm2,%k3{%k1}: 62 f3 6d 29 3f 58 02 02
++vpcmpb $4,%xmm17,%xmm18,%k7: 62 b3 6d 00 3f f9 04
++vpcmpw $1,%zmm1,%zmm2,%k1: 62 f3 ed 48 3f c9 01
++vpcmpw $2,64(%rax),%ymm2,%k3{%k1}: 62 f3 ed 29 3f 58 02 02
++vpcmpw $4,%xmm17,%xmm18,%k7: 62 b3 ed 00 3f f9 04
++vpcmpd $1,%zmm1,%zmm2,%k1: 62 f3 6d 48 1f c9 01
++vpcmpd $2,64(%rax),%ymm2,%k3{%k1}: 62 f3 6d 29 1f 58 02 02
++vpcmpd $4,%xmm17,%xmm18,%k7: 62 b3 6d 00 1f f9 04
++vpcmpq $1,%zmm1,%zmm2,%k1: 62 f3 ed 48 1f c9 01
++vpcmpq $2,64(%rax),%ymm2,%k3{%k1}: 62 f3 ed 29 1f 58 02 02
++vpcmpq $4,%xmm17,%xmm18,%k7: 62 b3 ed 00 1f f9 04
++vpcmpub $1,%zmm1,%zmm2,%k1: 62 f3 6d 48 3e c9 01
++vpcmpub $2,64(%rax),%ymm2,%k3{%k1}: 62 f3 6d 29 3e 58 02 02
++vpcmpub $4,%xmm17,%xmm18,%k7: 62 b3 6d 00 3e f9 04
++vpcmpuw $1,%zmm1,%zmm2,%k1: 62 f3 ed 48 3e c9 01
++vpcmpuw $2,64(%rax),%ymm2,%k3{%k1}: 62 f3 ed 29 3e 58 02 02
++vpcmpuw $4,%xmm17,%xmm18,%k7: 62 b3 ed 00 3e f9 04
++vpcmpud $1,%zmm1,%zmm2,%k1: 62 f3 6d 48 1e c9 01
++vpcmpud $2,64(%rax),%ymm2,%k3{%k1}: 62 f3 6d 29 1e 58 02 02
++vpcmpud $4,%xmm17,%xmm18,%k7: 62 b3 6d 00 1e f9 04
++vpcmpuq $1,%zmm1,%zmm2,%k1: 62 f3 ed 48 1e c9 01
++vpcmpuq $2,64(%rax),%ymm2,%k3{%k1}: 62 f3 ed 29 1e 58 02 02
++vpcmpuq $4,%xmm17,%xmm18,%k7: 62 b3 ed 00 1e f9 04
++vpbroadcastb %eax,%zmm1: 62 f2 7d 48 7a c8
++vpbroadcastw %ecx,%ymm2{%k1}: 62 f2 7d 29 7b d1
++vpbroadcastd %r9d,%xmm17: 62 c2 7d 08 7c c9
++vpbroadcastq %rax,%zmm3: 62 f2 fd 48 7c d8
++vpbroadcastq %r10,%xmm1{%k1}{z}: 62 d2 fd 89 7c ca
+diff --git a/tests/tests2/240_x86_asm_errors.c b/tests/tests2/240_x86_asm_errors.c
+index 5e5b89b..7de7308 100644
+--- a/tests/tests2/240_x86_asm_errors.c
++++ b/tests/tests2/240_x86_asm_errors.c
+@@ -155,4 +155,28 @@ void f(void)
+ {
+     __asm__("vmovaps %zmm1,(%rax){%k1}{z}");
+ }
++
++#elif defined test_avx512_vbroadcast_xmm
++void f(void)
++{
++    __asm__("vbroadcasti32x4 (%rax),%xmm2");
++}
++
++#elif defined test_avx512_vextract_xmm
++void f(void)
++{
++    __asm__("vextracti32x8 $1,%ymm1,%xmm2");
++}
++
++#elif defined test_avx512_vpcmp_vector_dest
++void f(void)
++{
++    __asm__("vpcmpuq $1,%zmm1,%zmm2,%zmm3");
++}
++
++#elif defined test_avx512_vpbroadcastq_r32
++void f(void)
++{
++    __asm__("vpbroadcastq %eax,%zmm1");
++}
+ #endif
+diff --git a/tests/tests2/240_x86_asm_errors.expect b/tests/tests2/240_x86_asm_errors.expect
+index 4a0b2f9..991052d 100644
+--- a/tests/tests2/240_x86_asm_errors.expect
++++ b/tests/tests2/240_x86_asm_errors.expect
+@@ -75,3 +75,15 @@
+ 
+ [test_mask_zero_memory]
+ 240_x86_asm_errors.c:155: error: bad operand with opcode 'vmovaps'
++
++[test_avx512_vbroadcast_xmm]
++240_x86_asm_errors.c:161: error: bad operand with opcode 'vbroadcasti32x4'
++
++[test_avx512_vextract_xmm]
++240_x86_asm_errors.c:167: error: bad operand with opcode 'vextracti32x8'
++
++[test_avx512_vpcmp_vector_dest]
++240_x86_asm_errors.c:173: error: bad operand with opcode 'vpcmpuq'
++
++[test_avx512_vpbroadcastq_r32]
++240_x86_asm_errors.c:179: error: bad operand with opcode 'vpbroadcastq'

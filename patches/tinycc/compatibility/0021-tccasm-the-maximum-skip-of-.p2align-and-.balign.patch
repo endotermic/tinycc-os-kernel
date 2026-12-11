@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 13:22:06 +0200
+Subject: [PATCH] tccasm: the maximum skip of .p2align and .balign
+
+    .p2align 4,,7
+
+was "end of line expected".  As GNU as, the third argument is the most
+bytes to skip, the alignment is left out if it takes more, and the
+fill value may be empty.
+---
+ tccasm.c                              |  9 ++++++++-
+ tests/tests2/182_asm_align_max.c      | 21 +++++++++++++++++++++
+ tests/tests2/182_asm_align_max.expect |  1 +
+ tests/tests2/Makefile                 |  1 +
+ 4 files changed, 31 insertions(+), 1 deletion(-)
+ create mode 100644 tests/tests2/182_asm_align_max.c
+ create mode 100644 tests/tests2/182_asm_align_max.expect
+
+diff --git a/tccasm.c b/tccasm.c
+index 008b9f1..2304482 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -549,7 +549,14 @@ static void asm_parse_directive(TCCState *s1, int global)
+         v = 0;
+         if (tok == ',') {
+             next();
+-            v = asm_int_expr(s1), c = 0;
++            if (tok != ',')
++                v = asm_int_expr(s1), c = 0;
++            if (tok == ',' && (tok1 == TOK_ASMDIR_align || tok1 == TOK_ASMDIR_balign)) {
++                /* .p2align 4,,7: no alignment if more than 7 bytes */
++                next();
++                if (size > asm_int_expr(s1))
++                    size = 0;
++            }
+         }
+     zero_pad:
+ 	if ((uint64_t)ind + size >= 1<<30)
+diff --git a/tests/tests2/182_asm_align_max.c b/tests/tests2/182_asm_align_max.c
+new file mode 100644
+index 0000000..9fdfafa
+--- /dev/null
++++ b/tests/tests2/182_asm_align_max.c
+@@ -0,0 +1,21 @@
++#include <stdio.h>
++
++/* .p2align/.balign n,fill,max: no alignment when it would skip more
++   than max bytes; the fill may be left out */
++extern unsigned char start[], end[];
++__asm__(".data\n"
++        "start: .byte 1\n"
++        ".p2align 2,0xee,3\n .byte 2\n"
++        ".balign 8,0xaa,2\n .byte 3\n"
++        ".p2align 3,,7\n .byte 4\n"
++        ".p2align 4,,15\n .byte 5\n"
++        "end:\n");
++
++int main(void)
++{
++    unsigned char *p;
++    for (p = start; p < end; p++)
++        printf(" %02x", *p);
++    printf("\n");
++    return 0;
++}
+diff --git a/tests/tests2/182_asm_align_max.expect b/tests/tests2/182_asm_align_max.expect
+new file mode 100644
+index 0000000..fc91f49
+--- /dev/null
++++ b/tests/tests2/182_asm_align_max.expect
+@@ -0,0 +1 @@
++ 01 ee ee ee 02 03 00 00 04 00 00 00 00 00 00 00 05
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 520311a..0c99ac0 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -28,6 +28,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 170_asm_regvar_twice.test # x86 asm
+  SKIP += 171_asm_array_mem.test # x86 asm
+  SKIP += 178_asm_out_reload.test # x86 asm
++ SKIP += 182_asm_align_max.test # x86 asm
+ endif
+ ifeq ($(CONFIG_backtrace),no)
+  SKIP += 113_btdll.test

@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 20:07:37 +0200
+Subject: [PATCH] tccasm: the fill byte of .org
+
+        .org 4, 0x55
+
+gave "end of line expected".  As with GNU as, the bytes up to the new
+location counter are the fill value (0 by default).
+---
+ tccasm.c                             |  8 +++++++-
+ tests/tests2/275_asm_org_fill.c      | 22 ++++++++++++++++++++++
+ tests/tests2/275_asm_org_fill.expect |  1 +
+ tests/tests2/Makefile                |  6 +++---
+ 4 files changed, 33 insertions(+), 4 deletions(-)
+ create mode 100644 tests/tests2/275_asm_org_fill.c
+ create mode 100644 tests/tests2/275_asm_org_fill.expect
+
+diff --git a/tccasm.c b/tccasm.c
+index a339d4b..bb4ab99 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -2286,6 +2286,12 @@ static void asm_parse_directive1(TCCState *s1, int global)
+             next();
+ 	    asm_expr(s1, &e);
+ 	    n = e.v;
++            v = 0;
++            if (tok == ',') {
++                /* ".org new, fill": the byte to pad with */
++                next();
++                v = asm_int_expr(s1);
++            }
+ 	    esym = elfsym(e.sym);
+ 	    if (esym) {
+ 		if (esym->st_shndx != cur_text_section->sh_num)
+@@ -2298,7 +2304,7 @@ static void asm_parse_directive1(TCCState *s1, int global)
+                 n = ind;
+             }
+             asm_frag_mark(cur_text_section);
+-            v = c = 0;
++            c = 0;
+             size = n - ind;
+             goto zero_pad;
+         }
+diff --git a/tests/tests2/275_asm_org_fill.c b/tests/tests2/275_asm_org_fill.c
+new file mode 100644
+index 0000000..1d61626
+--- /dev/null
++++ b/tests/tests2/275_asm_org_fill.c
+@@ -0,0 +1,22 @@
++/* ".org new, fill" pads with the fill byte, as with GNU as */
++#include <stdio.h>
++
++#ifdef __leading_underscore
++# define _ "_"
++#else
++# define _
++#endif
++
++extern unsigned char t275[], t275_end[];
++__asm__(".pushsection .data.t275,\"aw\",@progbits\n"
++        _"t275: .byte 1\n.org 4, 0x55\n.byte 2\n.org 6\n.byte 3\n"
++        ".org .+2, 0xaa\n" _"t275_end:\n.popsection");
++
++int main(void)
++{
++    unsigned char *p;
++    for (p = t275; p < t275_end; p++)
++        printf(" %02x", *p);
++    printf("\n");
++    return 0;
++}
+diff --git a/tests/tests2/275_asm_org_fill.expect b/tests/tests2/275_asm_org_fill.expect
+new file mode 100644
+index 0000000..ba717eb
+--- /dev/null
++++ b/tests/tests2/275_asm_org_fill.expect
+@@ -0,0 +1 @@
++ 01 55 55 55 02 00 03 aa aa
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 87aba5c..1fd730d 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -45,7 +45,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
+- SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test # x86 asm
++ SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test # x86 asm
+  SKIP += 255_output_asm.test 256_output_asm_text.test # -S on x86 only
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf
+@@ -90,7 +90,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 212_builtin_trap.test # fork
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+  SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
+- SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test # ELF sections
++ SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test # ELF sections
+  SKIP += 257_int128.test # no __int128
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+@@ -106,7 +106,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 266_x86_64_reloc32.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
+- SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test # ELF sections
++ SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test # ELF sections
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+ endif
+ ifeq ($(CONFIG_pie),yes)

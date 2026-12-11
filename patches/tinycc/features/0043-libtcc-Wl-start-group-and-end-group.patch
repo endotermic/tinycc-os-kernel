@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 14:22:47 +0200
+Subject: [PATCH] libtcc: -Wl,--start-group and --end-group
+
+At --end-group the archives of the group are searched again while that
+adds symbols, as GNU ld does, for archives that refer to each other.
+busybox links its lib.a files that way.
+---
+ libtcc.c                           | 45 ++++++++++++++++++++++++++++++
+ tcc.c                              | 12 ++++++--
+ tcc.h                              |  2 ++
+ tests/tests2/193_link_group.c      | 20 +++++++++++++
+ tests/tests2/193_link_group.expect |  1 +
+ tests/tests2/Makefile              | 10 +++++++
+ 6 files changed, 88 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/193_link_group.c
+ create mode 100644 tests/tests2/193_link_group.expect
+
+diff --git a/libtcc.c b/libtcc.c
+index 1bbcec7..cf57183 100644
+--- a/libtcc.c
++++ b/libtcc.c
+@@ -1418,6 +1418,7 @@ succ:
+ }
+ 
+ static void args_parser_add_file(TCCState *s, const char* filename, int filetype);
++static void args_parser_add_group(TCCState *s, int group);
+ 
+ #define SET_OR_CLEAR(v,f) (v = r > 0 ? v | f : v & ~f)
+ #define SET_OR_CLEAR_2(v,f1,f2) (v = r > 0 ? v | f1 : v & ~f2)
+@@ -1486,6 +1487,10 @@ static int tcc_set_linker(TCCState *s, const char *optarg)
+             tcc_set_str(&s->soname, o.arg);
+         } else if (!!(r = link_option(&o, "?whole-archive"))) {
+             SET_OR_CLEAR(s->filetype, AFF_WHOLE_ARCHIVE);
++        } else if (link_option(&o, "start-group")) {
++            args_parser_add_group(s, 1);
++        } else if (link_option(&o, "end-group")) {
++            args_parser_add_group(s, 2);
+         } else if (link_option(&o, "znodelete")) {
+             s->znodelete = 1;
+ #ifdef TCC_TARGET_PE
+@@ -1844,12 +1849,52 @@ static void args_parser_add_file(TCCState *s, const char* filename, int filetype
+ {
+     struct filespec *f = tcc_malloc(sizeof *f + strlen(filename));
+     f->type = filetype;
++    f->group = 0;
+     strcpy(f->name, filename);
+     dynarray_add(&s->files, &s->nb_files, f);
+     if (filetype & AFF_TYPE_LIB)
+         ++s->nb_libraries;
+ }
+ 
++static void args_parser_add_group(TCCState *s, int group)
++{
++    struct filespec *f = tcc_mallocz(sizeof *f);
++    f->group = group;
++    dynarray_add(&s->files, &s->nb_files, f);
++}
++
++static int is_archive(const char *filename)
++{
++    ElfW(Ehdr) h;
++    int fd = open(filename, O_RDONLY | O_BINARY), t = 0;
++    if (fd >= 0) {
++        t = tcc_object_type(fd, &h);
++        close(fd);
++    }
++    return t == AFF_BINTYPE_AR;
++}
++
++/* -Wl,--end-group: search the archives of the group again, as GNU ld,
++   while that adds symbols (new undefined ones may be in an earlier
++   archive) */
++PUB_FUNC int tcc_add_group(TCCState *s1, int start, int end)
++{
++    unsigned long size;
++    int n, ret = 0;
++    do {
++        size = symtab_section->data_offset;
++        for (n = start; n < end && ret == 0; n++) {
++            struct filespec *f = s1->files[n];
++            s1->filetype = f->type;
++            if (f->type & AFF_TYPE_LIB)
++                ret = tcc_add_library(s1, f->name);
++            else if (!f->group && is_archive(f->name))
++                ret = tcc_add_file(s1, f->name);
++        }
++    } while (ret == 0 && symtab_section->data_offset != size);
++    return ret;
++}
++
+ /* using * to argc/argv to let "tcc -ar" benefit from @listfile expansion */
+ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
+ {
+diff --git a/tcc.c b/tcc.c
+index c2274fb..0b6cf16 100644
+--- a/tcc.c
++++ b/tcc.c
+@@ -289,7 +289,7 @@ static unsigned getclock_ms(void)
+ int main(int argc, char **argv)
+ {
+     TCCState *s, *s1;
+-    int ret, opt, n = 0, t = 0, done;
++    int ret, opt, n = 0, t = 0, done, group = -1;
+     unsigned start_time = 0, end_time = 0;
+     const char *first_file;
+     int argc0 = argc;
+@@ -374,7 +374,15 @@ redo:
+     while (0 == ret) {
+         struct filespec *f = s->files[n];
+         s->filetype = f->type;
+-        if (f->type & AFF_TYPE_LIB) {
++        if (f->group == 1) {
++            group = n + 1;
++        } else if (f->group == 2) {
++            if (group < 0)
++                ret = tcc_error_noabort("--end-group without --start-group");
++            else
++                ret = tcc_add_group(s, group, n);
++            group = -1;
++        } else if (f->type & AFF_TYPE_LIB) {
+             ret = tcc_add_library(s, f->name);
+         } else {
+             if (1 == s->verbose)
+diff --git a/tcc.h b/tcc.h
+index 760eb81..7bc6fa1 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -1022,6 +1022,7 @@ struct TCCState {
+ 
+ struct filespec {
+     char type;
++    char group; /* 1: --start-group, 2: --end-group, no file */
+     char name[1];
+ };
+ 
+@@ -1578,6 +1579,7 @@ ST_FUNC void *load_data(int fd, unsigned long file_offset, unsigned long size);
+ ST_FUNC int tcc_object_type(int fd, ElfW(Ehdr) *h);
+ ST_FUNC int tcc_load_object_file(TCCState *s1, int fd, unsigned long file_offset);
+ ST_FUNC int tcc_load_archive(TCCState *s1, int fd, int alacarte);
++PUB_FUNC int tcc_add_group(TCCState *s1, int start, int end);
+ ST_FUNC void add_array(TCCState *s1, const char *sec, int c);
+ 
+ ST_FUNC struct sym_attr *get_sym_attr(TCCState *s1, int index, int alloc);
+diff --git a/tests/tests2/193_link_group.c b/tests/tests2/193_link_group.c
+new file mode 100644
+index 0000000..680a825
+--- /dev/null
++++ b/tests/tests2/193_link_group.c
+@@ -0,0 +1,20 @@
++/* -Wl,--start-group: archives that refer to each other */
++#include <stdio.h>
++
++int a(int);
++int b(int);
++int a_helper(int);
++
++#if PART == 1
++int main(void)
++{
++    printf("%d\n", a(1));
++    return 0;
++}
++#elif PART == 2
++int a(int x) { return b(x + 1) * 10; }
++#elif PART == 3
++int b(int x) { return a_helper(x + 1) + 100; }
++#elif PART == 4
++int a_helper(int x) { return x * 1000; }
++#endif
+diff --git a/tests/tests2/193_link_group.expect b/tests/tests2/193_link_group.expect
+new file mode 100644
+index 0000000..81dfdfd
+--- /dev/null
++++ b/tests/tests2/193_link_group.expect
+@@ -0,0 +1 @@
++31000
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 2db6089..98a16c0 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -67,6 +67,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 117_builtins.test # win32 port doesn't define __builtins
+  SKIP += 148_linker_symbols.test # ELF linker tests
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
++ SKIP += 193_link_group.test
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+  SKIP += 106_versym.test # no pthread_condattr_setpshared
+@@ -78,6 +79,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 144_tls.test 146_tls_extern.test # TLS runtime not supported on Mach-O
+  SKIP += 148_linker_symbols.test # ELF linker tests
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
++ SKIP += 193_link_group.test
+ endif
+ ifeq ($(CONFIG_pie),yes)
+  SKIP += 148_linker_symbols.test # PIE executables do not use copy relocations
+@@ -168,6 +170,14 @@ GEN-ALWAYS =
+     $(TCC) -c $1 -DPART=1 -o $*-1.o && $(TCC) -c $1 -DPART=2 -o $*-2.o && \
+     $(TCC) $*-1.o $*-2.o -o $*.exe && ./$*.exe
+ 
++# a in one archive refers to b in another, b to a_helper in the first
++193_link_group.test: T1 = \
++    $(TCC) -c $1 -DPART=1 -o $*-1.o && $(TCC) -c $1 -DPART=2 -o $*-2.o && \
++    $(TCC) -c $1 -DPART=3 -o $*-3.o && $(TCC) -c $1 -DPART=4 -o $*-4.o && \
++    rm -f $*-a.a $*-b.a && $(TCC_LOCAL) -ar $*-a.a $*-2.o $*-4.o && \
++    $(TCC_LOCAL) -ar $*-b.a $*-3.o && \
++    $(TCC) $*-1.o -Wl,--start-group $*-a.a $*-b.a -Wl,--end-group -o $*.exe && ./$*.exe
++
+ # constructor/destructor
+ 108_constructor.test: NORUN = true
+ 

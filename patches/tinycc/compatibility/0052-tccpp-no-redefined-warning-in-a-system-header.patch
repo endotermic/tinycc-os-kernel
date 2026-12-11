@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 14:45:20 +0200
+Subject: [PATCH] tccpp: no "redefined" warning in a system header
+
+As gcc.  musl's <limits.h> redefines the UINT_MAX of Linux's
+tools/include/linux/kernel.h, and objtool is built with -Werror.
+The test for a system file, from the dependency file code, is now
+a function.
+---
+ tccpp.c                                 | 17 ++++++++++++-----
+ tests/tests2/201_sysheader/201_limit.h  |  2 ++
+ tests/tests2/201_sysheader/201_limit2.h |  1 +
+ tests/tests2/201_sysheader_redef.c      | 12 ++++++++++++
+ tests/tests2/201_sysheader_redef.expect |  1 +
+ tests/tests2/Makefile                   |  2 ++
+ 6 files changed, 30 insertions(+), 5 deletions(-)
+ create mode 100644 tests/tests2/201_sysheader/201_limit.h
+ create mode 100644 tests/tests2/201_sysheader/201_limit2.h
+ create mode 100644 tests/tests2/201_sysheader_redef.c
+ create mode 100644 tests/tests2/201_sysheader_redef.expect
+
+diff --git a/tccpp.c b/tccpp.c
+index 8e7da64..d29977d 100644
+--- a/tccpp.c
++++ b/tccpp.c
+@@ -1248,6 +1248,15 @@ static int macro_is_equal(const int *a, const int *b)
+     return !(*a || *b);
+ }
+ 
++/* the file was found in a system include directory, or next to such a file */
++static int is_system_file(BufferedFile *bf)
++{
++    int i = bf->include_next_index;
++    while (i == 1 && (bf = bf->prev))
++        i = bf->include_next_index;
++    return i - 2 >= tcc_state->nb_include_paths;
++}
++
+ /* defines handling */
+ ST_INLN void define_push(int v, int macro_type, int *str, Sym *first_arg)
+ {
+@@ -1259,7 +1268,8 @@ ST_INLN void define_push(int v, int macro_type, int *str, Sym *first_arg)
+     s->next = first_arg;
+     table_ident[v - TOK_IDENT]->sym_define = s;
+ 
+-    if (o && !macro_is_equal(o->d, s->d))
++    /* as gcc, no warning in a system header */
++    if (o && !macro_is_equal(o->d, s->d) && !(file && is_system_file(file)))
+ 	tcc_warning("%s redefined", get_tok_str(v, NULL));
+ }
+ 
+@@ -1417,11 +1427,8 @@ static int parse_include(TCCState *s1, int do_next, int test)
+ #endif
+         /* update target deps */
+         if (s1->gen_deps) {
+-            BufferedFile *bf = file;
+-            while (i == 1 && (bf = bf->prev))
+-                i = bf->include_next_index;
+             /* skip system include files */
+-            if (s1->include_sys_deps || i - 2 < s1->nb_include_paths)
++            if (s1->include_sys_deps || !is_system_file(file))
+                 dynarray_add(&s1->target_deps, &s1->nb_target_deps,
+                     tcc_strdup(buf));
+         }
+diff --git a/tests/tests2/201_sysheader/201_limit.h b/tests/tests2/201_sysheader/201_limit.h
+new file mode 100644
+index 0000000..421100e
+--- /dev/null
++++ b/tests/tests2/201_sysheader/201_limit.h
+@@ -0,0 +1,2 @@
++#define LIMIT 0xffffffffU
++#include "201_limit2.h"
+diff --git a/tests/tests2/201_sysheader/201_limit2.h b/tests/tests2/201_sysheader/201_limit2.h
+new file mode 100644
+index 0000000..580fe09
+--- /dev/null
++++ b/tests/tests2/201_sysheader/201_limit2.h
+@@ -0,0 +1 @@
++#define LIMIT2 2
+diff --git a/tests/tests2/201_sysheader_redef.c b/tests/tests2/201_sysheader_redef.c
+new file mode 100644
+index 0000000..9da04a2
+--- /dev/null
++++ b/tests/tests2/201_sysheader_redef.c
+@@ -0,0 +1,12 @@
++/* no "redefined" warning in a system header (-isystem), as gcc */
++#include <stdio.h>
++
++#define LIMIT (~0U)
++#define LIMIT2 (1 + 1)
++#include <201_limit.h>
++
++int main(void)
++{
++    printf("%x %d\n", LIMIT, LIMIT2);
++    return 0;
++}
+diff --git a/tests/tests2/201_sysheader_redef.expect b/tests/tests2/201_sysheader_redef.expect
+new file mode 100644
+index 0000000..7b34470
+--- /dev/null
++++ b/tests/tests2/201_sysheader_redef.expect
+@@ -0,0 +1 @@
++ffffffff 2
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index a7ba919..0ffce67 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -152,6 +152,8 @@ GEN-ALWAYS =
+ 200_gnu_macros.test: T1 = ( $(TCC) $1 -o $*.exe && ./$*.exe && \
+     $(TCC) -std=c11 $1 -o $*.exe && ./$*.exe )
+ 
++201_sysheader_redef.test: FLAGS += -isystem $(SRC)/201_sysheader -Werror
++
+ 106_versym.test: FLAGS += -pthread
+ 106_versym.test: NORUN = true
+ 

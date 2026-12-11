@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 12:09:21 +0200
+Subject: [PATCH] tccgen: fix crash on a goto out of a cleanup scope to a gone
+ label
+
+block_cleanup() tested the label of a pending goto with
+"r & LABEL_FORWARD", which is also true for LABEL_GONE (a __label__
+of a statement expression that has ended).  Such a label was defined
+already and its pending gotos freed, and tcc crashed in gsym_addr()
+when the enclosing cleanup scope ended.
+---
+ tccgen.c                                |  2 +-
+ tests/tests2/163_goto_gone_label.c      | 32 +++++++++++++++++++++++++
+ tests/tests2/163_goto_gone_label.expect |  6 +++++
+ 3 files changed, 39 insertions(+), 1 deletion(-)
+ create mode 100644 tests/tests2/163_goto_gone_label.c
+ create mode 100644 tests/tests2/163_goto_gone_label.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 2e41808..bca82c2 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -8343,7 +8343,7 @@ static void block_cleanup(struct scope *o)
+     int jmp = 0;
+     Sym *g, **pg;
+     for (pg = &pending_gotos; (g = *pg) && g->c > o->cl.n;) {
+-        if (g->cleanup_label->r & LABEL_FORWARD) {
++        if (g->cleanup_label->r == LABEL_FORWARD) {
+             Sym *pcl = g->next;
+             if (!jmp)
+                 jmp = gjmp(0);
+diff --git a/tests/tests2/163_goto_gone_label.c b/tests/tests2/163_goto_gone_label.c
+new file mode 100644
+index 0000000..d96c6e5
+--- /dev/null
++++ b/tests/tests2/163_goto_gone_label.c
+@@ -0,0 +1,32 @@
++/* a goto out of a cleanup scope to a local label of a statement
++   expression that has ended when the outer scope ends */
++
++#include <stdio.h>
++
++static void cl(int *p)
++{
++    printf("cleanup %d\n", *p);
++}
++
++static void f(int x)
++{
++    int a __attribute__((cleanup(cl))) = 1;
++    printf("%d\n", ({
++        __label__ l;
++        {
++            int b __attribute__((cleanup(cl))) = 2;
++            if (x)
++                goto l;
++        }
++        x = 5;
++      l:
++        x;
++    }));
++}
++
++int main(void)
++{
++    f(1);
++    f(0);
++    return 0;
++}
+diff --git a/tests/tests2/163_goto_gone_label.expect b/tests/tests2/163_goto_gone_label.expect
+new file mode 100644
+index 0000000..0e72210
+--- /dev/null
++++ b/tests/tests2/163_goto_gone_label.expect
+@@ -0,0 +1,6 @@
++cleanup 2
++1
++cleanup 1
++cleanup 2
++5
++cleanup 1

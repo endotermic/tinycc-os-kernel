@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 14:23:24 +0200
+Subject: [PATCH] tccpp: a #pragma pack in a function compiled later
+
+    #pragma pack(push, 2)
+    static inline int f(void)
+    {
+        struct a { char c; int i; };      /* 6 */
+    #pragma pack(push, 1)
+        struct b { char c; int i; };      /* 5 */
+    #pragma pack(pop)
+        return sizeof(struct a) * 10 + sizeof(struct b);
+    }
+    #pragma pack(pop)
+
+gave 88: the body of an inline (or unused static) function is saved
+as tokens and compiled later, and a #pragma pack inside or around it
+had acted when it was saved.  The saved tokens now carry the pack
+value as they carry the line number, and it is restored after them.
+---
+ tcc.h                                     |  5 ++-
+ tccpp.c                                   | 23 +++++++++-
+ tests/tests2/318_pragma_pack_later.c      | 53 +++++++++++++++++++++++
+ tests/tests2/318_pragma_pack_later.expect |  1 +
+ 4 files changed, 80 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/318_pragma_pack_later.c
+ create mode 100644 tests/tests2/318_pragma_pack_later.expect
+
+diff --git a/tcc.h b/tcc.h
+index 561a4fa..ca6b2e3 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -674,6 +674,8 @@ typedef struct TokenString {
+     int allocated_len;
+     int last_line_num;
+     int save_line_num;
++    int last_pack; /* the #pragma pack of the saved tokens */
++    int save_pack; /* to restore after them, if they changed it */
+     /* used to chain token-strings with begin/end_macro() */
+     struct TokenString *prev;
+     const int *prev_ptr;
+@@ -1244,8 +1246,9 @@ struct filespec {
+ #define TOK_PPNUM   0xcd /* preprocessor number */
+ #define TOK_PPSTR   0xce /* preprocessor string */
+ #define TOK_LINENUM 0xcf /* line number info */
++#define TOK_PACK    0xd0 /* #pragma pack value */
+ 
+-#define TOK_HAS_VALUE(t) (t >= TOK_CCHAR && t <= TOK_LINENUM)
++#define TOK_HAS_VALUE(t) (t >= TOK_CCHAR && t <= TOK_PACK)
+ 
+ #define TOK_EOF       (-1)  /* end of file */
+ #define TOK_LINEFEED  10    /* line feed */
+diff --git a/tccpp.c b/tccpp.c
+index dcdcdfe..1dfce97 100644
+--- a/tccpp.c
++++ b/tccpp.c
+@@ -580,6 +580,8 @@ ST_FUNC const char *get_tok_str(int v, CValue *cv)
+         return strcpy(p, "<long double>");
+     case TOK_LINENUM:
+         return strcpy(p, "<linenumber>");
++    case TOK_PACK:
++        return strcpy(p, "<pack>");
+ 
+     /* above tokens have value, the ones below don't */
+     case TOK_LT:
+@@ -973,6 +975,7 @@ static inline int tok_size(const int *p)
+     case TOK_LCHAR:
+     case TOK_CFLOAT:
+     case TOK_LINENUM:
++    case TOK_PACK:
+         return 1 + 1;
+     case TOK_STR:
+     case TOK_LSTR:
+@@ -1000,7 +1003,7 @@ ST_INLN void tok_str_new(TokenString *s)
+     s->str = NULL;
+     s->len = s->need_spc = 0;
+     s->allocated_len = 0;
+-    s->last_line_num = -1;
++    s->last_line_num = s->last_pack = -1;
+ }
+ 
+ ST_FUNC TokenString *tok_str_alloc(void)
+@@ -1056,6 +1059,7 @@ ST_FUNC void begin_macro(TokenString *str, int alloc)
+     str->prev = macro_stack;
+     str->prev_ptr = macro_ptr;
+     str->save_line_num = file->line_num;
++    str->save_pack = -1;
+     macro_ptr = str->str;
+     macro_stack = str;
+ }
+@@ -1066,6 +1070,8 @@ ST_FUNC void end_macro(void)
+     macro_stack = str->prev;
+     macro_ptr = str->prev_ptr;
+     file->line_num = str->save_line_num;
++    if (str->save_pack >= 0)
++        *tcc_state->pack_stack_ptr = str->save_pack;
+     if (str->alloc == 0) {
+         /* matters if str not alloced, may be tokstr_buf */
+         str->len = str->need_spc = 0;
+@@ -1094,6 +1100,7 @@ static void tok_str_add2(TokenString *s, int t, CValue *cv)
+     case TOK_LCHAR:
+     case TOK_CFLOAT:
+     case TOK_LINENUM:
++    case TOK_PACK:
+ #if LONG_SIZE == 4
+     case TOK_CLONG:
+     case TOK_CULONG:
+@@ -1149,6 +1156,12 @@ ST_FUNC void tok_str_add_tok(TokenString *s)
+         cval.i = s->last_line_num;
+         tok_str_add2(s, TOK_LINENUM, &cval);
+     }
++    /* and of #pragma pack, for a body compiled later */
++    if (*tcc_state->pack_stack_ptr != s->last_pack) {
++        s->last_pack = *tcc_state->pack_stack_ptr;
++        cval.i = s->last_pack;
++        tok_str_add2(s, TOK_PACK, &cval);
++    }
+     tok_str_add2(s, tok, &tokc);
+ }
+ 
+@@ -1176,6 +1189,7 @@ static inline void tok_get(int *t, const int **pp, CValue *cv)
+     case TOK_CCHAR:
+     case TOK_LCHAR:
+     case TOK_LINENUM:
++    case TOK_PACK:
+         cv->i = *p++;
+         break;
+ #if LONG_SIZE == 4
+@@ -3560,6 +3574,13 @@ redo:
+                 file->line_num = tokc.i;
+                 goto redo;
+             }
++            if (t == TOK_PACK) {
++                int *p = tcc_state->pack_stack_ptr;
++                if (macro_stack->save_pack < 0)
++                    macro_stack->save_pack = *p;
++                *p = tokc.i;
++                goto redo;
++            }
+             goto convert;
+         } else if (t == 0) {
+             /* end of macro or unget token string */
+diff --git a/tests/tests2/318_pragma_pack_later.c b/tests/tests2/318_pragma_pack_later.c
+new file mode 100644
+index 0000000..b8eca8b
+--- /dev/null
++++ b/tests/tests2/318_pragma_pack_later.c
+@@ -0,0 +1,53 @@
++/* a #pragma pack takes effect where it stands, also in a function whose
++   body is compiled later (static, inline), as with gcc */
++#include <stdio.h>
++#define PUSH1 _Pragma("pack(push, 1)")
++#define POP _Pragma("pack(pop)")
++
++#pragma pack(push, 2)
++static inline int defined_packed(void)
++{
++    struct s { char c; int i; };
++    return sizeof(struct s);
++}
++#pragma pack(pop)
++
++static int inside(void)
++{
++    struct a { char c; int i; };
++#pragma pack(push, 1)
++    struct b { char c; int i; };
++#pragma pack(pop)
++    struct c { char c; int i; };
++    return sizeof(struct a) * 100 + sizeof(struct b) * 10 + sizeof(struct c);
++}
++
++static inline __attribute__((always_inline)) int always(void)
++{
++    PUSH1
++    struct d { char c; int i; };
++    POP
++    return sizeof(struct d);
++}
++
++int caller(void)
++{
++    int r;
++#pragma pack(push, 4)
++    r = defined_packed() * 100 + always();
++    struct e { char c; long long l; };
++#pragma pack(pop)
++    return r * 100 + sizeof(struct e);
++}
++
++PUSH1
++struct f { char c; int i; };
++POP
++struct g { char c; int i; };
++
++int main(void)
++{
++    printf("%d %d %d %d %d\n", defined_packed(), inside(), caller(),
++           (int)sizeof(struct f), (int)sizeof(struct g));
++    return 0;
++}
+diff --git a/tests/tests2/318_pragma_pack_later.expect b/tests/tests2/318_pragma_pack_later.expect
+new file mode 100644
+index 0000000..bebcd74
+--- /dev/null
++++ b/tests/tests2/318_pragma_pack_later.expect
+@@ -0,0 +1 @@
++6 858 60512 5 8

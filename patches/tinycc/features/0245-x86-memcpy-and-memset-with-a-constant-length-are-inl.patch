@@ -1,0 +1,292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 12:29:12 +0200
+Subject: [PATCH] x86: memcpy and memset with a constant length are inline
+
+    __builtin_memcpy(&v, buf, sizeof(v));
+
+called memcpy, which code linked without a libc does not have (the
+Linux vDSO links with --no-undefined); gcc expands such calls.  A
+call of memcpy or memset (by either name: __builtin_memcpy is renamed
+to it) with a constant length up to 4096 is now the struct copy
+sequence or "rep stosb" (new gen_struct_fill() on i386 and x86_64),
+its value the destination, and the zero-filling of a local
+initializer uses the same fill.  -fno-builtin and -ffreestanding
+(new) keep the calls, as does -b.
+---
+ i386-gen.c                            | 18 ++++++++
+ libtcc.c                              |  2 +
+ tcc.h                                 |  1 +
+ tccgen.c                              | 54 ++++++++++++++++++++++++
+ tests/tests2/308_inline_memcpy.c      | 60 +++++++++++++++++++++++++++
+ tests/tests2/308_inline_memcpy.expect |  3 ++
+ tests/tests2/Makefile                 |  1 +
+ x86_64-gen.c                          | 19 +++++++++
+ 8 files changed, 158 insertions(+)
+ create mode 100644 tests/tests2/308_inline_memcpy.c
+ create mode 100644 tests/tests2/308_inline_memcpy.expect
+
+diff --git a/i386-gen.c b/i386-gen.c
+index 264ae42..dae0594 100644
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -81,6 +81,7 @@ enum {
+ 
+ #define TCC_TARGET_NATIVE_STRUCT_COPY
+ ST_FUNC void gen_struct_copy(int size);
++ST_FUNC void gen_struct_fill(int size);
+ 
+ /******************************************************/
+ #else /* ! TARGET_DEFS_ONLY */
+@@ -2152,6 +2153,23 @@ ST_FUNC void gen_struct_copy(int size)
+     vpop();
+ }
+ 
++/* fill 'size' bytes at vtop[-1] (an address) with the byte vtop */
++ST_FUNC void gen_struct_fill(int size)
++{
++    int rd;
++    gv2(RC_INT, RC_EAX);
++    rd = vtop[-1].r;
++    o66(), g(0x57); /* push %edi */
++    o66(), g(0x51); /* push %ecx */
++    o66(), o(0xc789 + rd * 0x800); /* mov rd, %edi */
++    o66(), oad(0xb9, size); /* mov $size, %ecx */
++    o67(), o(0xaaf3); /* rep stosb */
++    o66(), g(0x59); /* pop %ecx */
++    o66(), g(0x5f); /* pop %edi */
++    vpop();
++    vpop();
++}
++
+ /* end of X86 code generator */
+ /*************************************************************/
+ #endif
+diff --git a/libtcc.c b/libtcc.c
+index 98091c7..6652438 100644
+--- a/libtcc.c
++++ b/libtcc.c
+@@ -1761,6 +1761,8 @@ static const FlagDef options_f[] = {
+     { offsetof(TCCState, char_is_unsigned), FD_INVERT, "signed-char" },
+     { offsetof(TCCState, short_wchar), 0, "short-wchar" },
+     { offsetof(TCCState, nocommon), FD_INVERT, "common" },
++    { offsetof(TCCState, no_builtin), FD_INVERT, "builtin" },
++    { offsetof(TCCState, no_builtin), 0, "freestanding" },
+     { offsetof(TCCState, leading_underscore), 0, "leading-underscore" },
+     { offsetof(TCCState, ms_extensions), 0, "ms-extensions" },
+     { offsetof(TCCState, dollars_in_identifiers), 0, "dollars-in-identifiers" },
+diff --git a/tcc.h b/tcc.h
+index 23ca053..8a27332 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -766,6 +766,7 @@ struct TCCState {
+     unsigned char nostdlib; /* if true, no standard libraries are added */
+     unsigned char nostdlib_paths; /* if true, the default paths are not searched for libraries */
+     unsigned char nocommon; /* if true, do not use common symbols for .bss data */
++    unsigned char no_builtin; /* -fno-builtin, -ffreestanding: memcpy is a call */
+     unsigned char static_link; /* if true, static linking is performed */
+     unsigned char rdynamic; /* if true, all symbols are exported */
+     unsigned char symbolic; /* if true, resolve symbols in the current module first */
+diff --git a/tccgen.c b/tccgen.c
+index 2c361f0..f173fe8 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -6558,6 +6558,46 @@ static void parse_atomic(int atok)
+     }
+ }
+ 
++#ifdef TCC_TARGET_NATIVE_STRUCT_COPY
++/* A call of memcpy() or memset() (also __builtin_memcpy, renamed to it)
++   with a constant length up to 4096 is inline, as with gcc: code linked
++   without a libc relies on it.  vtop[-3] is the function, above it the
++   arguments.  Not with -fno-builtin or -ffreestanding, nor with -b. */
++static int mem_inline(void)
++{
++    SValue *f = vtop - 3;
++    CType type = f->type.ref->type;
++    int v, n;
++
++    if (nocode_wanted /* the call is an effect for fold_function() */
++        || tcc_state->no_builtin
++#ifdef CONFIG_TCC_BCHECK
++        || tcc_state->do_bounds_check
++#endif
++        || (f->r & (VT_VALMASK | VT_LVAL | VT_SYM)) != (VT_CONST | VT_SYM))
++        return 0;
++    v = f->sym->asm_label ? f->sym->asm_label : f->sym->v;
++    kval(vtop);
++    if ((v != TOK_memcpy && v != TOK_memset)
++        || (vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) != VT_CONST
++        || (uint64_t)vtop->c.i > 4096)
++        return 0;
++    n = vtop->c.i;
++    vpop();         /* f dst src */
++    vswap();
++    vdup();
++    vrotb(3);       /* f dst dst src */
++    if (v == TOK_memset)
++        gen_struct_fill(n);
++    else
++        gen_struct_copy(n);
++    vswap();
++    vpop();         /* dst, the value of the call */
++    vtop->type = type;
++    return 1;
++}
++#endif
++
+ ST_FUNC void unary(void)
+ {
+     int n, t, align, size, r;
+@@ -7362,6 +7402,10 @@ special_math_val:
+             }
+             if (inline_call(nb_args))
+                 goto folded;
++#ifdef TCC_TARGET_NATIVE_STRUCT_COPY
++            if (nb_args == 3 && mem_inline())
++                goto folded;
++#endif
+             if (nocode_wanted == 1)
+                 fold_pure = 0;
+             gfunc_call(nb_args);
+@@ -9453,6 +9497,16 @@ static void init_putz(init_params *p, unsigned long c, int size)
+     init_assert(p, c + size);
+     if (p->sec) {
+         /* nothing to do because globals are already set to zero */
++#ifdef TCC_TARGET_NATIVE_STRUCT_COPY
++    } else if (1
++#ifdef CONFIG_TCC_BCHECK
++               && !tcc_state->do_bounds_check
++#endif
++               ) {
++        vseti(VT_LOCAL, c);
++        vpushi(0);
++        gen_struct_fill(size);
++#endif
+     } else {
+         vpush_helper_func(TOK_memset);
+         vseti(VT_LOCAL, c);
+diff --git a/tests/tests2/308_inline_memcpy.c b/tests/tests2/308_inline_memcpy.c
+new file mode 100644
+index 0000000..775e97a
+--- /dev/null
++++ b/tests/tests2/308_inline_memcpy.c
+@@ -0,0 +1,60 @@
++/* memcpy and memset with a constant length are inline, as with gcc:
++   these definitions count the calls */
++#include <stdio.h>
++
++typedef __SIZE_TYPE__ size_t;
++static int calls;
++
++void *memcpy(void *d, const void *s, size_t n)
++{
++    volatile char *dd = d;
++    const volatile char *ss = s;
++    calls++;
++    while (n--)
++        *dd++ = *ss++;
++    return d;
++}
++
++void *memset(void *d, int c, size_t n)
++{
++    volatile char *dd = d;
++    calls++;
++    while (n--)
++        *dd++ = c;
++    return d;
++}
++
++struct big { int a; char b[300]; };
++
++static int sum(const char *p, int n)
++{
++    int s = 0;
++    while (n--)
++        s = s * 31 + *p++;
++    return s;
++}
++
++int main(int argc, char **argv)
++{
++    char a[64], b[64], c[16], *p;
++    int i, n = argc + 4, k;
++    struct big x = { 1 }; /* the rest zero-filled */
++
++    for (i = 0; i < 64; i++)
++        a[i] = i + 1;
++    memset(b, 0x55, sizeof b);
++    for (i = 0; i <= 13; i++) {
++        memcpy(b, a, 0);
++        memcpy(b + 1, a, 7);
++        __builtin_memcpy(b + 10, a + 3, 13);
++        memset(b + 30, i, 3);
++    }
++    p = memcpy(memset(c, 7, 8) + 8, a, 8);
++    k = calls;
++    memcpy(b + 50, a, n); /* not a constant: a call */
++    k = k * 10 + calls; /* before printf, which may call them */
++    printf("%d %d %d\n", sum(b, 64), sum(x.b, 300), x.a);
++    printf("%d %d\n", (int)(p - c), sum(c, 16));
++    printf("calls %d\n", k);
++    return 0;
++}
+diff --git a/tests/tests2/308_inline_memcpy.expect b/tests/tests2/308_inline_memcpy.expect
+new file mode 100644
+index 0000000..cb02194
+--- /dev/null
++++ b/tests/tests2/308_inline_memcpy.expect
+@@ -0,0 +1,3 @@
++-718985196 0 1
++8 765926404
++calls 1
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index aa1e2c0..def8e1a 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -50,6 +50,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 255_output_asm.test 256_output_asm_text.test # -S on x86 only
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf
++ SKIP += 308_inline_memcpy.test # x86 code
+  SKIP += 225_asm_flag_output.test # x86 asm
+  SKIP += 227_asm_x87.test # x86 asm
+  SKIP += 228_asm_constraint_X.test # x86 asm
+diff --git a/x86_64-gen.c b/x86_64-gen.c
+index f6ac5e2..6304fce 100644
+--- a/x86_64-gen.c
++++ b/x86_64-gen.c
+@@ -111,6 +111,7 @@ enum {
+ 
+ #define TCC_TARGET_NATIVE_STRUCT_COPY
+ ST_FUNC void gen_struct_copy(int size);
++ST_FUNC void gen_struct_fill(int size);
+ 
+ /******************************************************/
+ #else /* ! TARGET_DEFS_ONLY */
+@@ -2469,6 +2470,24 @@ ST_FUNC void gen_struct_copy(int size)
+     vpop();
+ }
+ 
++/* fill 'size' bytes at vtop[-1] (an address) with the byte vtop */
++ST_FUNC void gen_struct_fill(int size)
++{
++#ifdef TCC_TARGET_PE
++    o(0x57); /* push rdi */
++#endif
++    gv2(RC_RDI, RC_RAX);
++    vpushi(size);
++    gv(RC_RCX);
++    o(0xaaf3); /* rep stosb */
++    vpop();
++#ifdef TCC_TARGET_PE
++    o(0x5f); /* pop rdi */
++#endif
++    vpop();
++    vpop();
++}
++
+ /* end of x86-64 code generator */
+ /*************************************************************/
+ #endif /* ! TARGET_DEFS_ONLY */

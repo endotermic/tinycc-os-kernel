@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 16:07:28 +0200
+Subject: [PATCH] i386-asm: sym@GOTOFF, sym@GOT and _GLOBAL_OFFSET_TABLE_
+
+As GNU as: sym@GOTOFF gives R_386_GOTOFF, sym@GOT R_386_GOT32, and
+_GLOBAL_OFFSET_TABLE_ R_386_GOTPC with the offset of the field within
+the instruction added, so that "call 1f; 1: popl %ebx; addl
+$_GLOBAL_OFFSET_TABLE_+(.-1b), %ebx" gets the GOT address.  The Linux
+kernel's 32-bit decompressor (head_32.S) is written that way.
+---
+ i386-asm.c                           | 31 +++++++++++
+ tcc.h                                |  1 +
+ tccasm.c                             | 16 +++++-
+ tests/tests2/251_i386_asm_got.c      | 78 ++++++++++++++++++++++++++++
+ tests/tests2/251_i386_asm_got.expect |  9 ++++
+ tests/tests2/Makefile                |  5 +-
+ 6 files changed, 137 insertions(+), 3 deletions(-)
+ create mode 100644 tests/tests2/251_i386_asm_got.c
+ create mode 100644 tests/tests2/251_i386_asm_got.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index c5a9fff..386fb05 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -513,6 +513,7 @@ static void parse_operand(TCCState *s1, Operand *op)
+                 unget_tok('(');
+                 op->e.v = 0;
+                 op->e.sym = NULL;
++                op->e.reloc = 0;
+             } else {
+                 /* an offset expression that starts with a parenthesis:
+                    (12), (1+2)*4 */
+@@ -520,6 +521,7 @@ static void parse_operand(TCCState *s1, Operand *op)
+                 asm_expr(s1, &e);
+                 op->e.v = e.v;
+                 op->e.sym = e.sym;
++                op->e.reloc = e.reloc;
+             }
+ 	    op->e.pcrel = 0;
+         }
+@@ -577,12 +579,26 @@ static void parse_operand(TCCState *s1, Operand *op)
+ }
+ 
+ /* XXX: unify with C code output ? */
++#ifdef TCC_TARGET_I386
++/* where the instruction being assembled starts, -1 outside asm_opcode() */
++static int asm_insn_ind = -1;
++#endif
++
+ ST_FUNC void gen_expr32(ExprValue *pe)
+ {
+     if (pe->pcrel)
+         /* If PC-relative, always set VT_SYM, even without symbol,
+ 	   so as to force a relocation to be emitted.  */
+ 	gen_addrpc32(VT_SYM, pe->sym, pe->v + (ind + 4));
++#ifdef TCC_TARGET_I386
++    else if (pe->reloc)
++        greloc(cur_text_section, pe->sym, ind, pe->reloc), gen_le32(pe->v);
++    else if (pe->sym && !strcmp(get_tok_str(pe->sym->v, NULL), "_GLOBAL_OFFSET_TABLE_")) {
++        /* as GNU as: relative to the start of the instruction */
++        greloc(cur_text_section, pe->sym, ind, R_386_GOTPC);
++        gen_le32(pe->v + (asm_insn_ind >= 0 ? ind - asm_insn_ind : 0));
++    }
++#endif
+ #ifdef TCC_TARGET_X86_64
+     else if (pe->sym)
+         /* the whole 64-bit addend: $(sym - 0xffffffff80000000) */
+@@ -988,7 +1004,22 @@ bad:
+     tcc_error("bad operand with opcode '%s'", get_tok_str(opcode, NULL));
+ }
+ 
++static void asm_opcode1(TCCState *s1, int opcode);
++
+ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
++{
++#ifdef TCC_TARGET_I386
++    int old = asm_insn_ind;
++    if (old < 0)
++        asm_insn_ind = ind;
++    asm_opcode1(s1, opcode);
++    asm_insn_ind = old;
++#else
++    asm_opcode1(s1, opcode);
++#endif
++}
++
++static void asm_opcode1(TCCState *s1, int opcode)
+ {
+     const ASMInstr *pa;
+     int i, modrm_index, modreg_index, reg, v, op1, seg_prefix, pc, p;
+diff --git a/tcc.h b/tcc.h
+index 930cc72..2215824 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -708,6 +708,7 @@ typedef struct ExprValue {
+     uint64_t v;
+     Sym *sym;
+     int pcrel;
++    int reloc; /* sym@GOTOFF, sym@GOT: the relocation type */
+ } ExprValue;
+ 
+ #define MAX_ASM_OPERANDS 30
+diff --git a/tccasm.c b/tccasm.c
+index ff37838..8c0b719 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -145,6 +145,7 @@ static void asm_expr_unary(TCCState *s1, ExprValue *pe)
+     int op, label;
+     uint64_t n;
+     const char *p;
++    pe->reloc = 0;
+ 
+     switch(tok) {
+     case TOK_PPNUM:
+@@ -239,8 +240,17 @@ static void asm_expr_unary(TCCState *s1, ExprValue *pe)
+             next();
+             if (tok == '@') {
+                 /* call foo@PLT: the relocation is the same */
++                const char *suffix;
+                 next();
+-                if (tok < TOK_IDENT || strcmp(get_tok_str(tok, NULL), "PLT"))
++                suffix = tok >= TOK_IDENT ? get_tok_str(tok, NULL) : "";
++#ifdef TCC_TARGET_I386
++                if (!strcmp(suffix, "GOTOFF"))
++                    pe->reloc = R_386_GOTOFF;
++                else if (!strcmp(suffix, "GOT"))
++                    pe->reloc = R_386_GOT32;
++                else
++#endif
++                if (strcmp(suffix, "PLT"))
+                     tcc_error("unsupported symbol suffix '@%s'", get_tok_str(tok, &tokc));
+                 next();
+             }
+@@ -339,8 +349,10 @@ static inline void asm_expr_sum(TCCState *s1, ExprValue *pe)
+                 goto cannot_relocate;
+             pe->v += e2.v;
+             if (pe->sym == NULL && e2.sym != NULL)
+-                pe->sym = e2.sym;
++                pe->sym = e2.sym, pe->reloc = e2.reloc;
+         } else {
++            if (e2.sym && (pe->reloc || e2.reloc))
++                goto cannot_relocate;
+             pe->v -= e2.v;
+             /* NOTE: we are less powerful than gas in that case
+                because we store only one symbol in the expression */
+diff --git a/tests/tests2/251_i386_asm_got.c b/tests/tests2/251_i386_asm_got.c
+new file mode 100644
+index 0000000..b0ff75a
+--- /dev/null
++++ b/tests/tests2/251_i386_asm_got.c
+@@ -0,0 +1,78 @@
++#ifdef READER
++/* the GOT relocations of the asm below, type, symbol and addend, as
++   GNU as makes them (R_386_GOT32X there for the mov) */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <elf.h>
++
++int main(int argc, char **argv)
++{
++    FILE *f = fopen(argv[1], "rb");
++    Elf32_Ehdr *eh;
++    Elf32_Shdr *sh;
++    Elf32_Sym *sym = 0;
++    char *buf, *shstr, *str = 0;
++    long size;
++    int i, j;
++
++    fseek(f, 0, SEEK_END), size = ftell(f), rewind(f);
++    buf = malloc(size), fread(buf, 1, size, f), fclose(f);
++    eh = (Elf32_Ehdr *)buf;
++    sh = (Elf32_Shdr *)(buf + eh->e_shoff);
++    shstr = buf + sh[eh->e_shstrndx].sh_offset;
++    for (i = 0; i < eh->e_shnum; i++)
++        if (sh[i].sh_type == SHT_SYMTAB) {
++            sym = (Elf32_Sym *)(buf + sh[i].sh_offset);
++            str = buf + sh[sh[i].sh_link].sh_offset;
++        }
++    for (i = 0; i < eh->e_shnum; i++) {
++        Elf32_Rel *r = (Elf32_Rel *)(buf + sh[i].sh_offset);
++        char *data = buf + sh[sh[i].sh_info].sh_offset;
++        if (sh[i].sh_type != SHT_REL)
++            continue;
++        for (j = 0; j < sh[i].sh_size / sizeof *r; j++) {
++            int t = ELF32_R_TYPE(r[j].r_info);
++            const char *name = t == R_386_GOTPC ? "GOTPC"
++                : t == R_386_GOTOFF ? "GOTOFF"
++                : t == R_386_GOT32 || t == R_386_GOT32X ? "GOT32" : NULL;
++            if (name)
++                printf("%s %s %s%+d\n", shstr + sh[sh[i].sh_info].sh_name, name,
++                       str + sym[ELF32_R_SYM(r[j].r_info)].st_name,
++                       *(int *)(data + r[j].r_offset));
++        }
++    }
++    return 0;
++}
++#else
++#include <stdio.h>
++
++int x[2] = { 1, 20 };
++int y = 300;
++int getx(void);
++extern int gotdata[3];
++
++__asm__(".text\n"
++        "getx:\n"
++        "  push %ebx\n"
++        "  call 1f\n"
++        "1: pop %ebx\n"
++        "  addl $_GLOBAL_OFFSET_TABLE_+(.-1b), %ebx\n"
++        "  movl x@GOTOFF(%ebx), %eax\n"
++        "  movl y@GOT(%ebx), %ecx\n"
++        "  addl (%ecx), %eax\n"
++        "  leal x@GOTOFF+4(%ebx), %ecx\n"
++        "  addl (%ecx), %eax\n"
++        "  movl $_GLOBAL_OFFSET_TABLE_, %ecx\n"
++        "  pop %ebx\n"
++        "  ret\n"
++        ".data\n"
++        "gotdata: .long x@GOTOFF, _GLOBAL_OFFSET_TABLE_, 4+x@GOTOFF\n"
++        ".text");
++
++int main(void)
++{
++    printf("%d\n", getx());
++    return 0;
++}
++#endif
+diff --git a/tests/tests2/251_i386_asm_got.expect b/tests/tests2/251_i386_asm_got.expect
+new file mode 100644
+index 0000000..eeda77a
+--- /dev/null
++++ b/tests/tests2/251_i386_asm_got.expect
+@@ -0,0 +1,9 @@
++.text GOTPC _GLOBAL_OFFSET_TABLE_+3
++.text GOTOFF x+0
++.text GOT32 y+0
++.text GOTOFF x+4
++.text GOTPC _GLOBAL_OFFSET_TABLE_+1
++.data GOTOFF x+0
++.data GOTPC _GLOBAL_OFFSET_TABLE_+0
++.data GOTOFF x+4
++321
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index c1035b5..d27cc13 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -17,7 +17,7 @@ ifeq (,$(filter i386,$(ARCH)))
+  SKIP += 183_i386_addend_wrap.test 185_i386_asm_regvar_pair.test
+  SKIP += 186_i386_regparm_stdcall.test 187_i386_regparm_ptr_call.test
+  SKIP += 229_i386_regparm.test 230_i386_mregparm.test 231_i386_mrtd.test 232_i386_asm.test 233_i386_code16.test 235_i386_code16gcc.test
+- SKIP += 250_i386_pic.test
++ SKIP += 250_i386_pic.test 251_i386_asm_got.test
+ endif
+ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 159_x86_64_asm.test # x86_64 asm
+@@ -185,6 +185,9 @@ GEN-ALWAYS =
+     $(TCC) -c $1 -o $*.o -MD -MF $*.d -Wp,-MT,obj/$*.o -MT $*.o && \
+     sed -n 1p $*.d && rm -f $*.d )
+ 
++251_i386_asm_got.test: T1 = ( \
++    $(TCC) -c $1 -o $*.o && $(TCC) -DREADER $1 -o $*-r.exe && \
++    ./$*-r.exe $*.o && $(TCC) $*.o -o $*.exe && ./$*.exe && rm -f $*.o $*-r.exe )
+ 250_i386_pic.test: T1 = ( \
+     $(TCC) -fPIC -c $1 -o $*.o && $(TCC) -DREADER $1 -o $*-r.exe && \
+     ./$*-r.exe $*.o && $(TCC) $*.o -o $*.exe && ./$*.exe && rm -f $*.o $*-r.exe )

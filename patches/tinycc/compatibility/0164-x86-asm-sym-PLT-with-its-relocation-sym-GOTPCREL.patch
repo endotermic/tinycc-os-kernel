@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 16:31:53 +0200
+Subject: [PATCH] x86-asm: sym@PLT with its relocation, sym@GOTPCREL
+
+As GNU as: "call sym@PLT" gives R_386_PLT32 on i386 too, and
+".long sym@PLT" a PC-relative PLT32 field (it was an absolute address).
+On x86_64 sym@GOTPCREL gives R_X86_64_GOTPCREL, as a %rip operand
+(GNU as uses the relaxable GOTPCRELX types there) and in data.
+---
+ i386-asm.c                               | 22 +++++-
+ tcc.h                                    |  2 +-
+ tccasm.c                                 |  8 ++
+ tests/tests2/254_asm_plt_gotpcrel.c      | 96 ++++++++++++++++++++++++
+ tests/tests2/254_asm_plt_gotpcrel.expect |  4 +
+ tests/tests2/Makefile                    |  5 +-
+ 6 files changed, 132 insertions(+), 5 deletions(-)
+ create mode 100644 tests/tests2/254_asm_plt_gotpcrel.c
+ create mode 100644 tests/tests2/254_asm_plt_gotpcrel.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 288e4ab..8db1d98 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -590,9 +590,15 @@ ST_FUNC void gen_expr32(ExprValue *pe)
+         /* If PC-relative, always set VT_SYM, even without symbol,
+ 	   so as to force a relocation to be emitted.  */
+ 	gen_addrpc32(VT_SYM, pe->sym, pe->v + (ind + 4));
+-#ifdef TCC_TARGET_I386
+-    else if (pe->reloc)
++    else if (pe->reloc) {
++        /* as GNU as, sym@PLT is PC-relative without "-." */
++#ifdef TCC_TARGET_X86_64
++        greloca(cur_text_section, pe->sym, ind, pe->reloc, pe->v), gen_le32(0);
++#else
+         greloc(cur_text_section, pe->sym, ind, pe->reloc), gen_le32(pe->v);
++#endif
++    }
++#ifdef TCC_TARGET_I386
+     else if (pe->sym && !strcmp(get_tok_str(pe->sym->v, NULL), "_GLOBAL_OFFSET_TABLE_")) {
+         /* as GNU as: relative to the start of the instruction */
+         greloc(cur_text_section, pe->sym, ind, R_386_GOTPC);
+@@ -630,7 +636,10 @@ static void gen_disp32(ExprValue *pe)
+                 CODE64 ? R_X86_64_PLT32 : R_X86_64_PC32, pe->v - 4);
+         gen_le32(0);
+ #else
+-        gen_addrpc32(VT_SYM, sym, pe->v);
++        if (pe->reloc == R_386_PLT32) /* call sym@PLT */
++            greloc(cur_text_section, sym, ind, R_386_PLT32), gen_le32(pe->v - 4);
++        else
++            gen_addrpc32(VT_SYM, sym, pe->v);
+ #endif
+ 
+     }
+@@ -753,6 +762,13 @@ static inline int asm_modrm(int reg, Operand *op)
+             gen_le32(pe->v);
+             return 0;
+         }
++#ifdef TCC_TARGET_X86_64
++        if (pe->reloc == R_X86_64_GOTPCREL) {
++            /* sym@GOTPCREL(%rip): the GOT entry */
++            greloca(cur_text_section, pe->sym, ind, pe->reloc, pe->v - 4);
++            gen_le32(0);
++        } else
++#endif
+         gen_addrpc32(VT_SYM, pe->sym, pe->v);
+         return ind;
+     } else if (op->ea16) {
+diff --git a/tcc.h b/tcc.h
+index 2215824..73d5e37 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -708,7 +708,7 @@ typedef struct ExprValue {
+     uint64_t v;
+     Sym *sym;
+     int pcrel;
+-    int reloc; /* sym@GOTOFF, sym@GOT: the relocation type */
++    int reloc; /* sym@GOTOFF, sym@GOT, sym@PLT...: the relocation type */
+ } ExprValue;
+ 
+ #define MAX_ASM_OPERANDS 30
+diff --git a/tccasm.c b/tccasm.c
+index 534c5fd..e1f845e 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -248,6 +248,14 @@ static void asm_expr_unary(TCCState *s1, ExprValue *pe)
+                     pe->reloc = R_386_GOTOFF;
+                 else if (!strcmp(suffix, "GOT"))
+                     pe->reloc = R_386_GOT32;
++                else if (!strcmp(suffix, "PLT"))
++                    pe->reloc = R_386_PLT32; /* .long sym@PLT */
++                else
++#elif defined TCC_TARGET_X86_64
++                if (!strcmp(suffix, "GOTPCREL"))
++                    pe->reloc = R_X86_64_GOTPCREL;
++                else if (!strcmp(suffix, "PLT"))
++                    pe->reloc = R_X86_64_PLT32;
+                 else
+ #endif
+                 if (strcmp(suffix, "PLT"))
+diff --git a/tests/tests2/254_asm_plt_gotpcrel.c b/tests/tests2/254_asm_plt_gotpcrel.c
+new file mode 100644
+index 0000000..42c399a
+--- /dev/null
++++ b/tests/tests2/254_asm_plt_gotpcrel.c
+@@ -0,0 +1,96 @@
++#ifdef READER
++/* sym@PLT in a jump and in data, as GNU as: relocation type, symbol
++   and addend (sym@GOTPCREL is checked by running pload() on x86_64) */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <elf.h>
++
++#ifdef __x86_64__
++typedef Elf64_Ehdr Ehdr; typedef Elf64_Shdr Shdr; typedef Elf64_Sym Sym;
++typedef Elf64_Rela Rel;
++# define R_SYM ELF64_R_SYM
++# define R_TYPE ELF64_R_TYPE
++# define ADDEND(r, p) ((int)(r)->r_addend)
++# define PLT R_X86_64_PLT32
++# define GOT R_X86_64_GOTPCREL
++#else
++typedef Elf32_Ehdr Ehdr; typedef Elf32_Shdr Shdr; typedef Elf32_Sym Sym;
++typedef Elf32_Rel Rel;
++# define R_SYM ELF32_R_SYM
++# define R_TYPE ELF32_R_TYPE
++# define ADDEND(r, p) (*(int *)(p))
++# define PLT R_386_PLT32
++# define GOT -1
++#endif
++
++int main(int argc, char **argv)
++{
++    FILE *f = fopen(argv[1], "rb");
++    Ehdr *eh;
++    Shdr *sh;
++    Sym *sym = 0;
++    char *buf, *shstr, *str = 0;
++    long size;
++    int i, j;
++
++    fseek(f, 0, SEEK_END), size = ftell(f), rewind(f);
++    buf = malloc(size), fread(buf, 1, size, f), fclose(f);
++    eh = (Ehdr *)buf;
++    sh = (Shdr *)(buf + eh->e_shoff);
++    shstr = buf + sh[eh->e_shstrndx].sh_offset;
++    for (i = 0; i < eh->e_shnum; i++)
++        if (sh[i].sh_type == SHT_SYMTAB) {
++            sym = (Sym *)(buf + sh[i].sh_offset);
++            str = buf + sh[sh[i].sh_link].sh_offset;
++        }
++    for (i = 0; i < eh->e_shnum; i++) {
++        Rel *r = (Rel *)(buf + sh[i].sh_offset);
++        char *data = buf + sh[sh[i].sh_info].sh_offset;
++        const char *name = shstr + sh[sh[i].sh_info].sh_name;
++        if ((sh[i].sh_type != SHT_REL && sh[i].sh_type != SHT_RELA)
++            || strcmp(name, ".text.p") && strcmp(name, ".data.p"))
++            continue;
++        for (j = 0; j < sh[i].sh_size / sizeof *r; j++) {
++            int t = R_TYPE(r[j].r_info);
++            printf("%s %s %s%+d\n", name,
++                   t == PLT ? "PLT" : t == GOT ? "GOTPCREL" : "other",
++                   str + sym[R_SYM(r[j].r_info)].st_name,
++                   ADDEND(&r[j], data + r[j].r_offset));
++        }
++    }
++    return 0;
++}
++#else
++#include <stdio.h>
++
++int pval = 42;
++int pfun(void) { return 7; }
++int pcall(void);
++int pload(void);
++
++__asm__(".pushsection .text.p,\"ax\"\n"
++        "pcall: jmp pfun@PLT\n"
++        ".popsection\n"
++        ".pushsection .data.p,\"aw\"\n"
++        ".long pfun@PLT, pfun@PLT+4\n"
++        ".popsection\n"
++#ifdef __x86_64__
++        ".pushsection .text.pg,\"ax\"\n"
++        "pload: movq pval@GOTPCREL(%rip), %rax\n"
++        "  movl (%rax), %eax\n"
++        "  ret\n"
++        ".popsection\n"
++#endif
++        );
++
++int main(void)
++{
++#ifdef __x86_64__
++    printf("%d %d\n", pcall(), pload());
++#else
++    printf("%d 42\n", pcall());
++#endif
++    return 0;
++}
++#endif
+diff --git a/tests/tests2/254_asm_plt_gotpcrel.expect b/tests/tests2/254_asm_plt_gotpcrel.expect
+new file mode 100644
+index 0000000..e7f6ed8
+--- /dev/null
++++ b/tests/tests2/254_asm_plt_gotpcrel.expect
+@@ -0,0 +1,4 @@
++.text.p PLT pfun-4
++.data.p PLT pfun+0
++.data.p PLT pfun+4
++7 42
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index b2d8b5c..3332f25 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -40,7 +40,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
+- SKIP += 234_asm_word_sym.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test # x86 asm
++ SKIP += 234_asm_word_sym.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test # x86 asm
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf
+  SKIP += 225_asm_flag_output.test # x86 asm
+@@ -185,6 +185,9 @@ GEN-ALWAYS =
+     $(TCC) -c $1 -o $*.o -MD -MF $*.d -Wp,-MT,obj/$*.o -MT $*.o && \
+     sed -n 1p $*.d && rm -f $*.d )
+ 
++254_asm_plt_gotpcrel.test: T1 = ( \
++    $(TCC) -c $1 -o $*.o && $(TCC) -DREADER $1 -o $*-r.exe && \
++    ./$*-r.exe $*.o && $(TCC) $*.o -o $*.exe && ./$*.exe && rm -f $*.o $*-r.exe )
+ 253_x86_64_asm_rip_imm.test: T1 = ( \
+     $(TCC) -c $1 -o $*.o && $(TCC) -DREADER -run $1 $*.o && \
+     $(TCC) $*.o -o $*.exe && ./$*.exe && rm -f $*.o )

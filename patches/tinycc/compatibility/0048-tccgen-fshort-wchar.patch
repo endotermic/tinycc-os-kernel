@@ -1,0 +1,189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 14:29:30 +0200
+Subject: [PATCH] tccgen: -fshort-wchar
+
+wchar_t is unsigned short: L"..." has 2-byte characters, L'x' is
+unsigned short and __WCHAR_TYPE__ follows, as with gcc.
+__SIZEOF_WCHAR_T__ is defined too.  Linux passes -fshort-wchar for
+every file, for the UCS-2 strings of UEFI; tcc ignored it.
+---
+ libtcc.c                            |  1 +
+ tcc.h                               |  1 +
+ tccgen.c                            | 20 ++++++++++++--------
+ tccpp.c                             |  5 +++++
+ tests/tests2/197_short_wchar.c      | 26 ++++++++++++++++++++++++++
+ tests/tests2/197_short_wchar.expect |  5 +++++
+ tests/tests2/Makefile               |  1 +
+ 7 files changed, 51 insertions(+), 8 deletions(-)
+ create mode 100644 tests/tests2/197_short_wchar.c
+ create mode 100644 tests/tests2/197_short_wchar.expect
+
+diff --git a/libtcc.c b/libtcc.c
+index 74c177c..d6fbb1d 100644
+--- a/libtcc.c
++++ b/libtcc.c
+@@ -1744,6 +1744,7 @@ static const FlagDef options_W[] = {
+ static const FlagDef options_f[] = {
+     { offsetof(TCCState, char_is_unsigned), 0, "unsigned-char" },
+     { offsetof(TCCState, char_is_unsigned), FD_INVERT, "signed-char" },
++    { offsetof(TCCState, short_wchar), 0, "short-wchar" },
+     { offsetof(TCCState, nocommon), FD_INVERT, "common" },
+     { offsetof(TCCState, leading_underscore), 0, "leading-underscore" },
+     { offsetof(TCCState, ms_extensions), 0, "ms-extensions" },
+diff --git a/tcc.h b/tcc.h
+index 9b10e40..62335c9 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -753,6 +753,7 @@ struct TCCState {
+ 
+     /* C language options */
+     unsigned char char_is_unsigned;
++    unsigned char short_wchar; /* -fshort-wchar */
+     unsigned char leading_underscore;
+     unsigned char ms_extensions; /* allow nested named struct w/o identifier behave like unnamed */
+     unsigned char dollars_in_identifiers;  /* allows '$' char in identifiers */
+diff --git a/tccgen.c b/tccgen.c
+index 26d692e..b552c98 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -5733,10 +5733,12 @@ ST_FUNC void unary(void)
+         next();
+         goto tok_next;
+     case TOK_LCHAR:
+-#ifdef TCC_TARGET_PE
+         t = VT_SHORT|VT_UNSIGNED;
+-        goto push_tokc;
++#ifndef TCC_TARGET_PE
++        if (!tcc_state->short_wchar)
++            t = VT_INT;
+ #endif
++        goto push_tokc;
+     case TOK_CINT:
+     case TOK_CCHAR: 
+ 	t = VT_INT;
+@@ -5789,7 +5791,7 @@ ST_FUNC void unary(void)
+ #ifdef TCC_TARGET_PE
+         t = VT_SHORT | VT_UNSIGNED;
+ #else
+-        t = VT_INT;
++        t = tcc_state->short_wchar ? VT_SHORT | VT_UNSIGNED : VT_INT;
+ #endif
+         goto str_init;
+     case TOK_STR:
+@@ -8155,7 +8157,7 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
+    size only evaluation is wanted (only for arrays). */
+ static void decl_initializer(init_params *p, CType *type, unsigned long c, int flags)
+ {
+-    int len, n, no_oblock, i;
++    int len, n, no_oblock, i, csize;
+     int size1, align1;
+     Sym *s, *f;
+     Sym indexsym;
+@@ -8204,22 +8206,24 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
+ #ifdef TCC_TARGET_PE
+              (t1->t & VT_BTYPE) == VT_SHORT && (t1->t & VT_UNSIGNED)
+ #else
+-             (t1->t & VT_BTYPE) == VT_INT
++             (t1->t & VT_BTYPE) == (tcc_state->short_wchar ? VT_SHORT : VT_INT)
+ #endif
+             ) || (tok == TOK_STR && (t1->t & VT_BTYPE) == VT_BYTE)) {
+ 	    len = 0;
+             cstr_reset(&initstr);
+-            if (size1 != (tok == TOK_STR ? 1 : sizeof(nwchar_t)))
++            /* the size of a character in initstr */
++            csize = tok == TOK_STR ? 1 : sizeof(nwchar_t);
++            if (size1 != csize && !(csize != 1 && tcc_state->short_wchar))
+               tcc_error("unhandled string literal merging");
+             while (tok == TOK_STR || tok == TOK_LSTR) {
+                 if (initstr.size)
+-                  initstr.size -= size1;
++                  initstr.size -= csize;
+                 if (tok == TOK_STR)
+                   len += tokc.str.size;
+                 else
+                   len += tokc.str.size / sizeof(nwchar_t);
+                 len--;
+-                if (tok == TOK_STR && size1 != 1) {
++                if (tok == TOK_STR && csize != 1) {
+                     /* a narrow string after a wide one */
+                     for (i = 0; i < tokc.str.size; i++) {
+                         nwchar_t ch = ((unsigned char *)tokc.str.data)[i];
+diff --git a/tccpp.c b/tccpp.c
+index be9c42b..4fbf8fe 100644
+--- a/tccpp.c
++++ b/tccpp.c
+@@ -3614,6 +3614,8 @@ static void tcc_predefs(TCCState *s1, CString *cs, int is_asm)
+       putdef(cs, "__leading_underscore");
+     cstr_printf(cs, "#define __SIZEOF_POINTER__ %d\n", PTR_SIZE);
+     cstr_printf(cs, "#define __SIZEOF_LONG__ %d\n", LONG_SIZE);
++    cstr_printf(cs, "#define __SIZEOF_WCHAR_T__ %d\n",
++                s1->short_wchar ? 2 : (int)sizeof(nwchar_t));
+     if (!is_asm) {
+       putdef(cs, "__STDC__");
+       cstr_printf(cs, "#define __STDC_HOSTED__ %d\n", s1->nostdlib ? 0 : 1);
+@@ -3626,6 +3628,9 @@ static void tcc_predefs(TCCState *s1, CString *cs, int is_asm)
+         "#include <tccdefs.h>\n" /* load at runtime */
+ #endif
+         , -1);
++      if (s1->short_wchar)
++        cstr_cat(cs, "#undef __WCHAR_TYPE__\n"
++                     "#define __WCHAR_TYPE__ unsigned short\n", -1);
+     }
+     cstr_printf(cs, "#define __BASE_FILE__ \"%s\"\n", file->filename);
+ }
+diff --git a/tests/tests2/197_short_wchar.c b/tests/tests2/197_short_wchar.c
+new file mode 100644
+index 0000000..88d127f
+--- /dev/null
++++ b/tests/tests2/197_short_wchar.c
+@@ -0,0 +1,26 @@
++/* -fshort-wchar: wchar_t is unsigned short */
++#include <stdio.h>
++
++typedef unsigned short u16;
++static const u16 a[] = L"Apple";
++static const u16 b[] = L"" "ab" L"c";
++
++static void dump(const u16 *p, int n)
++{
++    int i;
++    for (i = 0; i < n; i++)
++        printf(" %x", p[i]);
++    printf("\n");
++}
++
++int main(void)
++{
++    __WCHAR_TYPE__ w = -1;
++
++    dump(a, sizeof a / 2);
++    dump(b, sizeof b / 2);
++    dump(L"Hi", 3);
++    printf("%d %d %d %d\n", (int)sizeof L"xy", (int)sizeof L'x', L'x', L'\xffff' > 0);
++    printf("%d %d %d\n", __SIZEOF_WCHAR_T__, (int)sizeof w, w > 0);
++    return 0;
++}
+diff --git a/tests/tests2/197_short_wchar.expect b/tests/tests2/197_short_wchar.expect
+new file mode 100644
+index 0000000..f0e47ad
+--- /dev/null
++++ b/tests/tests2/197_short_wchar.expect
+@@ -0,0 +1,5 @@
++ 41 70 70 6c 65 0
++ 61 62 63 0
++ 48 69 0
++6 2 120 1
++2 2 1
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 6007deb..7bd9b99 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -147,6 +147,7 @@ GEN-ALWAYS =
+ 161_asm_hash_comment.test : FLAGS += $(basename $(subst 161,161+,$1)).S
+ 
+ # this test needs pthread
++197_short_wchar.test: FLAGS += -fshort-wchar
+ 106_versym.test: FLAGS += -pthread
+ 106_versym.test: NORUN = true
+ 

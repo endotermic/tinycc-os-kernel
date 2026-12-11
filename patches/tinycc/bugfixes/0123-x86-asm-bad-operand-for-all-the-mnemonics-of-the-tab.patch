@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 11:45:03 +0200
+Subject: [PATCH] x86-asm: "bad operand" for all the mnemonics of the table
+
+TOK_ASM_alllast was still subps, so a mnemonic after it with a bad
+operand (pshufb, pinsrd, ...) was an "unknown opcode".
+---
+ i386-asm.c                             |  2 +-
+ i386-asm.h                             |  2 +-
+ tests/tests2/240_x86_asm_errors.c      | 14 ++++++++++++++
+ tests/tests2/240_x86_asm_errors.expect |  5 +++++
+ tests/tests2/Makefile                  |  3 ++-
+ 5 files changed, 23 insertions(+), 3 deletions(-)
+ create mode 100644 tests/tests2/240_x86_asm_errors.c
+ create mode 100644 tests/tests2/240_x86_asm_errors.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index bdf1b36..616fd85 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -26,7 +26,7 @@
+ 
+ #define TOK_ASM_first TOK_ASM_clc
+ #define TOK_ASM_last TOK_ASM_emms
+-#define TOK_ASM_alllast TOK_ASM_subps
++#define TOK_ASM_alllast TOK_ASM_endbr64 /* the last entry of i386-asm.h */
+ 
+ #define OPC_B          0x01  /* only used with OPC_WL */
+ #define OPC_WL         0x02  /* accepts w, l or no suffix */
+diff --git a/i386-asm.h b/i386-asm.h
+index dbe7577..cd8deb5 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -769,7 +769,7 @@ ALT(DEF_ASM_OP2(movupd, 0x660f11, 0, OPC_MODRM, OPT_SSE, OPT_EA))
+     DEF_ASM_OP1(clwb, 0x660fae, 6, OPC_MODRM, OPT_EA)
+     DEF_ASM_OP2(invpcid, 0x6682, 0, OPC_MODRM | OPC_0F38, OPT_EA, OPT_REG64)
+ 
+-    /* Control-Flow Enforcement */
++    /* Control-Flow Enforcement; endbr64 must be last (TOK_ASM_alllast) */
+     DEF_ASM_OP0L(endbr32, 0xf30f1e, 7, OPC_MODRM | OPC_NO64)
+     DEF_ASM_OP0L(endbr64, 0xf30f1e, 7, OPC_MODRM)
+ #undef ALT
+diff --git a/tests/tests2/240_x86_asm_errors.c b/tests/tests2/240_x86_asm_errors.c
+new file mode 100644
+index 0000000..3a81051
+--- /dev/null
++++ b/tests/tests2/240_x86_asm_errors.c
+@@ -0,0 +1,14 @@
++/* x86 inline assembly errors, run with -dt */
++
++#if defined test_bad_operand
++void f(void)
++{
++    __asm__("pshufb %eax,%xmm1");
++}
++
++#elif defined test_unknown_opcode
++void f(void)
++{
++    __asm__("pshufbb %xmm0,%xmm1");
++}
++#endif
+diff --git a/tests/tests2/240_x86_asm_errors.expect b/tests/tests2/240_x86_asm_errors.expect
+new file mode 100644
+index 0000000..078d81a
+--- /dev/null
++++ b/tests/tests2/240_x86_asm_errors.expect
+@@ -0,0 +1,5 @@
++[test_bad_operand]
++240_x86_asm_errors.c:5: error: bad operand with opcode 'pshufb'
++
++[test_unknown_opcode]
++240_x86_asm_errors.c:11: error: unknown opcode 'pshufbb'
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index a0a2bd7..a164b07 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -38,7 +38,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
+- SKIP += 234_asm_word_sym.test 237_x86_code_modes.test 238_x86_sse.test # x86 asm
++ SKIP += 234_asm_word_sym.test 237_x86_code_modes.test 238_x86_sse.test 240_x86_asm_errors.test # x86 asm
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf
+  SKIP += 225_asm_flag_output.test # x86 asm
+@@ -138,6 +138,7 @@ endif
+ 60_errors_and_warnings.test : FLAGS += -dt
+ 96_nodata_wanted.test : FLAGS += -dt
+ 139_arm64_errors.test : FLAGS += -dt
++240_x86_asm_errors.test : FLAGS += -dt
+ 158_const_member_assignment.test : FLAGS += -dt
+ 156_typeof_unqual.test : FLAGS += -Wall -Werror
+ 156_typeof_unqual.test : GEN = $(GEN-TCC)

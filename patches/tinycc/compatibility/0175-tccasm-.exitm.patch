@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 17:38:27 +0200
+Subject: [PATCH] tccasm: .exitm
+
+As GNU as: the rest of the expansion is skipped, and the conditionals
+it opened are closed.
+---
+ tccasm.c                                 | 19 ++++++++++++++++++-
+ tcctok.h                                 |  1 +
+ tests/tests2/258_asm_macros.c            |  5 ++++-
+ tests/tests2/258_asm_macros.expect       |  1 +
+ tests/tests2/259_asm_macro_errors.c      |  3 +++
+ tests/tests2/259_asm_macro_errors.expect |  8 ++++++--
+ 6 files changed, 33 insertions(+), 4 deletions(-)
+
+diff --git a/tccasm.c b/tccasm.c
+index 48b1698..577c243 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -705,6 +705,8 @@ typedef struct AsmMacro {
+ 
+ static AsmMacro *asm_macros;
+ static int asm_macro_count, asm_macro_level;
++/* asm_if_depth where the current expansion began */
++static int asm_macro_if_depth;
+ 
+ static AsmMacro **asm_macro_find(int name)
+ {
+@@ -924,8 +926,9 @@ static void asm_subst(CString *out, const char *p,
+ static void asm_expand(TCCState *s1, CString *cs, int global)
+ {
+     const int *saved_macro_ptr = macro_ptr;
+-    int saved_tok = tok;
++    int saved_tok = tok, saved_if_depth = asm_macro_if_depth;
+ 
++    asm_macro_if_depth = asm_if_depth;
+     if (++asm_macro_level > 100)
+         tcc_error("macros nested too deeply");
+     tcc_open_bf(s1, ":macro:", cs->size);
+@@ -935,6 +938,7 @@ static void asm_expand(TCCState *s1, CString *cs, int global)
+     tcc_close();
+     macro_ptr = saved_macro_ptr;
+     tok = saved_tok;
++    asm_macro_if_depth = saved_if_depth;
+     asm_macro_level--;
+ }
+ 
+@@ -1388,6 +1392,17 @@ static void asm_parse_directive(TCCState *s1, int global)
+             next();
+             break;
+         }
++    case TOK_ASMDIR_exitm:
++        if (!asm_macro_level) {
++            tcc_warning(".exitm outside a macro ignored");
++            next();
++            break;
++        }
++        /* the end of the expansion, and of its conditionals */
++        asm_if_depth = asm_macro_if_depth;
++        while (tok != TOK_EOF)
++            next();
++        break;
+     case TOK_ASMDIR_err:
+         tcc_error(".err encountered");
+     case TOK_ASMDIR_error:
+@@ -1858,6 +1873,8 @@ static int tcc_assemble_internal(TCCState *s1, int do_preprocess, int global)
+             }
+         }
+         /* end of line */
++        if (tok == TOK_EOF) /* .exitm */
++            break;
+         if (tok != ';' && tok != TOK_LINEFEED)
+             expect("end of line");
+         parse_flags &= ~PARSE_FLAG_LINEFEED; /* XXX: suppress that hack */
+diff --git a/tcctok.h b/tcctok.h
+index 729725a..6e696cc 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -464,6 +464,7 @@
+  DEF_ASMDIR(macro)
+  DEF_ASMDIR(endm)
+  DEF_ASMDIR(purgem)
++ DEF_ASMDIR(exitm)
+  DEF_ASMDIR(org)
+  DEF_ASMDIR(quad)
+  DEF_ASMDIR(octa)
+diff --git a/tests/tests2/258_asm_macros.c b/tests/tests2/258_asm_macros.c
+index 9e6fab8..dda106c 100644
+--- a/tests/tests2/258_asm_macros.c
++++ b/tests/tests2/258_asm_macros.c
+@@ -47,7 +47,10 @@
+                 "m_dflt ,5\nm_dflt 6\nm_dflt b=7\nm_dflt") \
+     I(mreq, ".macro m_req a:req, b=2\n.byte \\a, \\b\n.endm\nm_req 1\nm_req 3, 4") \
+     I(mvararg, ".macro m_va a, r:vararg\n.ascii \"<\\r>\"\n.endm\n" \
+-               "m_va 1, 2 3,  4\nm_va 1\nm_va 1 x y , 5")
++               "m_va 1, 2 3,  4\nm_va 1\nm_va 1 x y , 5") \
++    I(mexit, ".macro m_exit a\n.byte 1\n.if \\a\n.if 1\n.exitm\n.endif\n.endif\n.byte 2\n.endm\n" \
++             ".macro m_exit2\nm_exit 1\n.byte 3\n.exitm\n.endm\n" \
++             "m_exit 0\nm_exit 1\n.if 1\nm_exit2\n.endif\n.byte 4")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ ITEMS
+diff --git a/tests/tests2/258_asm_macros.expect b/tests/tests2/258_asm_macros.expect
+index b5d171c..9d2c356 100644
+--- a/tests/tests2/258_asm_macros.expect
++++ b/tests/tests2/258_asm_macros.expect
+@@ -21,3 +21,4 @@ msemi: 01 02 03
+ mdefault: 01 05 07 06 02 07 01 07 07 01 02 07
+ mreq: 01 02 03 04
+ mvararg: 3c 32 20 33 2c 34 3e 3c 3e 3c 78 20 79 2c 35 3e
++mexit: 01 02 01 01 03 04
+diff --git a/tests/tests2/259_asm_macro_errors.c b/tests/tests2/259_asm_macro_errors.c
+index 93ccc78..685cfba 100644
+--- a/tests/tests2/259_asm_macro_errors.c
++++ b/tests/tests2/259_asm_macro_errors.c
+@@ -57,6 +57,9 @@ __asm__(".macro m a:foo\n.endm");
+ #elif defined test_vararg_not_last
+ __asm__(".macro m r:vararg, b\n.endm");
+ 
++#elif defined test_exitm_outside
++__asm__(".exitm\n.error \"done\"");
++
+ #elif defined test_purgem_undefined
+ __asm__(".purgem m\n.error \"done\"");
+ 
+diff --git a/tests/tests2/259_asm_macro_errors.expect b/tests/tests2/259_asm_macro_errors.expect
+index f75d356..d5cb457 100644
+--- a/tests/tests2/259_asm_macro_errors.expect
++++ b/tests/tests2/259_asm_macro_errors.expect
+@@ -58,6 +58,10 @@ printed
+ [test_vararg_not_last]
+ 259_asm_macro_errors.c:57: error: bad parameter list for macro 'm'
+ 
+-[test_purgem_undefined]
+-259_asm_macro_errors.c:61: warning: macro 'm' is not defined
++[test_exitm_outside]
++259_asm_macro_errors.c:61: warning: .exitm outside a macro ignored
+ 259_asm_macro_errors.c:61: error: done
++
++[test_purgem_undefined]
++259_asm_macro_errors.c:64: warning: macro 'm' is not defined
++259_asm_macro_errors.c:64: error: done

@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 14:59:16 +0200
+Subject: [PATCH] tccgen: a cast to a union type
+
+GNU C: "(union u)x" with a member of the type of x gives a union
+object with that member set.  It was "cannot convert".
+---
+ tccgen.c                              | 35 ++++++++++++++++++++++++++-
+ tests/tests2/205_cast_to_union.c      | 25 +++++++++++++++++++
+ tests/tests2/205_cast_to_union.expect |  4 +++
+ 3 files changed, 63 insertions(+), 1 deletion(-)
+ create mode 100644 tests/tests2/205_cast_to_union.c
+ create mode 100644 tests/tests2/205_cast_to_union.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index afaf06c..a3fe0d4 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -3663,6 +3663,36 @@ static int has_const_member(CType *type)
+     return 0;
+ }
+ 
++/* GNU C: a cast to a union type with a member of the type of the
++   value gives a union object with that member set */
++static void gen_cast_to_union(CType *type)
++{
++    Sym *f;
++    int size, align;
++    CType st = vtop->type;
++
++    if (type->ref->c < 0)
++        tcc_error("cast to incomplete union type");
++    st.t &= ~(VT_ARRAY | VT_VLA);
++    if ((st.t & VT_BTYPE) == VT_FUNC)
++        mk_pointer(&st);
++    for (f = type->ref->next; f; f = f->next)
++        if (!(f->type.t & VT_BITFIELD)
++            && is_compatible_unqualified_types(&f->type, &st))
++            break;
++    if (!f)
++        cast_error(&vtop->type, type);
++    if (!local_scope)
++        tcc_error("cast to union type outside of a function");
++    size = type_size(type, &align);
++    loc = (loc - size) & -align;
++    vset(&f->type, VT_LOCAL | VT_LVAL, loc + f->c);
++    vswap();
++    vstore();
++    vpop();
++    vset(type, VT_LOCAL | VT_LVAL, loc);
++}
++
+ /* verify type compatibility to store vtop in 'dt' type */
+ static void verify_assign_cast(CType *dt)
+ {
+@@ -5838,7 +5868,10 @@ ST_FUNC void unary(void)
+                 return;
+             } else {
+                 unary();
+-                gen_cast(&type);
++                if (IS_UNION(type.t) && (vtop->type.t & VT_BTYPE) != VT_STRUCT)
++                    gen_cast_to_union(&type);
++                else
++                    gen_cast(&type);
+             }
+         } else if (tok == '{') {
+ 	    int saved_nocode_wanted = nocode_wanted;
+diff --git a/tests/tests2/205_cast_to_union.c b/tests/tests2/205_cast_to_union.c
+new file mode 100644
+index 0000000..5ab32af
+--- /dev/null
++++ b/tests/tests2/205_cast_to_union.c
+@@ -0,0 +1,25 @@
++/* GNU C: a cast to a union type */
++#include <stdio.h>
++
++union u { int i; double d; char *s; };
++
++static void show(union u x, int which)
++{
++    if (which == 0)
++        printf("i %d\n", x.i);
++    else if (which == 1)
++        printf("d %g\n", x.d);
++    else
++        printf("s %s\n", x.s);
++}
++
++int main(void)
++{
++    char buf[] = "array";
++    int n = 42;
++    show((union u)n, 0);
++    show((union u)2.5, 1);
++    show((union u)buf, 2);
++    printf("%d\n", ((union u)(n + 1)).i);
++    return 0;
++}
+diff --git a/tests/tests2/205_cast_to_union.expect b/tests/tests2/205_cast_to_union.expect
+new file mode 100644
+index 0000000..049537b
+--- /dev/null
++++ b/tests/tests2/205_cast_to_union.expect
+@@ -0,0 +1,4 @@
++i 42
++d 2.5
++s array
++43

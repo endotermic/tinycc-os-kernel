@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 12:49:18 +0200
+Subject: [PATCH] i386-asm: allow a register variable as several operands of
+ one asm
+
+"register long r asm("r11")" given as "+r"(r) and as an input "r"(r)
+failed with "asm regvar requests register that's taken already".
+Accept the register when it was taken by an operand of the same
+variable.
+---
+ i386-asm.c                               | 11 +++++++++--
+ tests/tests2/170_asm_regvar_twice.c      | 25 ++++++++++++++++++++++++
+ tests/tests2/170_asm_regvar_twice.expect |  1 +
+ tests/tests2/Makefile                    |  1 +
+ 4 files changed, 36 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/170_asm_regvar_twice.c
+ create mode 100644 tests/tests2/170_asm_regvar_twice.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 54df8fa..86aceb1 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1349,9 +1349,16 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
+             reg_mask = REG_IN_MASK;
+         }
+ 	if (op->reg >= 0) {
+-	    if (is_reg_allocated(op->reg))
+-	        tcc_error("asm regvar requests register that's taken already");
+ 	    reg = op->reg;
++	    if (is_reg_allocated(reg)) {
++	        /* the same register variable may be several operands */
++	        for (k = 0; k < i; k++)
++	            if (operands[sorted_op[k]].vt->sym == op->vt->sym)
++	                break;
++	        if (k == i)
++	            tcc_error("asm regvar requests register that's taken already");
++	        goto reg_found;
++	    }
+ 	}
+     try_next:
+         c = *str++;
+diff --git a/tests/tests2/170_asm_regvar_twice.c b/tests/tests2/170_asm_regvar_twice.c
+new file mode 100644
+index 0000000..529d730
+--- /dev/null
++++ b/tests/tests2/170_asm_regvar_twice.c
+@@ -0,0 +1,25 @@
++/* a register variable given as several operands of one asm */
++
++#include <stdio.h>
++
++#ifdef __x86_64__
++# define R1 "r11"
++# define R2 "rdx"
++#else
++# define R1 "ecx"
++# define R2 "edx"
++#endif
++
++int main(void)
++{
++    register long r asm(R1) = 5;
++    register long s asm(R2) = 1;
++    long a, b;
++
++    __asm__("add %[r], %0" : "+r"(r) : [r] "r"(r));
++    a = r;
++    __asm__("add %1, %0\n\tadd %2, %0" : "+r"(r) : "r"(s), "r"(s));
++    b = r;
++    printf("%ld %ld\n", a, b);
++    return 0;
++}
+diff --git a/tests/tests2/170_asm_regvar_twice.expect b/tests/tests2/170_asm_regvar_twice.expect
+new file mode 100644
+index 0000000..90a08bd
+--- /dev/null
++++ b/tests/tests2/170_asm_regvar_twice.expect
+@@ -0,0 +1 @@
++10 12
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 2841658..5104893 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -23,6 +23,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 85_asm-outside-function.test # x86 asm
+  SKIP += 127_asm_goto.test    # hardcodes x86 asm
+  SKIP += 161_asm_hash_comment.test # x86 asm
++ SKIP += 170_asm_regvar_twice.test # x86 asm
+ endif
+ ifeq ($(CONFIG_backtrace),no)
+  SKIP += 113_btdll.test

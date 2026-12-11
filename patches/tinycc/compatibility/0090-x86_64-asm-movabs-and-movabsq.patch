@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 17:10:43 +0200
+Subject: [PATCH] x86_64-asm: movabs and movabsq
+
+As in GNU as, always the 10-byte form with a 64-bit immediate (REX.W
+B8+r), also for a small value.
+---
+ i386-asm.c                         | 6 ++++++
+ tests/tests2/159_x86_64_asm.c      | 5 ++++-
+ tests/tests2/159_x86_64_asm.expect | 3 +++
+ x86_64-asm.h                       | 2 ++
+ 4 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index ef471e9..a7bf95a 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -768,6 +768,12 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+             break;
+         next();
+     }
++#ifdef TCC_TARGET_X86_64
++    /* movabs: the 64-bit immediate form, whatever the value */
++    if ((opcode == TOK_ASM_movabs || opcode == TOK_ASM_movabsq)
++        && nb_ops == 2 && (ops[0].type & (OP_IM8 | OP_IM8S | OP_IM16 | OP_IM32 | OP_IM64)))
++        ops[0].type = OP_IM64;
++#endif
+ 
+     s = 0; /* avoid warning */
+ 
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 9a2f922..82e714e 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -74,7 +74,10 @@
+     I(wrgsbase2, "wrgsbase %rdx") \
+     I(lretq1, "lretq") \
+     I(lretq2, "lretq $8") \
+-    I(sysretl, "sysretl")
++    I(sysretl, "sysretl") \
++    I(movabs1, "movabs $-1,%rcx") \
++    I(movabs2, "movabsq $5,%rax") \
++    I(movabs3, "movabs $0x123456789,%r9")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 68a07ae..f279012 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -64,3 +64,6 @@ wrgsbase %rdx: f3 48 0f ae da
+ lretq: 48 cb
+ lretq $8: 48 ca 08 00
+ sysretl: 0f 07
++movabs $-1,%rcx: 48 b9 ff ff ff ff ff ff ff ff
++movabsq $5,%rax: 48 b8 05 00 00 00 00 00 00 00
++movabs $0x123456789,%r9: 49 b9 89 67 45 23 01 00 00 00
+diff --git a/x86_64-asm.h b/x86_64-asm.h
+index 4a976d7..972818b 100644
+--- a/x86_64-asm.h
++++ b/x86_64-asm.h
+@@ -140,6 +140,8 @@ ALT(DEF_ASM_OP2(movb, 0x8a, 0, OPC_MODRM | OPC_BWLX, OPT_EA | OPT_REG, OPT_REG))
+ ALT(DEF_ASM_OP2(movb, 0xb0, 0, OPC_REG | OPC_BWLX, OPT_IM, OPT_REG))
+ ALT(DEF_ASM_OP2(mov,  0xb8, 0, OPC_REG, OPT_IM64, OPT_REG64))
+ ALT(DEF_ASM_OP2(movq, 0xb8, 0, OPC_REG, OPT_IM64, OPT_REG64))
++    DEF_ASM_OP2(movabs, 0xb8, 0, OPC_REG, OPT_IM64, OPT_REG64)
++    DEF_ASM_OP2(movabsq, 0xb8, 0, OPC_REG, OPT_IM64, OPT_REG64)
+ ALT(DEF_ASM_OP2(movb, 0xc6, 0, OPC_MODRM | OPC_BWLX, OPT_IM, OPT_REG | OPT_EA))
+ 
+ ALT(DEF_ASM_OP2(movw, 0x8c, 0, OPC_MODRM | OPC_WLX, OPT_SEG, OPT_EA | OPT_REG))

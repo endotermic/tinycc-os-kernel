@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 17:08:22 +0200
+Subject: [PATCH] x86_64-asm: rdrand, rdseed and rdpid
+
+0F C7 /6 and /7 on a 16, 32 or 64-bit register, and F3 0F C7 /7.
+---
+ tests/tests2/159_x86_64_asm.c      | 10 +++++++++-
+ tests/tests2/159_x86_64_asm.expect |  8 ++++++++
+ x86_64-asm.h                       |  7 +++++++
+ 3 files changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index a36a582..edfb1ca 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -41,7 +41,15 @@
+     I(xsetbv, "xsetbv") \
+     I(rdtscp, "rdtscp") \
+     I(monitorx, "monitorx") \
+-    I(mwaitx, "mwaitx")
++    I(mwaitx, "mwaitx") \
++    I(rdrand1, "rdrand %eax") \
++    I(rdrand2, "rdrand %r9w") \
++    I(rdrand3, "rdrand %r12") \
++    I(rdseed1, "rdseed %ecx") \
++    I(rdseed2, "rdseed %ax") \
++    I(rdseed3, "rdseed %rdx") \
++    I(rdpid1, "rdpid %rax") \
++    I(rdpid2, "rdpid %r13")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 14205a3..38c9273 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -31,3 +31,11 @@ xsetbv: 0f 01 d1
+ rdtscp: 0f 01 f9
+ monitorx: 0f 01 fa
+ mwaitx: 0f 01 fb
++rdrand %eax: 0f c7 f0
++rdrand %r9w: 66 41 0f c7 f1
++rdrand %r12: 49 0f c7 f4
++rdseed %ecx: 0f c7 f9
++rdseed %ax: 66 0f c7 f8
++rdseed %rdx: 48 0f c7 fa
++rdpid %rax: f3 0f c7 f8
++rdpid %r13: f3 41 0f c7 fd
+diff --git a/x86_64-asm.h b/x86_64-asm.h
+index bda1da2..4844b68 100644
+--- a/x86_64-asm.h
++++ b/x86_64-asm.h
+@@ -55,6 +55,13 @@
+     DEF_ASM_OP0L(rdtscp, 0xf9, 0, OPC_0F01)
+     DEF_ASM_OP0L(monitorx, 0xfa, 0, OPC_0F01)
+     DEF_ASM_OP0L(mwaitx, 0xfb, 0, OPC_0F01)
++    DEF_ASM_OP1(rdrand, 0x0fc7, 6, OPC_MODRM, OPT_REG32)
++ALT(DEF_ASM_OP1(rdrand, 0x660fc7, 6, OPC_MODRM, OPT_REG16))
++ALT(DEF_ASM_OP1(rdrand, 0x0fc7, 6, OPC_MODRM | OPC_48, OPT_REG64))
++    DEF_ASM_OP1(rdseed, 0x0fc7, 7, OPC_MODRM, OPT_REG32)
++ALT(DEF_ASM_OP1(rdseed, 0x660fc7, 7, OPC_MODRM, OPT_REG16))
++ALT(DEF_ASM_OP1(rdseed, 0x0fc7, 7, OPC_MODRM | OPC_48, OPT_REG64))
++    DEF_ASM_OP1(rdpid, 0xf30fc7, 7, OPC_MODRM, OPT_REG64)
+ 
+      /* strings */
+ ALT(DEF_ASM_OP0L(cmpsb, 0xa6, 0, OPC_BWLX))

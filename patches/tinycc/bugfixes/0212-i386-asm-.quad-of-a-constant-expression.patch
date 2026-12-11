@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 21:35:50 +0200
+Subject: [PATCH] i386 asm: .quad of a constant expression
+
+In a 32-bit object .quad took a single number only:
+
+        .quad (0x100 << 32) | 0xffff         "64 bit constant"
+
+GNU as takes any constant expression there (a symbol cannot have a
+64-bit relocation).  The Linux kernel's boot header.S and reboot.S
+have such .quad lines.
+---
+ tccasm.c                              | 14 +++++---------
+ tests/tests2/281_i386_asm_quad.c      | 19 +++++++++++++++++++
+ tests/tests2/281_i386_asm_quad.expect |  4 ++++
+ tests/tests2/Makefile                 |  6 +++---
+ 4 files changed, 31 insertions(+), 12 deletions(-)
+ create mode 100644 tests/tests2/281_i386_asm_quad.c
+ create mode 100644 tests/tests2/281_i386_asm_quad.expect
+
+diff --git a/tccasm.c b/tccasm.c
+index df9f5fc..e5d9b90 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -2061,18 +2061,14 @@ static void asm_parse_directive1(TCCState *s1, int global)
+         if (tok == TOK_LINEFEED || tok == ';' || tok == TOK_EOF)
+             break; /* no operands: nothing, as below */
+         for(;;) {
++            ExprValue e;
+             uint64_t vl;
+-            const char *p;
+ 
+-            p = tokc.str.data;
+-            if (tok != TOK_PPNUM) {
+-            error_constant:
++            /* a constant expression: no 64-bit relocation here */
++            asm_expr(s1, &e);
++            if (e.sym)
+                 tcc_error("64 bit constant");
+-            }
+-            vl = strtoll(p, (char **)&p, 0);
+-            if (*p != '\0')
+-                goto error_constant;
+-            next();
++            vl = e.v;
+             if (sec->sh_type != SHT_NOBITS) {
+                 /* XXX: endianness */
+                 gen_le32(vl);
+diff --git a/tests/tests2/281_i386_asm_quad.c b/tests/tests2/281_i386_asm_quad.c
+new file mode 100644
+index 0000000..e74c030
+--- /dev/null
++++ b/tests/tests2/281_i386_asm_quad.c
+@@ -0,0 +1,19 @@
++/* .quad in a 32-bit object: constant expressions, as GNU as */
++#include <stdio.h>
++
++extern unsigned char q281[], q281_end[];
++__asm__(".pushsection .data.q281,\"aw\",@progbits\n"
++        "q281: .quad 1f - 0f\n"
++        "0: .quad -1\n"
++        "1: .quad 0x123456789abcdef0, (1 << 40) | 5\n"
++        ".quad (((0x100 & 0xff000000) << (56 - 24)) | 0xffff)\n"
++        ".quad 18446744073709551615, -5 * 3, ~0\n"
++        "q281_end: .popsection");
++
++int main(void)
++{
++    unsigned char *p;
++    for (p = q281; p < q281_end; p++)
++        printf("%02x%s", *p, (p - q281) % 16 == 15 ? "\n" : " ");
++    return 0;
++}
+diff --git a/tests/tests2/281_i386_asm_quad.expect b/tests/tests2/281_i386_asm_quad.expect
+new file mode 100644
+index 0000000..4e18190
+--- /dev/null
++++ b/tests/tests2/281_i386_asm_quad.expect
+@@ -0,0 +1,4 @@
++08 00 00 00 00 00 00 00 ff ff ff ff ff ff ff ff
++f0 de bc 9a 78 56 34 12 05 00 00 00 00 01 00 00
++ff ff 00 00 00 00 00 00 ff ff ff ff ff ff ff ff
++f1 ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index c84b601..2c9548c 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -17,7 +17,7 @@ ifeq (,$(filter i386,$(ARCH)))
+  SKIP += 183_i386_addend_wrap.test 185_i386_asm_regvar_pair.test
+  SKIP += 186_i386_regparm_stdcall.test 187_i386_regparm_ptr_call.test
+  SKIP += 229_i386_regparm.test 230_i386_mregparm.test 231_i386_mrtd.test 232_i386_asm.test 233_i386_code16.test 235_i386_code16gcc.test
+- SKIP += 250_i386_pic.test 251_i386_asm_got.test 270_i386_asm_nops.test
++ SKIP += 250_i386_pic.test 251_i386_asm_got.test 270_i386_asm_nops.test 281_i386_asm_quad.test
+ endif
+ ifneq (,$(filter i386,$(ARCH)))
+  SKIP += 268_func_conv_ignored.test # other targets
+@@ -90,7 +90,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 212_builtin_trap.test # fork
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+  SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
+- SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 278_x86_64_quad_pcrel.test 279_asm_set_alias.test # ELF sections
++ SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 278_x86_64_quad_pcrel.test 279_asm_set_alias.test 281_i386_asm_quad.test # ELF sections
+  SKIP += 257_int128.test # no __int128
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+@@ -106,7 +106,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 266_x86_64_reloc32.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
+- SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 278_x86_64_quad_pcrel.test 279_asm_set_alias.test # ELF sections
++ SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 278_x86_64_quad_pcrel.test 279_asm_set_alias.test 281_i386_asm_quad.test # ELF sections
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+ endif
+ ifeq ($(CONFIG_pie),yes)

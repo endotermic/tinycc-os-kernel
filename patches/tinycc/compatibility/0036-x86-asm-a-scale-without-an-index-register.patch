@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 14:03:40 +0200
+Subject: [PATCH] x86-asm: a scale without an index register
+
+    mov 4(%rax, 1), %rbx
+
+was "register expected".  GNU as accepts the scale without an index
+register and ignores it, with a warning when it is not 1.
+---
+ i386-asm.c                         | 17 +++++++++++------
+ tests/tests2/159_x86_64_asm.c      |  4 +++-
+ tests/tests2/159_x86_64_asm.expect |  2 ++
+ 3 files changed, 16 insertions(+), 7 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 83530e1..ffc4564 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -479,12 +479,17 @@ static void parse_operand(TCCState *s1, Operand *op)
+             }
+             if (tok == ',') {
+                 next();
+-                if (tok != ',') {
+-                    op->reg2 = asm_parse_reg(&type);
+-                }
+-                if (tok == ',') {
+-                    next();
+-                    op->shift = get_reg_shift(s1);
++                if (tok != ',' && tok != '%') {
++                    /* (%base, scale): no index, the scale is ignored */
++                    if (get_reg_shift(s1))
++                        tcc_warning("scale factor without an index register");
++                } else {
++                    if (tok != ',')
++                        op->reg2 = asm_parse_reg(&type);
++                    if (tok == ',') {
++                        next();
++                        op->shift = get_reg_shift(s1);
++                    }
+                 }
+             }
+ 	    if (type & OP_REG32)
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index f45a3a0..a920f49 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -23,7 +23,9 @@
+     I(lar, "lar %ax,%rdx") \
+     I(lsl, "lsl (%r11),%rdx") \
+     I(seg1, "mov %gs,%rax") \
+-    I(seg2, "mov %r9,%fs")
++    I(seg2, "mov %r9,%fs") \
++    I(scale1, "mov 4(%rax, 1), %rbx") \
++    I(scale2, "mov (%rbp, 1), %ecx")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 8d22adb..f7155fc 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -13,3 +13,5 @@ lar %ax,%rdx: 0f 02 d0
+ lsl (%r11),%rdx: 41 0f 03 13
+ mov %gs,%rax: 8c e8
+ mov %r9,%fs: 41 8e e1
++mov 4(%rax, 1), %rbx: 48 8b 58 04
++mov (%rbp, 1), %ecx: 8b 4d 00

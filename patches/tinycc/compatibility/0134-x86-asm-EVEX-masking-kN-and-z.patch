@@ -1,0 +1,447 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 13:03:27 +0200
+Subject: [PATCH] x86-asm: EVEX masking, {%kN} and {z}
+
+A mask register after the destination, and zeroing.  The forms GNU as
+refuses to mask (vmovd, vpinsrb, vpextrb, vaesenc, ...) have the scales
+OPC_EN1U ... OPC_EN8U and OPC_ENVU.
+---
+ i386-asm.c                             | 50 +++++++++++++++----
+ i386-asm.h                             | 68 +++++++++++++-------------
+ tests/tests2/239_x86_vex.c             | 30 +++++++++++-
+ tests/tests2/239_x86_vex.expect        | 26 ++++++++++
+ tests/tests2/240_x86_asm_errors.c      | 36 ++++++++++++++
+ tests/tests2/240_x86_asm_errors.expect | 18 +++++++
+ 6 files changed, 183 insertions(+), 45 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 1d7d1e4..9a3be6f 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -69,7 +69,8 @@
+                                tried for zmm, a register above 15, or
+                                when no other form fits */
+ /* the EVEX form, by the scale N of its 8-bit displacement (disp8*N):
+-   N bytes, or the vector length divided by 1, 2, 4 or 8 */
++   N bytes, or the vector length divided by 1, 2, 4 or 8; U: without
++   masking */
+ #define OPC_EN_SHIFT 26
+ #define OPC_EN_MASK (15 << OPC_EN_SHIFT)
+ #define OPC_EN1     (1 << OPC_EN_SHIFT)
+@@ -81,6 +82,11 @@
+ #define OPC_ENV2    (7 << OPC_EN_SHIFT)
+ #define OPC_ENV4    (8 << OPC_EN_SHIFT)
+ #define OPC_ENV8    (9 << OPC_EN_SHIFT)
++#define OPC_EN1U   (10 << OPC_EN_SHIFT)
++#define OPC_EN2U   (11 << OPC_EN_SHIFT)
++#define OPC_EN4U   (12 << OPC_EN_SHIFT)
++#define OPC_EN8U   (13 << OPC_EN_SHIFT)
++#define OPC_ENVU   (14 << OPC_EN_SHIFT)
+ #define OPC_EVEXW1 0x40000000 /* EVEX.W = 1 */
+ #define OPC_VEXL1  0x80000000 /* VEX.L = 1 without ymm operands (kandw) */
+ 
+@@ -892,6 +898,8 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+        vvvv operand, the ymm and the zmm operands (zmm ones are ymm too),
+        VEX.L, the EVEX prefix */
+     int vex, vi, vreg, vy, vz, ymm, zmm, l, evex;
++    /* EVEX masking of the destination: {%k1}, {z} */
++    int mask, zero;
+ 
+     maybe_print_stats();
+     disp8_n = 1;
+@@ -920,6 +928,7 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+     nb_ops = 0;
+     seg_prefix = 0;
+     alltypes = 0;
++    mask = zero = 0;
+     for(;;) {
+         if (tok == ';' || tok == TOK_LINEFEED)
+             break;
+@@ -937,12 +946,31 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+                tcc_error("segment prefix must be followed by memory reference");
+            }
+         }
++        while (tok == '{') {
++            next();
++            if (tok == '%') {
++                next();
++                if (tok < TOK_ASM_k1 || tok > TOK_ASM_k7 || mask)
++                    tcc_error("bad mask register");
++                mask = tok - TOK_ASM_k0;
++            } else if (tok >= TOK_IDENT && !strcmp(get_tok_str(tok, NULL), "z")
++                       && !zero) {
++                zero = 1;
++            } else
++                expect("{%kN} or {z}");
++            next();
++            skip('}');
++            if (tok == ',')
++                tcc_error("masking only of the last operand");
++        }
+         pop++;
+         nb_ops++;
+         if (tok != ',')
+             break;
+         next();
+     }
++    if (zero && !mask)
++        tcc_error("{z} without a mask register");
+     /* the implicit %xmm0 operand may be written */
+     if ((opcode == TOK_ASM_pblendvb || opcode == TOK_ASM_blendvps
+          || opcode == TOK_ASM_blendvpd || opcode == TOK_ASM_sha256rnds2)
+@@ -965,6 +993,8 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+         if ((ops[i].type & (OP_SSE | OP_YMM)) && (zmm & (1 << i) || ops[i].reg >= 16))
+             evex = 1;
+     }
++    if (mask)
++        evex = 1;
+ 
+ again:
+     /* optimize matching by using a lookup table (no hashing is needed
+@@ -1192,8 +1222,8 @@ again:
+             nb_ops--;
+         }
+         l = vz || zmm ? 2 : vy > 0 || ymm || (pa->instr_type & OPC_VEXL1);
+-        /* EVEX: for zmm or a register above 15 */
+-        evex = (pa->instr_type & OPC_EVEX) || l == 2 || vreg >= 16;
++        /* EVEX: for zmm, a register above 15 or a mask */
++        evex = (pa->instr_type & OPC_EVEX) || l == 2 || vreg >= 16 || mask;
+         for (i = 0; i < nb_ops; i++)
+             if ((ops[i].type & OP_SSE) && ops[i].reg >= 16)
+                 evex = 1;
+@@ -1219,7 +1249,7 @@ again:
+         }
+     }
+     for (i = 0; i < nb_ops && !vex; i++)
+-        if ((ops[i].type & OP_SSE) && ops[i].reg >= 16)
++        if (((ops[i].type & OP_SSE) && ops[i].reg >= 16) || mask)
+             tcc_error("bad operand with opcode '%s'", get_tok_str(opcode, NULL));
+     /* if the size is unknown, then evaluate it (OPC_B or OPC_WL case) */
+     autosize = NBWLX-1;
+@@ -1467,7 +1497,8 @@ again:
+                 break;
+         }
+         if (i < nb_ops || (vi >= 0 && vy >= 0 && (vz ? 2 : vy) != l)
+-            || (l && (pa->instr_type & OPC_AVX128)))
++            || (zero && (ops[nb_ops - 1].type & OP_EA))
++            || (l && (pa->instr_type & OPC_AVX128)) || (mask && en >= 10))
+             tcc_error("bad operand with opcode '%s'", get_tok_str(vex, NULL));
+         if (modreg_index >= 0) {
+             r = ops[modreg_index].reg >> 3 & 1;
+@@ -1486,14 +1517,15 @@ again:
+         }
+         v |= (pa->instr_type & OPC_0F38 ? 2 : pa->instr_type & OPC_0F3A ? 3 : 1) << 8;
+         if (evex) {
+-            /* 62, R X B R' 0 0 m m, W vvvv 1 pp, z L'L b V' aaa: no mask,
+-               no broadcast */
++            /* 62, R X B R' 0 0 m m, W vvvv 1 pp, z L'L b V' aaa: no
++               broadcast */
+             g(0x62);
+             g(!r << 7 | !x << 6 | !b << 5 | !r2 << 4 | v >> 8);
+             g((rex64 || (pa->instr_type & OPC_EVEXW1)) << 7
+               | (~vreg & 15) << 3 | 4 | p);
+-            g(l << 5 | !(vreg & 16) << 3);
+-            disp8_n = en < 6 ? 1 << (en - 1) : (16 << l) >> (en - 6);
++            g(zero << 7 | l << 5 | !(vreg & 16) << 3 | mask);
++            disp8_n = en < 6 ? 1 << (en - 1) : en < 10 ? (16 << l) >> (en - 6)
++                : en < 14 ? 1 << (en - 10) : 16 << l;
+         } else
+             asm_vex(v >> 8, p, rex64 || (pa->instr_type & OPC_VEXW),
+                     l, r, x, b, vreg);
+diff --git a/i386-asm.h b/i386-asm.h
+index 0a7b237..024b0d6 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -537,19 +537,19 @@ ALT(DEF_ASM_OP2(cmovo, 0x0f40, 0, OPC_MODRM | OPC_TEST | OPC_WLX, OPT_REGW | OPT
+ 
+     /* mmx */
+     DEF_ASM_OP0(emms, 0x0f77) /* must be last OP0 */
+-    DEF_ASM_OP2(movd, 0x0f6e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN4, OPT_EA | OPT_REG32, OPT_MMXSSE )
++    DEF_ASM_OP2(movd, 0x0f6e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN4U, OPT_EA | OPT_REG32, OPT_MMXSSE )
+     /* movd shouldn't accept REG64, but AMD64 spec uses it for 32 and 64 bit
+        moves, so let's be compatible. */
+ ALT(DEF_ASM_OP2(movd, 0x0f6e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128, OPT_EA | OPT_REG64, OPT_MMXSSE ))
+-ALT(DEF_ASM_OP2(movq, 0x0f6e, 0, OPC_MODRM | OPC_48 | OPC_AVX | OPC_AVX128 | OPC_ENV | OPC_EVEXW1, OPT_REG64, OPT_MMXSSE ))
++ALT(DEF_ASM_OP2(movq, 0x0f6e, 0, OPC_MODRM | OPC_48 | OPC_AVX | OPC_AVX128 | OPC_EN8U | OPC_EVEXW1, OPT_REG64, OPT_MMXSSE ))
+ ALT(DEF_ASM_OP2(movq, 0x0f6f, 0, OPC_MODRM, OPT_EA | OPT_MMX, OPT_MMX ))
+-ALT(DEF_ASM_OP2(movd, 0x0f7e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN4, OPT_MMXSSE, OPT_EA | OPT_REG32 ))
++ALT(DEF_ASM_OP2(movd, 0x0f7e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN4U, OPT_MMXSSE, OPT_EA | OPT_REG32 ))
+ ALT(DEF_ASM_OP2(movd, 0x0f7e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128, OPT_MMXSSE, OPT_EA | OPT_REG64 ))
+ ALT(DEF_ASM_OP2(movq, 0x0f7f, 0, OPC_MODRM, OPT_MMX, OPT_EA | OPT_MMX ))
+-ALT(DEF_ASM_OP2(movq, 0x660f6e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EVEX | OPC_EN8 | OPC_EVEXW1, OPT_EA, OPT_SSE ))
+-ALT(DEF_ASM_OP2(movq, 0xf30f7e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN8 | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE ))
+-ALT(DEF_ASM_OP2(movq, 0x660fd6, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN8 | OPC_EVEXW1, OPT_SSE, OPT_EA | OPT_SSE ))
+-ALT(DEF_ASM_OP2(movq, 0x0f7e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN8 | OPC_EVEXW1, OPT_MMXSSE, OPT_EA | OPT_REG64 ))
++ALT(DEF_ASM_OP2(movq, 0x660f6e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EVEX | OPC_EN8U | OPC_EVEXW1, OPT_EA, OPT_SSE ))
++ALT(DEF_ASM_OP2(movq, 0xf30f7e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN8U | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE ))
++ALT(DEF_ASM_OP2(movq, 0x660fd6, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN8U | OPC_EVEXW1, OPT_SSE, OPT_EA | OPT_SSE ))
++ALT(DEF_ASM_OP2(movq, 0x0f7e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN8U | OPC_EVEXW1, OPT_MMXSSE, OPT_EA | OPT_REG64 ))
+ 
+     DEF_ASM_OP2(packssdw, 0x0f6b, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(packsswb, 0x0f63, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+@@ -575,10 +575,10 @@ ALT(DEF_ASM_OP2(movq, 0x0f7e, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN8 | OP
+     DEF_ASM_OP2(pmullw, 0x0fd5, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(pmulhuw, 0x0fe4, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(pmuludq, 0x0ff4, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP2(psadbw, 0x0ff6, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+-    DEF_ASM_OP3(pinsrw, 0x0fc4, 0, OPC_MODRM | OPC_AVXN | OPC_AVX128 | OPC_EN2, OPT_IM8, OPT_EA | OPT_REG32, OPT_MMXSSE )
+-    DEF_ASM_OP3(pextrw, 0x0fc5, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_ENV, OPT_IM8, OPT_MMXSSE, OPT_REG32 )
+-ALT(DEF_ASM_OP3(pextrw, 0x6615, 0, OPC_MODRM | OPC_0F3A | OPC_AVX | OPC_AVX128 | OPC_EN2, OPT_IM8, OPT_SSE, OPT_EA ))
++    DEF_ASM_OP2(psadbw, 0x0ff6, 0, OPC_MODRM | OPC_AVXN | OPC_ENVU, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP3(pinsrw, 0x0fc4, 0, OPC_MODRM | OPC_AVXN | OPC_AVX128 | OPC_EN2U, OPT_IM8, OPT_EA | OPT_REG32, OPT_MMXSSE )
++    DEF_ASM_OP3(pextrw, 0x0fc5, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN2U, OPT_IM8, OPT_MMXSSE, OPT_REG32 )
++ALT(DEF_ASM_OP3(pextrw, 0x6615, 0, OPC_MODRM | OPC_0F3A | OPC_AVX | OPC_AVX128 | OPC_EN2U, OPT_IM8, OPT_SSE, OPT_EA ))
+     DEF_ASM_OP2(por, 0x0feb, 0, OPC_MODRM | OPC_AVXN, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(psllw, 0x0ff1, 0, OPC_MODRM | OPC_AVXN | OPC_XMMRM | OPC_EN16, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+ ALT(DEF_ASM_OP2(psllw, 0x0f71, 6, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_IM8, OPT_MMXSSE ))
+@@ -632,10 +632,10 @@ ALT(DEF_ASM_OP2(movhps, 0x0f17, 0, OPC_MODRM, OPT_SSE, OPT_EA | OPT_REG32 ))
+     DEF_ASM_OP2(addps, 0x0f58, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE )
+     DEF_ASM_OP2(cvtpi2ps, 0x0f2a, 0, OPC_MODRM, OPT_EA | OPT_MMX, OPT_SSE )
+     DEF_ASM_OP2(cvtps2pi, 0x0f2d, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_MMX )
+-    DEF_ASM_OP2(cvtss2si, 0xf30f2d, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN4, OPT_EA | OPT_SSE, OPT_REG32 )
+-ALT(DEF_ASM_OP2(cvtss2si, 0xf30f2d, 0, OPC_MODRM | OPC_48 | OPC_AVX | OPC_AVX128 | OPC_EN4 | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_REG64 ))
+-    DEF_ASM_OP2(cvtsd2si, 0xf20f2d, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN8, OPT_EA | OPT_SSE, OPT_REG32 )
+-ALT(DEF_ASM_OP2(cvtsd2si, 0xf20f2d, 0, OPC_MODRM | OPC_48 | OPC_AVX | OPC_AVX128 | OPC_EN8 | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_REG64 ))
++    DEF_ASM_OP2(cvtss2si, 0xf30f2d, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN4U, OPT_EA | OPT_SSE, OPT_REG32 )
++ALT(DEF_ASM_OP2(cvtss2si, 0xf30f2d, 0, OPC_MODRM | OPC_48 | OPC_AVX | OPC_AVX128 | OPC_EN4U | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_REG64 ))
++    DEF_ASM_OP2(cvtsd2si, 0xf20f2d, 0, OPC_MODRM | OPC_AVX | OPC_AVX128 | OPC_EN8U, OPT_EA | OPT_SSE, OPT_REG32 )
++ALT(DEF_ASM_OP2(cvtsd2si, 0xf20f2d, 0, OPC_MODRM | OPC_48 | OPC_AVX | OPC_AVX128 | OPC_EN8U | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_REG64 ))
+     DEF_ASM_OP2(cvttps2pi, 0x0f2c, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_MMX )
+     DEF_ASM_OP2(andps, 0x0f54, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE )
+     DEF_ASM_OP2(divps, 0x0f5e, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE )
+@@ -654,8 +654,8 @@ ALT(DEF_ASM_OP2(cvtsd2si, 0xf20f2d, 0, OPC_MODRM | OPC_48 | OPC_AVX | OPC_AVX128
+     DEF_ASM_OP2(sqrtss, 0xf30f51, 0, OPC_MODRM | OPC_AVXN | OPC_AVX128 | OPC_EN4, OPT_EA | OPT_SSE, OPT_SSE )
+     DEF_ASM_OP2(subps, 0x0f5c, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE )
+     DEF_ASM_OP2(xorps, 0x0f57, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(movhlps, 0x0f12, 0, OPC_MODRM | OPC_AVXN | OPC_AVX128 | OPC_ENV, OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(movlhps, 0x0f16, 0, OPC_MODRM | OPC_AVXN | OPC_AVX128 | OPC_ENV, OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(movhlps, 0x0f12, 0, OPC_MODRM | OPC_AVXN | OPC_AVX128 | OPC_EN8U, OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(movlhps, 0x0f16, 0, OPC_MODRM | OPC_AVXN | OPC_AVX128 | OPC_EN8U, OPT_SSE, OPT_SSE)
+     DEF_ASM_OP3(shufps, 0x0fc6, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(andnps, 0x0f55, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(orps, 0x0f56, 0, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
+@@ -671,7 +671,7 @@ ALT(DEF_ASM_OP2(movdqu, 0xf30f7f, 0, OPC_MODRM | OPC_AVX, OPT_SSE, OPT_EA))
+ ALT(DEF_ASM_OP2(movapd, 0x660f29, 0, OPC_MODRM | OPC_AVX | OPC_ENV | OPC_EVEXW1, OPT_SSE, OPT_EA))
+     DEF_ASM_OP2(movupd, 0x660f10, 0, OPC_MODRM | OPC_AVX | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
+ ALT(DEF_ASM_OP2(movupd, 0x660f11, 0, OPC_MODRM | OPC_AVX | OPC_ENV | OPC_EVEXW1, OPT_SSE, OPT_EA))
+-    DEF_ASM_OP2(movntdq, 0x660fe7, 0, OPC_MODRM | OPC_AVX | OPC_ENV, OPT_SSE, OPT_EA)
++    DEF_ASM_OP2(movntdq, 0x660fe7, 0, OPC_MODRM | OPC_AVX | OPC_ENVU, OPT_SSE, OPT_EA)
+     DEF_ASM_OP2(andpd, 0x660f54, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(andnpd, 0x660f55, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(orpd, 0x660f56, 0, OPC_MODRM | OPC_AVXN | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_SSE)
+@@ -689,10 +689,10 @@ ALT(DEF_ASM_OP2(movupd, 0x660f11, 0, OPC_MODRM | OPC_AVX | OPC_ENV | OPC_EVEXW1,
+     DEF_ASM_OP3(pshufd, 0x660f70, 0, OPC_MODRM | OPC_AVX | OPC_ENV, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP3(pshufhw, 0xf30f70, 0, OPC_MODRM | OPC_AVX | OPC_ENV, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP3(pshuflw, 0xf20f70, 0, OPC_MODRM | OPC_AVX | OPC_ENV, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(pslldq, 0x660f73, 7, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_IM8, OPT_SSE)
+-ALT(DEF_ASM_OP2(pslldq, 0x660f73, 7, OPC_MODRM | OPC_AVXN | OPC_EVEX | OPC_ENV, OPT_IM8, OPT_EA))
+-    DEF_ASM_OP2(psrldq, 0x660f73, 3, OPC_MODRM | OPC_AVXN | OPC_ENV, OPT_IM8, OPT_SSE)
+-ALT(DEF_ASM_OP2(psrldq, 0x660f73, 3, OPC_MODRM | OPC_AVXN | OPC_EVEX | OPC_ENV, OPT_IM8, OPT_EA))
++    DEF_ASM_OP2(pslldq, 0x660f73, 7, OPC_MODRM | OPC_AVXN | OPC_ENVU, OPT_IM8, OPT_SSE)
++ALT(DEF_ASM_OP2(pslldq, 0x660f73, 7, OPC_MODRM | OPC_AVXN | OPC_EVEX | OPC_ENVU, OPT_IM8, OPT_EA))
++    DEF_ASM_OP2(psrldq, 0x660f73, 3, OPC_MODRM | OPC_AVXN | OPC_ENVU, OPT_IM8, OPT_SSE)
++ALT(DEF_ASM_OP2(psrldq, 0x660f73, 3, OPC_MODRM | OPC_AVXN | OPC_EVEX | OPC_ENVU, OPT_IM8, OPT_EA))
+ 
+     /* ssse3 */
+     DEF_ASM_OP2(pshufb, 0x6600, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
+@@ -708,13 +708,13 @@ ALT(DEF_ASM_OP2(psrldq, 0x660f73, 3, OPC_MODRM | OPC_AVXN | OPC_EVEX | OPC_ENV,
+     DEF_ASM_OP3(palignr, 0x660f, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_ENV, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+ 
+     /* sse4.1 (pcmpgtq: sse4.2); the blends also as "op %xmm0,src,dst" (asm_opcode()) */
+-    DEF_ASM_OP3(pinsrb, 0x6620, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_AVX128 | OPC_EN1, OPT_IM8, OPT_EA | OPT_REG32, OPT_SSE)
+-    DEF_ASM_OP3(pinsrd, 0x6622, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_AVX128 | OPC_EN4, OPT_IM8, OPT_EA | OPT_REG32, OPT_SSE)
+-    DEF_ASM_OP3(pinsrq, 0x6622, 0, OPC_MODRM | OPC_0F3A | OPC_48 | OPC_AVXN | OPC_AVX128 | OPC_EN8 | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_REG64, OPT_SSE)
+-    DEF_ASM_OP3(pextrb, 0x6614, 0, OPC_MODRM | OPC_0F3A | OPC_AVX | OPC_AVX128 | OPC_EN1, OPT_IM8, OPT_SSE, OPT_EA | OPT_REG32)
+-    DEF_ASM_OP3(pextrd, 0x6616, 0, OPC_MODRM | OPC_0F3A | OPC_AVX | OPC_AVX128 | OPC_EN4, OPT_IM8, OPT_SSE, OPT_EA | OPT_REG32)
+-    DEF_ASM_OP3(pextrq, 0x6616, 0, OPC_MODRM | OPC_0F3A | OPC_48 | OPC_AVX | OPC_AVX128 | OPC_EN8 | OPC_EVEXW1, OPT_IM8, OPT_SSE, OPT_EA | OPT_REG64)
+-    DEF_ASM_OP2(movntdqa, 0x662a, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_ENV, OPT_EA, OPT_SSE)
++    DEF_ASM_OP3(pinsrb, 0x6620, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_AVX128 | OPC_EN1U, OPT_IM8, OPT_EA | OPT_REG32, OPT_SSE)
++    DEF_ASM_OP3(pinsrd, 0x6622, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_AVX128 | OPC_EN4U, OPT_IM8, OPT_EA | OPT_REG32, OPT_SSE)
++    DEF_ASM_OP3(pinsrq, 0x6622, 0, OPC_MODRM | OPC_0F3A | OPC_48 | OPC_AVXN | OPC_AVX128 | OPC_EN8U | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_REG64, OPT_SSE)
++    DEF_ASM_OP3(pextrb, 0x6614, 0, OPC_MODRM | OPC_0F3A | OPC_AVX | OPC_AVX128 | OPC_EN1U, OPT_IM8, OPT_SSE, OPT_EA | OPT_REG32)
++    DEF_ASM_OP3(pextrd, 0x6616, 0, OPC_MODRM | OPC_0F3A | OPC_AVX | OPC_AVX128 | OPC_EN4U, OPT_IM8, OPT_SSE, OPT_EA | OPT_REG32)
++    DEF_ASM_OP3(pextrq, 0x6616, 0, OPC_MODRM | OPC_0F3A | OPC_48 | OPC_AVX | OPC_AVX128 | OPC_EN8U | OPC_EVEXW1, OPT_IM8, OPT_SSE, OPT_EA | OPT_REG64)
++    DEF_ASM_OP2(movntdqa, 0x662a, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_ENVU, OPT_EA, OPT_SSE)
+     DEF_ASM_OP2(ptest, 0x6617, 0, OPC_MODRM | OPC_0F38 | OPC_AVX, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(pmovsxbw, 0x6620, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM | OPC_ENV2, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(pmovsxbd, 0x6621, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_XMMRM | OPC_ENV4, OPT_EA | OPT_SSE, OPT_SSE)
+@@ -756,13 +756,13 @@ ALT(DEF_ASM_OP2(psrldq, 0x660f73, 3, OPC_MODRM | OPC_AVXN | OPC_EVEX | OPC_ENV,
+     DEF_ASM_OP2(sha256msg2, 0xcd, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
+ 
+     /* aes, pclmul */
+-    DEF_ASM_OP2(aesenc, 0x66dc, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(aesenclast, 0x66dd, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(aesdec, 0x66de, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP2(aesdeclast, 0x66df, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENV, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(aesenc, 0x66dc, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENVU, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(aesenclast, 0x66dd, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENVU, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(aesdec, 0x66de, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENVU, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(aesdeclast, 0x66df, 0, OPC_MODRM | OPC_0F38 | OPC_AVXN | OPC_ENVU, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(aesimc, 0x66db, 0, OPC_MODRM | OPC_0F38 | OPC_AVX | OPC_AVX128, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP3(aeskeygenassist, 0x66df, 0, OPC_MODRM | OPC_0F3A | OPC_AVX | OPC_AVX128, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+-    DEF_ASM_OP3(pclmulqdq, 0x6644, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_ENV, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP3(pclmulqdq, 0x6644, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_ENVU, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+ 
+     /* gfni */
+     DEF_ASM_OP3(gf2p8affineqb, 0x66ce, 0, OPC_MODRM | OPC_0F3A | OPC_AVXN | OPC_VEXW | OPC_ENV | OPC_EVEXW1, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+diff --git a/tests/tests2/239_x86_vex.c b/tests/tests2/239_x86_vex.c
+index bdac5e9..1c866ee 100644
+--- a/tests/tests2/239_x86_vex.c
++++ b/tests/tests2/239_x86_vex.c
+@@ -365,7 +365,16 @@
+     I(a358, "kaddq %k1,%k2,%k3") \
+     I(a359, "knotq %k1,%k2") \
+     I(a360, "kortestq %k1,%k2") \
+-    I(a361, "ktestq %k1,%k2")
++    I(a361, "ktestq %k1,%k2") \
++    I(a362, "vpaddd %zmm1,%zmm2,%zmm3{%k1}") \
++    I(a363, "vpaddd %zmm1,%zmm2,%zmm3{%k1}{z}") \
++    I(a364, "vpaddb %xmm1,%xmm2,%xmm3{%k1}") \
++    I(a365, "vpshufb %zmm0,%zmm6,%zmm6{%k3}") \
++    I(a366, "vpternlogd $0x96,%zmm1,%zmm2,%zmm3{%k1}") \
++    I(a367, "vpmovzxbw %ymm1,%zmm2{%k1}{z}") \
++    I(a368, "vpbroadcastb %xmm1,%zmm2{%k1}") \
++    I(a369, "vpbroadcastb 0x100(%ecx),%zmm4{%k5}{z}") \
++    I(a370, "vpsllq $3,%zmm1,%zmm2{%k1}")
+ 
+ #define INSNS64 \
+     I(b0, "vmovd %r11d,%xmm9") \
+@@ -666,7 +675,24 @@
+     I(b295, "kaddq %k1,%k2,%k3") \
+     I(b296, "knotq %k1,%k2") \
+     I(b297, "kortestq %k1,%k2") \
+-    I(b298, "ktestq %k1,%k2")
++    I(b298, "ktestq %k1,%k2") \
++    I(b299, "vpaddd %zmm1,%zmm2,%zmm3{%k1}") \
++    I(b300, "vpaddd %zmm1,%zmm2,%zmm3{%k1}{z}") \
++    I(b301, "vpaddq (%rax),%ymm2,%ymm3{%k7}") \
++    I(b302, "vpaddq 64(%rax),%xmm2,%xmm3{%k2}{z}") \
++    I(b303, "vpaddb %xmm1,%xmm2,%xmm3{%k1}") \
++    I(b304, "vpshufb %zmm0,%zmm10,%zmm10{%k3}") \
++    I(b305, "vpternlogd $0x96,%zmm1,%zmm2,%zmm3{%k1}") \
++    I(b306, "vpmovzxbw %ymm1,%zmm2{%k1}{z}") \
++    I(b307, "vpbroadcastb %xmm1,%zmm2{%k1}") \
++    I(b308, "vpbroadcastb 0x100(%r9),%zmm24{%k5}{z}") \
++    I(b309, "vpsllq $3,%zmm1,%zmm2{%k1}") \
++    I(b310, "vpsllw $1,(%rax),%xmm1{%k1}") \
++    I(b311, "vzeroall") \
++    I(b312, "vzeroupper") \
++    I(b313, "vpslldq $1,(%rax),%zmm1") \
++    I(b314, "vsqrtss %xmm1,%xmm2,%xmm3{%k1}") \
++    I(b315, "vsqrtss 4(%rax),%xmm2,%xmm3{%k1}{z}")
+ 
+ #define INSNS INSNS32 INSNS64
+ 
+diff --git a/tests/tests2/239_x86_vex.expect b/tests/tests2/239_x86_vex.expect
+index 0edf7a4..719b6f9 100644
+--- a/tests/tests2/239_x86_vex.expect
++++ b/tests/tests2/239_x86_vex.expect
+@@ -360,6 +360,15 @@ kaddq %k1,%k2,%k3: c4 e1 ec 4a d9
+ knotq %k1,%k2: c4 e1 f8 44 d1
+ kortestq %k1,%k2: c4 e1 f8 98 d1
+ ktestq %k1,%k2: c4 e1 f8 99 d1
++vpaddd %zmm1,%zmm2,%zmm3{%k1}: 62 f1 6d 49 fe d9
++vpaddd %zmm1,%zmm2,%zmm3{%k1}{z}: 62 f1 6d c9 fe d9
++vpaddb %xmm1,%xmm2,%xmm3{%k1}: 62 f1 6d 09 fc d9
++vpshufb %zmm0,%zmm6,%zmm6{%k3}: 62 f2 4d 4b 00 f0
++vpternlogd $0x96,%zmm1,%zmm2,%zmm3{%k1}: 62 f3 6d 49 25 d9 96
++vpmovzxbw %ymm1,%zmm2{%k1}{z}: 62 f2 7d c9 30 d1
++vpbroadcastb %xmm1,%zmm2{%k1}: 62 f2 7d 49 78 d1
++vpbroadcastb 0x100(%ecx),%zmm4{%k5}{z}: 62 f2 7d cd 78 a1 00 01 00 00
++vpsllq $3,%zmm1,%zmm2{%k1}: 62 f1 ed 49 73 f1 03
+ vmovd %r11d,%xmm9: c4 41 79 6e cb
+ vpaddw %xmm9,%xmm11,%xmm12: c4 41 21 fd e1
+ vpaddusw %xmm9,%xmm11,%xmm12: c4 41 21 dd e1
+@@ -659,3 +668,20 @@ kaddq %k1,%k2,%k3: c4 e1 ec 4a d9
+ knotq %k1,%k2: c4 e1 f8 44 d1
+ kortestq %k1,%k2: c4 e1 f8 98 d1
+ ktestq %k1,%k2: c4 e1 f8 99 d1
++vpaddd %zmm1,%zmm2,%zmm3{%k1}: 62 f1 6d 49 fe d9
++vpaddd %zmm1,%zmm2,%zmm3{%k1}{z}: 62 f1 6d c9 fe d9
++vpaddq (%rax),%ymm2,%ymm3{%k7}: 62 f1 ed 2f d4 18
++vpaddq 64(%rax),%xmm2,%xmm3{%k2}{z}: 62 f1 ed 8a d4 58 04
++vpaddb %xmm1,%xmm2,%xmm3{%k1}: 62 f1 6d 09 fc d9
++vpshufb %zmm0,%zmm10,%zmm10{%k3}: 62 72 2d 4b 00 d0
++vpternlogd $0x96,%zmm1,%zmm2,%zmm3{%k1}: 62 f3 6d 49 25 d9 96
++vpmovzxbw %ymm1,%zmm2{%k1}{z}: 62 f2 7d c9 30 d1
++vpbroadcastb %xmm1,%zmm2{%k1}: 62 f2 7d 49 78 d1
++vpbroadcastb 0x100(%r9),%zmm24{%k5}{z}: 62 42 7d cd 78 81 00 01 00 00
++vpsllq $3,%zmm1,%zmm2{%k1}: 62 f1 ed 49 73 f1 03
++vpsllw $1,(%rax),%xmm1{%k1}: 62 f1 75 09 71 30 01
++vzeroall: c5 fc 77
++vzeroupper: c5 f8 77
++vpslldq $1,(%rax),%zmm1: 62 f1 75 48 73 38 01
++vsqrtss %xmm1,%xmm2,%xmm3{%k1}: 62 f1 6e 09 51 d9
++vsqrtss 4(%rax),%xmm2,%xmm3{%k1}{z}: 62 f1 6e 89 51 58 01
+diff --git a/tests/tests2/240_x86_asm_errors.c b/tests/tests2/240_x86_asm_errors.c
+index 3f2e525..5e5b89b 100644
+--- a/tests/tests2/240_x86_asm_errors.c
++++ b/tests/tests2/240_x86_asm_errors.c
+@@ -119,4 +119,40 @@ void f(void)
+ {
+     __asm__("kandw %k1,%xmm2,%k3");
+ }
++
++#elif defined test_mask_k0
++void f(void)
++{
++    __asm__("vpaddd %zmm1,%zmm2,%zmm3{%k0}");
++}
++
++#elif defined test_mask_zero_alone
++void f(void)
++{
++    __asm__("vpaddd %zmm1,%zmm2,%zmm3{z}");
++}
++
++#elif defined test_mask_not_last
++void f(void)
++{
++    __asm__("vpaddd %zmm1,%zmm2{%k1},%zmm3");
++}
++
++#elif defined test_mask_sse
++void f(void)
++{
++    __asm__("paddb %xmm1,%xmm2{%k1}");
++}
++
++#elif defined test_mask_no_masking
++void f(void)
++{
++    __asm__("vpextrd $1,%xmm1,(%rax){%k1}");
++}
++
++#elif defined test_mask_zero_memory
++void f(void)
++{
++    __asm__("vmovaps %zmm1,(%rax){%k1}{z}");
++}
+ #endif
+diff --git a/tests/tests2/240_x86_asm_errors.expect b/tests/tests2/240_x86_asm_errors.expect
+index 5f4060d..4a0b2f9 100644
+--- a/tests/tests2/240_x86_asm_errors.expect
++++ b/tests/tests2/240_x86_asm_errors.expect
+@@ -57,3 +57,21 @@
+ 
+ [test_k_and_xmm]
+ 240_x86_asm_errors.c:119: error: bad operand with opcode 'kandw'
++
++[test_mask_k0]
++240_x86_asm_errors.c:126: error: bad mask register
++
++[test_mask_zero_alone]
++240_x86_asm_errors.c:131: error: {z} without a mask register
++
++[test_mask_not_last]
++240_x86_asm_errors.c:138: error: masking only of the last operand
++
++[test_mask_sse]
++240_x86_asm_errors.c:143: error: bad operand with opcode 'paddb'
++
++[test_mask_no_masking]
++240_x86_asm_errors.c:149: error: bad operand with opcode 'vpextrd'
++
++[test_mask_zero_memory]
++240_x86_asm_errors.c:155: error: bad operand with opcode 'vmovaps'

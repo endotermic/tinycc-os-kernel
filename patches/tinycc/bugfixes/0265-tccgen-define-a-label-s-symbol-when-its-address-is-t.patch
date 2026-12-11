@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 12:11:17 +0200
+Subject: [PATCH] tccgen: define a label's symbol when its address is taken
+
+label_pop() defines the ELF symbol only of labels that have one by
+then.  In "({ __label__ l; l: &&l; })" the value is used only after
+the statement expression has ended, so the symbol of l was never
+defined: "unresolved reference to 'l'".  Define it when the address
+of an already defined label is taken.
+---
+ tccgen.c                                |  4 ++++
+ tests/tests2/165_label_addr_gone.c      | 18 ++++++++++++++++++
+ tests/tests2/165_label_addr_gone.expect |  1 +
+ 3 files changed, 23 insertions(+)
+ create mode 100644 tests/tests2/165_label_addr_gone.c
+ create mode 100644 tests/tests2/165_label_addr_gone.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index ff8f264..4c405de 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -7299,6 +7299,10 @@ ST_FUNC void unary(void)
+             s->type.t |= VT_STATIC;
+         }
+         kaddr = 1;
++        /* the label may be gone before its address is used:
++           ({ __label__ l; l: &&l; }) */
++        if (s->r == LABEL_DEFINED)
++            put_extern_sym(s, cur_text_section, s->jind, 1);
+         vpushsym(&s->type, s);
+         next();
+         break;
+diff --git a/tests/tests2/165_label_addr_gone.c b/tests/tests2/165_label_addr_gone.c
+new file mode 100644
+index 0000000..0306d6b
+--- /dev/null
++++ b/tests/tests2/165_label_addr_gone.c
+@@ -0,0 +1,18 @@
++/* the address of a label as the value of the statement expression
++   that declares it */
++
++#include <stdio.h>
++
++#define THIS_IP ({ __label__ here; here: (unsigned long)&&here; })
++
++static unsigned long ip(void)
++{
++    return THIS_IP;
++}
++
++int main(void)
++{
++    unsigned long p = ip();
++    printf("%d\n", p >= (unsigned long)ip && p < (unsigned long)ip + 64);
++    return 0;
++}
+diff --git a/tests/tests2/165_label_addr_gone.expect b/tests/tests2/165_label_addr_gone.expect
+new file mode 100644
+index 0000000..d00491f
+--- /dev/null
++++ b/tests/tests2/165_label_addr_gone.expect
+@@ -0,0 +1 @@
++1

@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 12:21:57 +0200
+Subject: [PATCH] tccpp: a character constant has the value of a char holding
+ it
+
+'\201' took the signedness of the host's char, so with -funsigned-char
+it was -127 and a char holding 0x81 never compared equal to it, also
+in a case label and in #if.  Convert a one-character constant to the
+target's char.
+---
+ tccpp.c                                     |  2 ++
+ tests/tests2/166_unsigned_char_const.c      | 24 +++++++++++++++++++++
+ tests/tests2/166_unsigned_char_const.expect |  3 +++
+ tests/tests2/Makefile                       |  1 +
+ 4 files changed, 30 insertions(+)
+ create mode 100644 tests/tests2/166_unsigned_char_const.c
+ create mode 100644 tests/tests2/166_unsigned_char_const.expect
+
+diff --git a/tccpp.c b/tccpp.c
+index 05be26b..a36ec39 100644
+--- a/tccpp.c
++++ b/tccpp.c
+@@ -2250,6 +2250,8 @@ static void parse_string(const char *s, int len)
+             else
+                 c = (c << 8) | ((char *)tokcstr.data)[i];
+         }
++        if (n == 1 && !is_long) /* the value of a char holding it */
++            c = tcc_state->char_is_unsigned ? (unsigned char)c : (signed char)c;
+         tokc.i = c;
+     } else {
+         tokc.str.size = tokcstr.size;
+diff --git a/tests/tests2/166_unsigned_char_const.c b/tests/tests2/166_unsigned_char_const.c
+new file mode 100644
+index 0000000..a502dc6
+--- /dev/null
++++ b/tests/tests2/166_unsigned_char_const.c
+@@ -0,0 +1,24 @@
++/* with -funsigned-char, a character constant has the value of an
++   unsigned char holding it */
++
++#include <stdio.h>
++
++int main(void)
++{
++    char c = 0x81;
++
++    printf("%d %d\n", '\201', c == '\201');
++    switch (c) {
++    case '\201':
++        printf("case\n");
++        break;
++    default:
++        printf("default\n");
++    }
++#if '\201' > 0
++    printf("#if positive\n");
++#else
++    printf("#if negative\n");
++#endif
++    return 0;
++}
+diff --git a/tests/tests2/166_unsigned_char_const.expect b/tests/tests2/166_unsigned_char_const.expect
+new file mode 100644
+index 0000000..dd96479
+--- /dev/null
++++ b/tests/tests2/166_unsigned_char_const.expect
+@@ -0,0 +1,3 @@
++129 1
++case
++#if positive
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 4ab68d1..4efa858 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -145,6 +145,7 @@ NORUN =
+ # Some tests might need different flags
+ FLAGS =
+ 76_dollars_in_identifiers.test : FLAGS += -fdollars-in-identifiers
++166_unsigned_char_const.test : FLAGS += -funsigned-char
+ ifneq (-$(CONFIG_WIN32)-,-yes-)
+ 22_floating_point.test: FLAGS += -lm
+ 24_math_library.test: FLAGS += -lm

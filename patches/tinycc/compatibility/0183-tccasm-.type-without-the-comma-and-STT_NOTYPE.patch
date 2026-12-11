@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 18:10:17 +0200
+Subject: [PATCH] tccasm: .type without the comma, and STT_NOTYPE
+
+As GNU as: ".type name STT_FUNC" (the Linux kernel's SYM_END), and the
+type notype or STT_NOTYPE.
+---
+ tccasm.c                            | 6 +++++-
+ tests/tests2/262_asm_symbols.c      | 4 +++-
+ tests/tests2/262_asm_symbols.expect | 4 ++++
+ 3 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/tccasm.c b/tccasm.c
+index 72ce303..1cd84d4 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -1870,7 +1870,8 @@ static void asm_parse_directive(TCCState *s1, int global)
+ 		expect("identifier");
+             sym = get_asm_sym(tok, NULL);
+             next();
+-            skip(',');
++            if (tok == ',') /* optional, as in GNU as */
++                next();
+             if (tok == TOK_STR) {
+                 newtype = tokc.str.data;
+             } else {
+@@ -1891,6 +1892,9 @@ static void asm_parse_directive(TCCState *s1, int global)
+             } else if (!strcmp(newtype, "object") || !strcmp(newtype, "STT_OBJECT")) {
+                 st_type = STT_OBJECT;
+                 goto set_st_type;
++            } else if (!strcmp(newtype, "notype") || !strcmp(newtype, "STT_NOTYPE")) {
++                st_type = STT_NOTYPE;
++                goto set_st_type;
+             } else
+                 tcc_warning_c(warn_unsupported)("change type of '%s' from 0x%x to '%s' ignored",
+                     get_tok_str(sym->v, NULL), sym->type.t, newtype);
+diff --git a/tests/tests2/262_asm_symbols.c b/tests/tests2/262_asm_symbols.c
+index 346d844..406e90e 100644
+--- a/tests/tests2/262_asm_symbols.c
++++ b/tests/tests2/262_asm_symbols.c
+@@ -60,7 +60,9 @@ int main(int argc, char **argv)
+ __asm__(".comm s_c1, 1\n.comm s_c3, 3\n.comm s_c24, 24\n.comm s_c100, 100\n"
+         ".comm s_ca, 10, 32\n"
+         ".local s_cl\n.comm s_cl, 6, 4\n.lcomm s_l1, 5\n.lcomm s_l2, 2\n"
+-        ".data\n.globl s_g\n.local s_g\ns_g: .byte 1\n.text");
++        ".data\n.globl s_g\n.local s_g\ns_g: .byte 1\n"
++        "s_t1: s_t2: s_t3: s_t4: .byte 1\n.type s_t1 STT_FUNC\n.type s_t2,STT_OBJECT\n"
++        ".type s_t3 @object\n.type s_t4 STT_FUNC\n.type s_t4, STT_NOTYPE\n.text");
+ 
+ int main(void)
+ {
+diff --git a/tests/tests2/262_asm_symbols.expect b/tests/tests2/262_asm_symbols.expect
+index 3ccb871..67293a5 100644
+--- a/tests/tests2/262_asm_symbols.expect
++++ b/tests/tests2/262_asm_symbols.expect
+@@ -2,6 +2,10 @@ s_cl object local size 6 in .bss at 0
+ s_l1 object local size 5 in .bss at 8
+ s_l2 object local size 2 in .bss at 14
+ s_g notype local size 0 in .data at 0
++s_t1 func local size 0 in .data at 1
++s_t2 object local size 0 in .data at 1
++s_t3 object local size 0 in .data at 1
++s_t4 notype local size 0 in .data at 1
+ s_c1 object global size 1 common align 1
+ s_c3 object global size 3 common align 4
+ s_c24 object global size 24 common align 16

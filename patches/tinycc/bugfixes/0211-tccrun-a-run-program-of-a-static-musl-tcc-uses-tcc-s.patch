@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 21:33:26 +0200
+Subject: [PATCH] tccrun: a -run program of a static musl tcc uses tcc's libc
+
+A statically linked tcc cannot dlsym() the libc functions a -run
+program calls, so libc.a is linked into the program: a second libc
+that __libc_start_main has never initialized.  Its malloc runs a
+second heap over tcc's own and the two corrupt each other, its environ
+is NULL, its stdout buffer is never flushed:
+
+        $ tcc -run hello.c | cat          (hello.c: two puts())
+        a                                 (the second line is lost)
+
+With such a tcc (musl, linked statically, configured with
+--tcc-switches=-static) tcc -run tcc.c crashed, and so did any
+program that allocates much.
+
+Before libc.a is searched, the symbols that hold the state of musl's
+libc are defined as the addresses of tcc's own copies: all exports of
+the libc.a members that define them, so that none of these is loaded.
+The program then shares malloc, the environment, the standard streams
+and the libc state with tcc, as it does with a shared libc.  The
+references are weak; a dynamically linked tcc does not see musl's
+hidden symbols and is not changed.  On x86_64 the program's
+PC-relative references to that data must reach tcc's executable in
+the low 2 GB, so its memory is mapped there (MAP_32BIT).
+
+Checked with static i386 and x86_64 musl tcc builds: the test, tcc
+-run tcc.c -run, and tests2 (all -run tests pass).
+---
+ tcc.h                                  |  1 +
+ tccelf.c                               |  5 +++
+ tccrun.c                               | 62 ++++++++++++++++++++++++++
+ tests/tests2/280_run_libc_state.c      | 22 +++++++++
+ tests/tests2/280_run_libc_state.expect |  3 ++
+ 5 files changed, 93 insertions(+)
+ create mode 100644 tests/tests2/280_run_libc_state.c
+ create mode 100644 tests/tests2/280_run_libc_state.expect
+
+diff --git a/tcc.h b/tcc.h
+index 7553df9..d188d8d 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -1868,6 +1868,7 @@ ST_FUNC const char *dlerror(void);
+ ST_FUNC void *dlsym(void *handle, const char *symbol);
+ #endif
+ ST_FUNC void tcc_run_free(TCCState *s1);
++ST_FUNC void tcc_run_add_libc_syms(TCCState *s1);
+ #endif
+ 
+ /* ------------ tcctools.c ----------------- */
+diff --git a/tccelf.c b/tccelf.c
+index 8a1e017..5339681 100644
+--- a/tccelf.c
++++ b/tccelf.c
+@@ -1940,6 +1940,11 @@ ST_FUNC void tcc_add_runtime(TCCState *s1)
+ #endif
+         if (lpthread)
+             tcc_add_library(s1, "pthread");
++#if defined TCC_IS_NATIVE && defined CONFIG_TCC_MUSL && !defined CONFIG_TCC_STATIC
++        /* a static musl tcc: the program uses tcc's libc (tccrun.c) */
++        if (s1->output_type == TCC_OUTPUT_MEMORY && s1->static_link)
++            tcc_run_add_libc_syms(s1);
++#endif
+         tcc_add_library(s1, "c");
+ #ifdef TCC_LIBGCC
+         if (!s1->static_link) {
+diff --git a/tccrun.c b/tccrun.c
+index 1003ea5..bec8c0f 100644
+--- a/tccrun.c
++++ b/tccrun.c
+@@ -113,6 +113,54 @@ static void win64_del_function_table(void *);
+ # define CONFIG_RUNMEM_VIRTUALALLOC 1
+ #endif
+ 
++#if defined CONFIG_TCC_MUSL && !defined CONFIG_TCC_STATIC
++/* A static musl tcc cannot dlsym() the libc functions of a -run
++   program, and libc.a is linked into it: a second libc that nobody has
++   initialized.  Its malloc runs a second heap over tcc's own, its
++   environ is NULL, its stdout is never flushed.  So before libc.a is
++   searched, the symbols that hold the state of musl's libc get the
++   addresses of tcc's own copies: all exports of the libc.a members that
++   define them, so that none of these is loaded.  The references are
++   weak: a dynamically linked tcc does not see the hidden ones. */
++#define RT_LIBC_SYMS \
++    X(malloc) X(__libc_malloc) X(__libc_malloc_impl) X(__bump_lockptr) \
++    X(__malloc_alloc_meta) X(__malloc_allzerop) X(__malloc_atfork) \
++    X(__malloc_lock) X(__malloc_context) X(__malloc_size_classes) \
++    X(__malloc_donate) X(__malloc_replaced) X(__aligned_alloc_replaced) \
++    X(free) X(__libc_free) X(realloc) X(__libc_realloc) X(calloc) \
++    X(__libc_calloc) X(aligned_alloc) X(memalign) X(posix_memalign) \
++    X(malloc_usable_size) \
++    X(__environ) X(___environ) X(_environ) X(environ) \
++    X(__stdin_FILE) X(__stdin_used) X(stdin) \
++    X(__stdout_FILE) X(__stdout_used) X(stdout) \
++    X(__stderr_FILE) X(__stderr_used) X(stderr) \
++    X(__ofl_lock) X(__ofl_unlock) X(__stdio_ofl_lockptr) \
++    X(__libc) X(__hwcap) X(__progname) X(__progname_full) \
++    X(program_invocation_name) X(program_invocation_short_name) \
++    X(__thread_list_lock) X(__copy_tls) X(__init_tp) X(__init_tls)
++
++#define X(s) extern char rt_libc_##s[] __asm__(#s) __attribute__((weak));
++RT_LIBC_SYMS
++#undef X
++#define RT_LIBC_SHARED (rt_libc___libc && rt_libc___malloc_context)
++
++ST_FUNC void tcc_run_add_libc_syms(TCCState *s1)
++{
++    if (!RT_LIBC_SHARED)
++        return;
++#define X(s) if (rt_libc_##s) tcc_add_symbol(s1, #s, rt_libc_##s);
++    RT_LIBC_SYMS
++#undef X
++}
++
++/* the program's PC-relative references to that data must reach tcc's
++   executable, which is in the low 2 GB: so is the program then */
++# if defined TCC_TARGET_X86_64 && !defined CONFIG_SELINUX
++#  define CONFIG_RUNMEM_MMAP32 1
++#  include <sys/mman.h>
++# endif
++#endif
++
+ static int rt_mem(TCCState *s1, int size)
+ {
+     void *ptr;
+@@ -140,6 +188,14 @@ static int rt_mem(TCCState *s1, int size)
+     if (!ptr)
+         return tcc_error_noabort("tccrun: could not allocate memory");
+ #else
++# if CONFIG_RUNMEM_MMAP32
++    if (RT_LIBC_SHARED) {
++        ptr = mmap(NULL, size += PAGESIZE, PROT_READ|PROT_WRITE,
++                   MAP_PRIVATE|MAP_ANONYMOUS|MAP_32BIT, -1, 0);
++        if (ptr == MAP_FAILED)
++            return tcc_error_noabort("tccrun: could not map memory");
++    } else
++# endif
+     ptr = tcc_malloc(size += PAGESIZE); /* one extra page to align malloc memory */
+ #endif
+     s1->run_ptr = ptr;
+@@ -203,6 +259,12 @@ ST_FUNC void tcc_run_free(TCCState *s1)
+ #elif CONFIG_RUNMEM_VIRTUALALLOC
+     VirtualFree(ptr, size, MEM_RELEASE);
+ #else
++# if CONFIG_RUNMEM_MMAP32
++    if (RT_LIBC_SHARED) {
++        munmap(ptr, size);
++        return;
++    }
++# endif
+     /* unprotect memory to make it usable for malloc again */
+     protect_pages((void*)PAGEALIGN(ptr), size - PAGESIZE, 2 /*rw*/);
+     tcc_free(ptr);
+diff --git a/tests/tests2/280_run_libc_state.c b/tests/tests2/280_run_libc_state.c
+new file mode 100644
+index 0000000..305a198
+--- /dev/null
++++ b/tests/tests2/280_run_libc_state.c
+@@ -0,0 +1,22 @@
++/* the libc of a -run program is the running tcc's: one heap, the
++   environment, stdout flushed at exit.  A static musl tcc linked
++   libc.a into the program, a second libc never initialized. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++int main(void)
++{
++    char *p[500];
++    int i;
++
++    for (i = 0; i < 500; i++)
++        p[i] = malloc(16 + i * 61), memset(p[i], i, 16 + i * 61);
++    for (i = 0; i < 500; i += 2)
++        free(p[i]);
++    p[0] = strdup("strdup");
++    printf("%s\n", p[0]);
++    printf("PATH %s\n", getenv("PATH") ? "set" : "unset");
++    printf("the last line\n");
++    return 0;
++}
+diff --git a/tests/tests2/280_run_libc_state.expect b/tests/tests2/280_run_libc_state.expect
+new file mode 100644
+index 0000000..bcd5577
+--- /dev/null
++++ b/tests/tests2/280_run_libc_state.expect
+@@ -0,0 +1,3 @@
++strdup
++PATH set
++the last line

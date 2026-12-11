@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 15:14:31 +0200
+Subject: [PATCH] tccgen: __builtin_bswap16, __builtin_bswap32 and
+ __builtin_bswap64
+
+Built from shifts, masks and ors with gen_op, which folds a constant
+argument: the result is then a constant expression, as with gcc
+(static initializers, case labels).  Otherwise the argument is stored
+into a temporary first, so it is evaluated once.  Before, these were
+implicit function declarations and the link failed.
+---
+ tccgen.c                              | 38 +++++++++++++++++++++++++++
+ tcctok.h                              |  3 +++
+ tests/tests2/211_builtin_bswap.c      | 33 +++++++++++++++++++++++
+ tests/tests2/211_builtin_bswap.expect |  6 +++++
+ 4 files changed, 80 insertions(+)
+ create mode 100644 tests/tests2/211_builtin_bswap.c
+ create mode 100644 tests/tests2/211_builtin_bswap.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index a0c3a28..97a0fd8 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -6034,6 +6034,44 @@ ST_FUNC void unary(void)
+ 	parse_builtin_params(0, "ee");
+ 	vpop();
+         break;
++    case TOK_builtin_bswap16:
++    case TOK_builtin_bswap32:
++    case TOK_builtin_bswap64:
++        /* OR of the shifted bytes: gen_op folds a constant argument, so
++           the result can be a constant expression */
++        n = 16 << (tok - TOK_builtin_bswap16);
++        parse_builtin_params(0, "e");
++        gen_cast_s(n == 64 ? VT_LLONG | VT_UNSIGNED : VT_INT | VT_UNSIGNED);
++        if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) != VT_CONST
++            && local_scope) {
++            /* evaluated once, into a temporary */
++            type = vtop->type;
++            size = type_size(&type, &align);
++            loc = (loc - size) & -align;
++            vset(&type, VT_LOCAL | VT_LVAL, loc);
++            vswap();
++            vstore();
++            vpop();
++            vset(&type, VT_LOCAL | VT_LVAL, loc);
++        }
++        vpushi(0);
++        vswap();
++        for (t = 0; t < n; t += 8) {
++            vdup();
++            vpushi(t);
++            gen_op(TOK_SHR);
++            vpushi(0xff);
++            gen_op('&');
++            vpushi(n - 8 - t);
++            gen_op(TOK_SHL);
++            vrotb(3);
++            gen_op('|');
++            vswap();
++        }
++        vpop();
++        if (n == 16)
++            gen_cast_s(VT_SHORT | VT_UNSIGNED);
++        break;
+     case TOK_builtin_types_compatible_p:
+ 	parse_builtin_params(0, "tt");
+ 	n = compare_types(&vtop[-1].type, &vtop[0].type, 1);
+diff --git a/tcctok.h b/tcctok.h
+index 2574635..73d585b 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -179,6 +179,9 @@
+      DEF(TOK_builtin_return_address, "__builtin_return_address")
+      DEF(TOK_builtin_expect, "__builtin_expect")
+      DEF(TOK_builtin_unreachable, "__builtin_unreachable")
++     DEF(TOK_builtin_bswap16, "__builtin_bswap16")
++     DEF(TOK_builtin_bswap32, "__builtin_bswap32")
++     DEF(TOK_builtin_bswap64, "__builtin_bswap64")
+      /*DEF(TOK_builtin_va_list, "__builtin_va_list")*/
+ #if defined TCC_TARGET_PE && defined TCC_TARGET_X86_64
+      DEF(TOK_builtin_va_start, "__builtin_va_start")
+diff --git a/tests/tests2/211_builtin_bswap.c b/tests/tests2/211_builtin_bswap.c
+new file mode 100644
+index 0000000..8bbd89b
+--- /dev/null
++++ b/tests/tests2/211_builtin_bswap.c
+@@ -0,0 +1,33 @@
++#include <stdio.h>
++
++/* constant expressions */
++static unsigned short s16 = __builtin_bswap16(0x1234);
++static unsigned s32 = __builtin_bswap32(0x12345678);
++static unsigned long long s64 = __builtin_bswap64(0x0123456789abcdefULL);
++static char a[__builtin_bswap32(0x01000000)];
++
++unsigned short f16(unsigned short x) { return __builtin_bswap16(x); }
++unsigned f32(unsigned x) { return __builtin_bswap32(x); }
++unsigned long long f64(unsigned long long x) { return __builtin_bswap64(x); }
++
++int main(void)
++{
++    unsigned v[2] = { 0x11223344, 0x55667788 }, *p = v;
++    unsigned long long w[2] = { 0x1122334455667788ULL, 0 }, *q = w;
++    volatile unsigned short h = 0xaabb;
++    int n = 0;
++
++    printf("%x %x %llx %d\n", s16, s32, s64, (int)sizeof a);
++    printf("%x %x %llx\n", f16(0xff01), f32(0xdeadbeef), f64(0xfedcba9876543210ULL));
++    /* the argument is evaluated once */
++    printf("%x ", __builtin_bswap32(*p++));
++    printf("%llx ", __builtin_bswap64(*q++));
++    printf("%x %d %d\n", __builtin_bswap16(h), (int)(p - v), (int)(q - w));
++    printf("%x %d\n", __builtin_bswap32(n++ + 0x100), n);
++    switch (0x78563412) {
++    case __builtin_bswap32(0x12345678): printf("case\n");
++    }
++    printf("%d %d %d\n", (int)sizeof __builtin_bswap16(0),
++           (int)sizeof __builtin_bswap32(0), (int)sizeof __builtin_bswap64(0));
++    return 0;
++}
+diff --git a/tests/tests2/211_builtin_bswap.expect b/tests/tests2/211_builtin_bswap.expect
+new file mode 100644
+index 0000000..4314e54
+--- /dev/null
++++ b/tests/tests2/211_builtin_bswap.expect
+@@ -0,0 +1,6 @@
++3412 78563412 efcdab8967452301 1
++1ff efbeadde 1032547698badcfe
++44332211 8877665544332211 bbaa 1 1
++10000 1
++case
++2 4 8

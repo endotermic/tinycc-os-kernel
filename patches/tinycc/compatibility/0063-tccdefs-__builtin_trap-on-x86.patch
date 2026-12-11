@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 15:15:16 +0200
+Subject: [PATCH] tccdefs: __builtin_trap on x86
+
+ud2, as gcc does.  Before, it was an implicit function declaration and
+the link failed.
+---
+ include/tccdefs.h                    |  3 +++
+ tests/tests2/212_builtin_trap.c      | 18 ++++++++++++++++++
+ tests/tests2/212_builtin_trap.expect |  1 +
+ tests/tests2/Makefile                |  2 ++
+ 4 files changed, 24 insertions(+)
+ create mode 100644 tests/tests2/212_builtin_trap.c
+ create mode 100644 tests/tests2/212_builtin_trap.expect
+
+diff --git a/include/tccdefs.h b/include/tccdefs.h
+index b65c6f3..227d6a2 100644
+--- a/include/tccdefs.h
++++ b/include/tccdefs.h
+@@ -214,6 +214,9 @@
+     /* hints only */
+     #define __builtin_prefetch(addr, ...) ((void)(addr))
+     #define __builtin_expect_with_probability(expr, c, prob) __builtin_expect(expr, c)
++#if defined __i386__ || defined __x86_64__
++    #define __builtin_trap() __asm__ __volatile__ ("ud2")
++#endif
+ #if !defined __linux__ && !defined _WIN32
+     /* used by math.h */
+     #define __builtin_huge_val() 1e500
+diff --git a/tests/tests2/212_builtin_trap.c b/tests/tests2/212_builtin_trap.c
+new file mode 100644
+index 0000000..26a29ab
+--- /dev/null
++++ b/tests/tests2/212_builtin_trap.c
+@@ -0,0 +1,18 @@
++#include <stdio.h>
++#include <signal.h>
++#include <unistd.h>
++#include <sys/wait.h>
++
++int main(void)
++{
++    int status;
++    pid_t pid = fork();
++
++    if (pid == 0) {
++        __builtin_trap();
++        _exit(0);
++    }
++    waitpid(pid, &status, 0);
++    printf("%d\n", WIFSIGNALED(status) && WTERMSIG(status) == SIGILL);
++    return 0;
++}
+diff --git a/tests/tests2/212_builtin_trap.expect b/tests/tests2/212_builtin_trap.expect
+new file mode 100644
+index 0000000..d00491f
+--- /dev/null
++++ b/tests/tests2/212_builtin_trap.expect
+@@ -0,0 +1 @@
++1
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 0ffce67..6293df2 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -36,6 +36,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
+  SKIP += 192_shift_by_one.test # x86 code
++ SKIP += 212_builtin_trap.test # ud2
+ endif
+ ifeq ($(CONFIG_backtrace),no)
+  SKIP += 113_btdll.test
+@@ -69,6 +70,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 148_linker_symbols.test # ELF linker tests
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
++ SKIP += 212_builtin_trap.test # fork
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+  SKIP += 106_versym.test # no pthread_condattr_setpshared

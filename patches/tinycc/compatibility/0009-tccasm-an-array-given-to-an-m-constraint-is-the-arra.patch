@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 12:49:55 +0200
+Subject: [PATCH] tccasm: an array given to an "m" constraint is the array
+ object
+
+An array operand was substituted as its address, "$g" or a local's
+offset without the frame register, so "movl %1, %0" : "=r"(a) : "m"(g)
+failed with "bad operand".  Substitute the array object, as gcc does.
+---
+ tccasm.c                              |  2 ++
+ tests/tests2/171_asm_array_mem.c      | 18 ++++++++++++++++++
+ tests/tests2/171_asm_array_mem.expect |  2 ++
+ tests/tests2/Makefile                 |  1 +
+ 4 files changed, 23 insertions(+)
+ create mode 100644 tests/tests2/171_asm_array_mem.c
+ create mode 100644 tests/tests2/171_asm_array_mem.expect
+
+diff --git a/tccasm.c b/tccasm.c
+index 81177f3..008b9f1 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -1256,6 +1256,8 @@ static void subst_asm_operands(ASMOperand *operands, int nb_operands,
+                     sv.r = op->reg;
+                     if (op->is_memory)
+                       sv.r |= VT_LVAL;
++                } else if ((sv.type.t & VT_ARRAY) && strchr(op->constraint, 'm')) {
++                    sv.r |= VT_LVAL; /* the array object, not its address */
+                 }
+                 subst_asm_operand(out_str, &sv, modifier);
+             }
+diff --git a/tests/tests2/171_asm_array_mem.c b/tests/tests2/171_asm_array_mem.c
+new file mode 100644
+index 0000000..8dbbd83
+--- /dev/null
++++ b/tests/tests2/171_asm_array_mem.c
+@@ -0,0 +1,18 @@
++/* an array given to an "m" constraint is the array object */
++
++#include <stdio.h>
++
++unsigned g[2] = { 0x10, 0 };
++
++int main(void)
++{
++    unsigned l[2] = { 0, 0x20 };
++    unsigned a, b;
++
++    __asm__("movl %1, %0" : "=r"(a) : "m"(g));
++    __asm__("movl 4+%1, %0" : "=r"(b) : "m"(l));
++    printf("%x %x\n", a, b);
++    __asm__("movl %1, %0" : "=m"(g) : "r"(7u));
++    printf("%x\n", g[0]);
++    return 0;
++}
+diff --git a/tests/tests2/171_asm_array_mem.expect b/tests/tests2/171_asm_array_mem.expect
+new file mode 100644
+index 0000000..d6b8aa5
+--- /dev/null
++++ b/tests/tests2/171_asm_array_mem.expect
+@@ -0,0 +1,2 @@
++10 20
++7
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 5104893..0f2e29b 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -24,6 +24,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 127_asm_goto.test    # hardcodes x86 asm
+  SKIP += 161_asm_hash_comment.test # x86 asm
+  SKIP += 170_asm_regvar_twice.test # x86 asm
++ SKIP += 171_asm_array_mem.test # x86 asm
+ endif
+ ifeq ($(CONFIG_backtrace),no)
+  SKIP += 113_btdll.test

@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 11:58:01 +0200
+Subject: [PATCH] x86_64-asm: fix swapgs
+
+swapgs is 0f 01 f8, but was defined as 0f 01 /7 with OPC_MODRM, so
+"swapgs" failed with "bad MODR/M opcode without operands".  Make it
+an OPC_0F01 entry like vmcall and friends.
+
+Add tests2/159_x86_64_asm, which prints the encoding of x86_64
+instructions so they can be compared with GNU as.
+---
+ tests/tests2/159_x86_64_asm.c      | 34 ++++++++++++++++++++++++++++++
+ tests/tests2/159_x86_64_asm.expect |  1 +
+ tests/tests2/Makefile              |  3 +++
+ x86_64-asm.h                       |  2 +-
+ 4 files changed, 39 insertions(+), 1 deletion(-)
+ create mode 100644 tests/tests2/159_x86_64_asm.c
+ create mode 100644 tests/tests2/159_x86_64_asm.expect
+
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+new file mode 100644
+index 0000000..79d2f8d
+--- /dev/null
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -0,0 +1,34 @@
++/* x86_64 instruction encodings, compared with GNU as */
++
++#include <stdio.h>
++
++#ifdef __leading_underscore
++# define _ "_"
++#else
++# define _
++#endif
++
++#define INSNS \
++    I(swapgs, "swapgs")
++
++#define I(n, s) extern unsigned char n[], n##_end[];
++INSNS
++#undef I
++#define I(n, s) _#n ":" s "\n" _#n "_end:\n"
++__asm__(".data\n" INSNS ".text\n");
++#undef I
++
++static void dump(const char *s, unsigned char *p, unsigned char *e)
++{
++    printf("%s:", s);
++    while (p < e)
++        printf(" %02x", *p++);
++    printf("\n");
++}
++
++int main(void)
++{
++#define I(n, s) dump(s, n, n##_end);
++    INSNS
++    return 0;
++}
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+new file mode 100644
+index 0000000..4c16099
+--- /dev/null
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -0,0 +1 @@
++swapgs: 0f 01 f8
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 44fcc58..9c259fd 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -15,6 +15,9 @@ endif
+ ifeq (,$(filter i386,$(ARCH)))
+  SKIP += 98_al_ax_extend.test 99_fastcall.test
+ endif
++ifneq (-$(ARCH)-,-x86_64-)
++ SKIP += 159_x86_64_asm.test # x86_64 asm
++endif
+ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 85_asm-outside-function.test # x86 asm
+  SKIP += 127_asm_goto.test    # hardcodes x86 asm
+diff --git a/x86_64-asm.h b/x86_64-asm.h
+index f260484..d671243 100644
+--- a/x86_64-asm.h
++++ b/x86_64-asm.h
+@@ -44,6 +44,7 @@
+     DEF_ASM_OP0L(vmlaunch, 0xc2, 0, OPC_0F01)
+     DEF_ASM_OP0L(vmresume, 0xc3, 0, OPC_0F01)
+     DEF_ASM_OP0L(vmxoff, 0xc4, 0, OPC_0F01)
++    DEF_ASM_OP0L(swapgs, 0xf8, 0, OPC_0F01)
+ 
+      /* strings */
+ ALT(DEF_ASM_OP0L(cmpsb, 0xa6, 0, OPC_BWLX))
+@@ -394,7 +395,6 @@ ALT(DEF_ASM_OP1(str, 0x660f00, 1, OPC_MODRM, OPT_REG16))
+ ALT(DEF_ASM_OP1(str, 0x0f00, 1, OPC_MODRM | OPC_48, OPT_REG64))
+     DEF_ASM_OP1(verr, 0x0f00, 4, OPC_MODRM, OPT_REG | OPT_EA)
+     DEF_ASM_OP1(verw, 0x0f00, 5, OPC_MODRM, OPT_REG | OPT_EA)
+-    DEF_ASM_OP0L(swapgs, 0x0f01, 7, OPC_MODRM)
+ 
+     /* 486 */
+     /* bswap can't be applied to 16bit regs */

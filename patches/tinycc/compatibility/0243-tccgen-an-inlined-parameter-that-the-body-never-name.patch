@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 11:52:09 +0200
+Subject: [PATCH] tccgen: an inlined parameter that the body never names gets
+ no store
+
+    static const struct fops fops = { show };  (show calls get_aux)
+    static inline void *create(const char *name, const void *fops)
+    {
+        return ERR_PTR(-ENODEV);
+    }
+    ... create("x", &fops) ...
+
+referenced get_aux, which exists only in another configuration: with
+gcc the stub is inlined, nothing refers to fops, and fops and show
+go.  inline_call() now also takes a static function of at most 192
+token words given a constant or an address for a parameter that its
+body never names, and such an argument gets no local and no store.
+---
+ tcc.h                                        |  1 +
+ tccgen.c                                     | 17 ++++++++--
+ tests/tests2/306_inline_unnamed_param.c      | 33 ++++++++++++++++++++
+ tests/tests2/306_inline_unnamed_param.expect |  2 ++
+ 4 files changed, 50 insertions(+), 3 deletions(-)
+ create mode 100644 tests/tests2/306_inline_unnamed_param.c
+ create mode 100644 tests/tests2/306_inline_unnamed_param.expect
+
+diff --git a/tcc.h b/tcc.h
+index c3ca672..23ca053 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -704,6 +704,7 @@ typedef struct InlineFunc {
+     char busy; /* being compiled or inlined */
+     signed char inl; /* inline_call(): 1 yes, -1 no, 0 not known yet */
+     unsigned cond; /* bit i: the body tests parameter i (inline_call()) */
++    unsigned named; /* bit i: the body names parameter i */
+     char kcond; /* the body has an if of constant condition */
+     char filename[1];
+ } InlineFunc;
+diff --git a/tccgen.c b/tccgen.c
+index cfec5e0..6863728 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -8640,17 +8640,23 @@ static int inline_call(int nb_args)
+                      && (tok == '?' || tok == TOK_LAND || tok == TOK_LOR
+                          || tok == TOK_EQ || tok == TOK_NE))
+                 v = prev;
+-            for (i = 0, sa = fn->ftype->next; v && sa && i < 32; sa = sa->next, i++)
++            for (i = 0, sa = fn->ftype->next; sa && i < 32; sa = sa->next, i++) {
+                 if ((sa->v & ~SYM_FIELD) == v)
+                     fn->cond |= 1u << i;
++                if ((sa->v & ~SYM_FIELD) == tok && prev != '.' && prev != TOK_ARROW)
++                    fn->named |= 1u << i;
++            }
+         }
+         end_macro();
+         next();
+     }
+     /* or a small one with an if of constant condition (a helper of a
+-       configuration: what it guards may not exist in this one) */
++       configuration: what it guards may not exist in this one), or given
++       a constant or an address that it ignores (a stub: the address
++       must not keep what it points to) */
+     if (fn->inl < 0 || (!fs->f.func_alwinl && !(cst & fn->cond)
+-                        && !(fn->kcond && fn->func_str->len <= 192)))
++                        && !((fn->kcond || (cst & ~fn->named))
++                             && fn->func_str->len <= 192)))
+         return 0;
+ 
+     /* no value in a register across the body, as across a call */
+@@ -8706,6 +8712,11 @@ static int inline_call(int nb_args)
+         for (sa = fn->ftype->next, size = i; size--; sa = sa->next)
+             ;
+         t = sa->type;
++        if (i < 32 && !(fn->named & 1u << i)
++            && (vtop->r & (VT_VALMASK | VT_LVAL)) == VT_CONST) {
++            vpop(); /* not even a reference to the symbol */
++            continue;
++        }
+         size = type_size(&t, &align);
+         loc = (loc - size) & -align;
+         s = sym_push(sa->v & ~SYM_FIELD, &t, VT_LOCAL | VT_LVAL, loc);
+diff --git a/tests/tests2/306_inline_unnamed_param.c b/tests/tests2/306_inline_unnamed_param.c
+new file mode 100644
+index 0000000..91622fd
+--- /dev/null
++++ b/tests/tests2/306_inline_unnamed_param.c
+@@ -0,0 +1,33 @@
++/* a small static function given an address for a parameter that it
++   does not name is compiled in place and the argument gets no store,
++   as with gcc: nothing refers to the static structure, which goes with
++   the static function it points to */
++#include <stdio.h>
++
++struct fops { int (*show)(void); };
++extern void *undefined_fn(void);
++
++static int pin_show(void) { return (int)(long)undefined_fn(); }
++static const struct fops pin_fops = { pin_show };
++
++static inline void *create_aux(const char *name, void *data, const void *fops)
++{
++    return (void *)-19L; /* the stub of a configuration */
++}
++
++/* a parameter that the body names keeps its value */
++static inline long pick(long a, const void *unused, long b) { return a * 10 + b; }
++
++static int calls;
++static long side(void) { return ++calls; }
++
++int main(void)
++{
++    int d = 1;
++    long r = (long)create_aux("pin", &d, &pin_fops);
++
++    printf("%ld %ld\n", r, pick(4, &pin_fops, 2));
++    r = pick(0, (void *)side(), 1); /* its side effect stays */
++    printf("%ld %d\n", r, calls);
++    return 0;
++}
+diff --git a/tests/tests2/306_inline_unnamed_param.expect b/tests/tests2/306_inline_unnamed_param.expect
+new file mode 100644
+index 0000000..96dea65
+--- /dev/null
++++ b/tests/tests2/306_inline_unnamed_param.expect
+@@ -0,0 +1,2 @@
++-19 42
++1 1

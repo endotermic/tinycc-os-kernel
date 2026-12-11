@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 13:25:02 +0200
+Subject: [PATCH] x86-asm: a displacement that starts with a parenthesis
+
+"(1+2)*4(%rsi)" was read as the displacement (1+2) and a bad operand.
+The whole expression is the displacement now (the kernel's SHA-256
+code: "(\i + 12)*4(%rsi)").
+---
+ i386-asm.c                         | 7 +++----
+ tests/tests2/159_x86_64_asm.c      | 5 ++++-
+ tests/tests2/159_x86_64_asm.expect | 3 +++
+ tests/tests2/232_i386_asm.c        | 4 +++-
+ tests/tests2/232_i386_asm.expect   | 2 ++
+ 5 files changed, 15 insertions(+), 6 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 760095c..eb0d730 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -499,11 +499,10 @@ static void parse_operand(TCCState *s1, Operand *op)
+                 op->e.v = 0;
+                 op->e.sym = NULL;
+             } else {
+-                /* bracketed offset expression */
++                /* an offset expression that starts with a parenthesis:
++                   (12), (1+2)*4 */
++                unget_tok('(');
+                 asm_expr(s1, &e);
+-                if (tok != ')')
+-                    expect(")");
+-                next();
+                 op->e.v = e.v;
+                 op->e.sym = e.sym;
+             }
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 54a0c52..5313250 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -163,7 +163,10 @@
+     I(callseg1, "call *%gs:16") \
+     I(callseg2, "jmp *%fs:(%rax)") \
+     I(idx1, "mov (,%rax,8),%rbx") \
+-    I(idx2, "lea (, %r9, 2),%rax")
++    I(idx2, "lea (, %r9, 2),%rax") \
++    I(par1, "mov (1+2)*4(%rsi),%eax") \
++    I(par2, "mov (4)+8(%rsi,%rax,2),%eax") \
++    I(par3, "mov (12),%eax")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 2335910..59aca63 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -154,3 +154,6 @@ call *%gs:16: 65 ff 14 25 10 00 00 00
+ jmp *%fs:(%rax): 64 ff 20
+ mov (,%rax,8),%rbx: 48 8b 1c c5 00 00 00 00
+ lea (, %r9, 2),%rax: 4a 8d 04 4d 00 00 00 00
++mov (1+2)*4(%rsi),%eax: 8b 46 0c
++mov (4)+8(%rsi,%rax,2),%eax: 8b 44 46 0c
++mov (12),%eax: 8b 04 25 0c 00 00 00
+diff --git a/tests/tests2/232_i386_asm.c b/tests/tests2/232_i386_asm.c
+index f752ad5..e76cc7a 100644
+--- a/tests/tests2/232_i386_asm.c
++++ b/tests/tests2/232_i386_asm.c
+@@ -107,7 +107,9 @@
+     I(callseg2, "jmp *%fs:(%eax)") \
+     I(callseg3, "call *%es:4(%ebx,%ecx,2)") \
+     I(idx1, "leal (,%ecx,4),%ecx") \
+-    I(idx2, "lea 8(,%ecx,2),%edx")
++    I(idx2, "lea 8(,%ecx,2),%edx") \
++    I(par1, "mov (1+2)*4(%esi),%eax") \
++    I(par2, "mov (8-2)*(1+1)(%esi),%eax")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/232_i386_asm.expect b/tests/tests2/232_i386_asm.expect
+index 332f184..4beaf59 100644
+--- a/tests/tests2/232_i386_asm.expect
++++ b/tests/tests2/232_i386_asm.expect
+@@ -104,3 +104,5 @@ jmp *%fs:(%eax): 64 ff 20
+ call *%es:4(%ebx,%ecx,2): 26 ff 54 4b 04
+ leal (,%ecx,4),%ecx: 8d 0c 8d 00 00 00 00
+ lea 8(,%ecx,2),%edx: 8d 14 4d 08 00 00 00
++mov (1+2)*4(%esi),%eax: 8b 46 0c
++mov (8-2)*(1+1)(%esi),%eax: 8b 46 0c

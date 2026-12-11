@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 18:17:32 +0200
+Subject: [PATCH] i386-asm: the immediate of pushw
+
+    pushw $0x1234
+
+was 66 68 followed by a 32-bit immediate, which the CPU decodes as
+pushw $0x1234 and two more bytes of code.  The immediate of a 16-bit
+operation is 16 bits.
+---
+ i386-asm.c                       | 4 ++++
+ tests/tests2/232_i386_asm.c      | 6 +++++-
+ tests/tests2/232_i386_asm.expect | 4 ++++
+ 3 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index aa00fb9..1ed0cdd 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1217,6 +1217,10 @@ again:
+                 else
+                     v = OP_IM64;
+             }
++            /* the immediate of a 16-bit operation (pushw $imm) */
++            if (v == OP_IM32 && (pa->op_type[i] & 0x1f) == OPT_IM32
++                && (pa->instr_type & OPC_WLX) && s == 1)
++                v = OP_IM16;
+ 
+             if ((v & (OP_IM8 | OP_IM8S | OP_IM16)) && ops[i].e.sym)
+                 tcc_error("cannot relocate");
+diff --git a/tests/tests2/232_i386_asm.c b/tests/tests2/232_i386_asm.c
+index de25d3c..13177f2 100644
+--- a/tests/tests2/232_i386_asm.c
++++ b/tests/tests2/232_i386_asm.c
+@@ -9,7 +9,11 @@
+     I(add4, "and $0xf,%ax") \
+     I(add5, "add $1,%al") \
+     I(add6, "add $0x1234,%eax") \
+-    I(add7, "adc $0x80,%eax")
++    I(add7, "adc $0x80,%eax") \
++    I(push1, "pushw $0x1234") \
++    I(push2, "pushw $1") \
++    I(push3, "pushl $0x12345") \
++    I(push4, "push $0x1234")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/232_i386_asm.expect b/tests/tests2/232_i386_asm.expect
+index 1b6c364..355badb 100644
+--- a/tests/tests2/232_i386_asm.expect
++++ b/tests/tests2/232_i386_asm.expect
+@@ -5,3 +5,7 @@ and $0xf,%ax: 66 83 e0 0f
+ add $1,%al: 04 01
+ add $0x1234,%eax: 05 34 12 00 00
+ adc $0x80,%eax: 15 80 00 00 00
++pushw $0x1234: 66 68 34 12
++pushw $1: 66 6a 01
++pushl $0x12345: 68 45 23 01 00
++push $0x1234: 68 34 12 00 00

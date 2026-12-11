@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 17:25:15 +0200
+Subject: [PATCH] tccasm: .octa
+
+128-bit integers, decimal, hex, octal or binary, maybe negated, as
+GNU as.  The value is built in four 32-bit words, so tcc needs no
+__int128 for it.  The SHA code of busybox has its shuffle masks in
+.octa.
+---
+ tccasm.c                         | 41 ++++++++++++++++++++++++++++++++
+ tcctok.h                         |  1 +
+ tests/tests2/189_asm_data.c      |  5 +++-
+ tests/tests2/189_asm_data.expect |  3 +++
+ 4 files changed, 49 insertions(+), 1 deletion(-)
+
+diff --git a/tccasm.c b/tccasm.c
+index cbbafaf..12d6890 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -618,6 +618,47 @@ static void asm_parse_directive(TCCState *s1, int global)
+         }
+         break;
+ #endif
++    case TOK_ASMDIR_octa:
++        /* 128-bit integers, in four 32-bit words (no __int128 needed) */
++        next();
++        for(;;) {
++            uint32_t w[4] = { 0 };
++            uint64_t c;
++            const char *p;
++            int neg = 0, base = 10, d, i;
++
++            if (tok == '-')
++                neg = 1, next();
++            if (tok != TOK_PPNUM)
++                tcc_error("128 bit constant expected");
++            p = tokc.str.data;
++            if (p[0] == '0' && (p[1] | 0x20) == 'x')
++                base = 16, p += 2;
++            else if (p[0] == '0' && (p[1] | 0x20) == 'b')
++                base = 2, p += 2;
++            else if (p[0] == '0')
++                base = 8;
++            for (; *p; p++) {
++                d = isnum(*p) ? *p - '0' : (*p | 0x20) - 'a' + 10;
++                if (d < 0 || d >= base)
++                    tcc_error("invalid 128 bit constant");
++                for (c = d, i = 0; i < 4; i++)
++                    c += (uint64_t)w[i] * base, w[i] = c, c >>= 32;
++            }
++            for (c = neg, i = 0; neg && i < 4; i++)
++                c += (uint32_t)~w[i], w[i] = c, c >>= 32;
++            next();
++            if (sec->sh_type != SHT_NOBITS) {
++                for (i = 0; i < 4; i++)
++                    gen_le32(w[i]);
++            } else {
++                ind += 16;
++            }
++            if (tok != ',')
++                break;
++            next();
++        }
++        break;
+     case TOK_ASMDIR_byte:
+         size = 1;
+         goto asm_data;
+diff --git a/tcctok.h b/tcctok.h
+index af9d6b3..8ca94cf 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -436,6 +436,7 @@
+  DEF_ASMDIR(endr)
+  DEF_ASMDIR(org)
+  DEF_ASMDIR(quad)
++ DEF_ASMDIR(octa)
+ #if PTR_SIZE == 4
+  DEF_ASMDIR(code16)
+  DEF_ASMDIR(code32)
+diff --git a/tests/tests2/189_asm_data.c b/tests/tests2/189_asm_data.c
+index 094ff27..a86f8d2 100644
+--- a/tests/tests2/189_asm_data.c
++++ b/tests/tests2/189_asm_data.c
+@@ -28,7 +28,10 @@
+     I(shift6, "shr %eax") \
+     I(sal1, "sal $3, %eax") \
+     I(sal2, "salb $1, %al") \
+-    I(sal3, "sall %cl, %ebx")
++    I(sal3, "sall %cl, %ebx") \
++    I(octa1, ".octa 0x000102030405060708090a0b0c0d0e0f") \
++    I(octa2, ".octa 1234567890123456789012345678901234567, -1") \
++    I(octa3, ".octa 0b101, 017, -0x10000000000000000")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ ITEMS
+diff --git a/tests/tests2/189_asm_data.expect b/tests/tests2/189_asm_data.expect
+index f51046e..7bd7a7f 100644
+--- a/tests/tests2/189_asm_data.expect
++++ b/tests/tests2/189_asm_data.expect
+@@ -20,3 +20,6 @@ shr %eax: d1 e8
+ sal $3, %eax: c1 e0 03
+ salb $1, %al: d0 e0
+ sall %cl, %ebx: d3 e3
++.octa 0x000102030405060708090a0b0c0d0e0f: 0f 0e 0d 0c 0b 0a 09 08 07 06 05 04 03 02 01 00
++.octa 1234567890123456789012345678901234567, -1: 87 4b 9f 7c 6e 8e 3a 2d b5 9e 66 7e e5 c4 ed 00 ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
++.octa 0b101, 017, -0x10000000000000000: 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0f 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ff ff ff ff ff ff ff ff

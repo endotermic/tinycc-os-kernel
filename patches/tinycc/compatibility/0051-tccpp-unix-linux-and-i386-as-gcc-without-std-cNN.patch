@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 14:44:43 +0200
+Subject: [PATCH] tccpp: unix, linux and i386, as gcc without -std=cNN
+
+gcc defines them besides __unix__, __linux__ and __i386__ unless
+-std=cNN asks for the strict mode.  busybox's platform.h tests
+"defined(i386)" to make FAST_FUNC regparm(3): with tcc its C code
+was cdecl while its SHA-NI assembly expected the arguments in
+registers, and sha1sum and sha256sum crashed on i386.
+---
+ libtcc.c                           |  1 +
+ tcc.h                              |  1 +
+ tccpp.c                            | 12 ++++++++++++
+ tests/tests2/200_gnu_macros.c      | 21 +++++++++++++++++++++
+ tests/tests2/200_gnu_macros.expect |  2 ++
+ tests/tests2/Makefile              |  4 ++++
+ 6 files changed, 41 insertions(+)
+ create mode 100644 tests/tests2/200_gnu_macros.c
+ create mode 100644 tests/tests2/200_gnu_macros.expect
+
+diff --git a/libtcc.c b/libtcc.c
+index d6fbb1d..5517ed4 100644
+--- a/libtcc.c
++++ b/libtcc.c
+@@ -2061,6 +2061,7 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
+         case TCC_OPTION_std:
+             if (strcmp(optarg, "=c11") == 0 || strcmp(optarg, "=gnu11") == 0)
+                 s->cversion = 201112;
++            s->std_strict = optarg[1] == 'c';
+             break;
+         case TCC_OPTION_shared:
+             x = TCC_OUTPUT_DLL;
+diff --git a/tcc.h b/tcc.h
+index 9c10ff6..1896fc9 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -750,6 +750,7 @@ struct TCCState {
+     unsigned char option_pthread; /* -pthread option */
+     unsigned char enable_new_dtags; /* -Wl,--enable-new-dtags */
+     unsigned int  cversion; /* supported C ISO version, 199901 (the default), 201112, ... */
++    unsigned char std_strict; /* -std=cNN, not gnuNN */
+ 
+     /* C language options */
+     unsigned char char_is_unsigned;
+diff --git a/tccpp.c b/tccpp.c
+index ead8ed0..8e7da64 100644
+--- a/tccpp.c
++++ b/tccpp.c
+@@ -3670,6 +3670,18 @@ static void tcc_predefs(TCCState *s1, CString *cs, int is_asm)
+     cstr_printf(cs, "#define __TINYC__ 9%.2s\n", &TCC_VERSION[4]);
+     putdefs(cs, target_machine_defs);
+     putdefs(cs, target_os_defs);
++    if (!s1->std_strict) {
++        /* as gcc without -std=cNN */
++#ifndef TCC_TARGET_PE
++        putdef(cs, "unix");
++#endif
++#ifdef TARGETOS_Linux
++        putdef(cs, "linux");
++#endif
++#ifdef TCC_TARGET_I386
++        putdef(cs, "i386");
++#endif
++    }
+ 
+ #ifdef TCC_TARGET_ARM
+     if (s1->float_abi == ARM_HARD_FLOAT)
+diff --git a/tests/tests2/200_gnu_macros.c b/tests/tests2/200_gnu_macros.c
+new file mode 100644
+index 0000000..c791f71
+--- /dev/null
++++ b/tests/tests2/200_gnu_macros.c
+@@ -0,0 +1,21 @@
++/* unix, linux and i386, as with gcc: not with -std=cNN */
++#include <stdio.h>
++
++#if defined unix || defined linux || defined i386
++int gnu = 1;
++#else
++int gnu = 0;
++#endif
++
++int main(void)
++{
++    int same = 1;
++#if defined unix != defined __unix__ || defined linux != defined __linux__
++    same = 0;
++#endif
++#if defined i386 != defined __i386__
++    same = 0;
++#endif
++    printf("%d %d\n", gnu, gnu ? same : 1);
++    return 0;
++}
+diff --git a/tests/tests2/200_gnu_macros.expect b/tests/tests2/200_gnu_macros.expect
+new file mode 100644
+index 0000000..7d62656
+--- /dev/null
++++ b/tests/tests2/200_gnu_macros.expect
+@@ -0,0 +1,2 @@
++1 1
++0 1
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 7bd9b99..a7ba919 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -63,6 +63,7 @@ ifeq (-$(CONFIG_WIN32)-$(CONFIG_i386)$(CONFIG_arm)-,--yes-)
+ endif
+ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 106_versym.test # No pthread support
++ SKIP += 200_gnu_macros.test # no unix, linux, i386 on win64
+  SKIP += 114_bound_signal.test # No pthread support
+  SKIP += 117_builtins.test # win32 port doesn't define __builtins
+  SKIP += 148_linker_symbols.test # ELF linker tests
+@@ -148,6 +149,9 @@ GEN-ALWAYS =
+ 
+ # this test needs pthread
+ 197_short_wchar.test: FLAGS += -fshort-wchar
++200_gnu_macros.test: T1 = ( $(TCC) $1 -o $*.exe && ./$*.exe && \
++    $(TCC) -std=c11 $1 -o $*.exe && ./$*.exe )
++
+ 106_versym.test: FLAGS += -pthread
+ 106_versym.test: NORUN = true
+ 

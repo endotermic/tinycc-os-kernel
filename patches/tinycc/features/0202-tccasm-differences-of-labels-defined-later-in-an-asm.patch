@@ -1,0 +1,603 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 19:38:56 +0200
+Subject: [PATCH] tccasm: differences of labels defined later in an asm
+ statement
+
+    __asm__("771: nop\n772:\n"
+            ".skip -(((775f-774f)-(772b-771b)) > 0) * "
+            "((775f-774f)-(772b-771b)),0x90\n"
+            ".pushsection .altinstr_replacement\n"
+            "774: ...\n775:\n.popsection");
+
+(the padding of the Linux kernel's ALTERNATIVE() macros), ".byte
+2f-1f", "mov $(1f-0f), %eax" or ".long .Lend - .Lstart" with the
+labels after them gave "invalid operation with label".  GNU as
+computes such differences when it relaxes the code at the end.
+
+tcc assembles the statement again instead.  The first pass records
+where the labels are defined and takes 0 for the differences it
+cannot compute; the next passes use the values of the pass before
+(a forward local label gets the next definition of its number), until
+the labels do not move any more.  Before each pass the output of the
+one before is dropped: the data and relocations of the sections, the
+labels it defined (a named one gets back its value before, the
+numeric ones and the symbols it gave a value again are forgotten, so
+that "1b" finds the label before the statement), the macros it
+defined, the \@ counter, the code mode and the DWARF line program.
+A pass makes the labels that hide others again as the same symbols,
+so that no ELF symbol of a dropped pass stays behind.
+
+A subtraction of a label of the current section defined later is
+PC-relative as with one defined before (".long sym - 1f").
+---
+ tcc.h                                    |   1 +
+ tccasm.c                                 | 325 ++++++++++++++++++++++-
+ tccdbg.c                                 |  18 ++
+ tests/tests2/271_asm_later_labels.c      |  71 +++++
+ tests/tests2/271_asm_later_labels.expect |  10 +
+ tests/tests2/Makefile                    |   6 +-
+ 6 files changed, 415 insertions(+), 16 deletions(-)
+ create mode 100644 tests/tests2/271_asm_later_labels.c
+ create mode 100644 tests/tests2/271_asm_later_labels.expect
+
+diff --git a/tcc.h b/tcc.h
+index df05899..6206770 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -1883,6 +1883,7 @@ ST_FUNC void tcc_debug_eincl(TCCState *s1);
+ ST_FUNC void tcc_debug_newfile(TCCState *s1);
+ 
+ ST_FUNC void tcc_debug_line(TCCState *s1);
++ST_FUNC void tcc_debug_line_state(TCCState *s1, int *state, int restore);
+ ST_FUNC void tcc_add_debug_info(TCCState *s1, Sym *s, Sym *e);
+ ST_FUNC void tcc_debug_funcstart(TCCState *s1, Sym *sym);
+ ST_FUNC void tcc_debug_prolog_epilog(TCCState *s1, int value);
+diff --git a/tccasm.c b/tccasm.c
+index 7e1b4b9..d5b9005 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -29,6 +29,15 @@ static int tcc_assemble_internal(TCCState *s1, int do_preprocess, int global);
+ static Sym* asm_new_label(TCCState *s1, int label, int is_local);
+ static Sym* asm_new_label1(TCCState *s1, int label, int is_local, int sh_num, int value);
+ 
++static int asm_is_local_label(int v);
++static void asm_pass_predict(Sym *sym, int label);
++static int asm_pass_resolve(ExprValue *pe, ExprValue *e2);
++static int asm_pass_lookup(Sym *sym, int *sh_num, int *value);
++static void asm_pass_label(Sym *sym, int label, int sh_num, int value,
++                           int restore, ElfSym *old, int old_type);
++static Sym *asm_pass_label_push(int label);
++static void asm_pass_free(void);
++
+ #if PTR_SIZE == 8
+ /* output constant with relocation if 'r & VT_SYM' is true */
+ ST_FUNC void gen_addr64(int r, Sym *sym, int64_t c)
+@@ -184,8 +193,9 @@ static void asm_expr_unary(TCCState *s1, ExprValue *pe)
+                 /* forward */
+                 if (!sym || (sym->c && elfsym(sym)->st_shndx != SHN_UNDEF)) {
+                     /* if the last label is defined, then define a new one */
+-		    sym = asm_label_push(label);
++		    sym = asm_pass_label_push(label);
+                 }
++                asm_pass_predict(sym, label);
+             }
+ 	    pe->v = 0;
+ 	    pe->sym = sym;
+@@ -386,19 +396,21 @@ static inline void asm_expr_sum(TCCState *s1, ExprValue *pe)
+ 		pe->sym = NULL; /* same symbols can be subtracted to NULL */
+ 	    } else {
+ 		ElfSym *esym1, *esym2;
++		int sh2, v2;
+ 		esym1 = elfsym(pe->sym);
+ 		esym2 = elfsym(e2.sym);
+-		if (!esym2)
+-		    goto cannot_relocate;
+-		if (esym1 && esym1->st_shndx == esym2->st_shndx
++		if (esym1 && esym2 && esym1->st_shndx == esym2->st_shndx
+ 		    && esym1->st_shndx != SHN_UNDEF) {
+ 		    /* we also accept defined symbols in the same section */
+ 		    pe->v += (int)(esym1->st_value - esym2->st_value);
+ 		    pe->sym = NULL;
+-		} else if (esym2->st_shndx == cur_text_section->sh_num) {
++		} else if (asm_pass_resolve(pe, &e2)) {
++		    /* labels of one section, one defined later */
++		} else if (asm_pass_lookup(e2.sym, &sh2, &v2)
++		           && sh2 == cur_text_section->sh_num) {
+ 		    /* When subtracting a defined symbol in current section
+ 		       this actually makes the value PC-relative.  */
+-		    pe->v += (int)(0 - esym2->st_value);
++		    pe->v += (int)(0 - v2);
+ 		    pe->pcrel = 1;
+ 		    e2.sym = NULL;
+ 		} else {
+@@ -531,7 +543,8 @@ static Sym* asm_new_label1(TCCState *s1, int label, int is_local,
+                            int sh_num, int value)
+ {
+     Sym *sym;
+-    ElfSym *esym;
++    ElfSym *esym, old = { 0 };
++    int restore = 0, old_type = 0;
+ 
+     sym = asm_label_find(label);
+     if (sym) {
+@@ -548,13 +561,22 @@ static Sym* asm_new_label1(TCCState *s1, int label, int is_local,
+                 tcc_error("assembler label '%s' already defined",
+                           get_tok_str(label, NULL));
+         }
++        restore = 1; /* defined in place */
++        if (esym)
++            old = *esym;
++        old_type = sym->type.t;
+     } else {
+     new_label:
+-        sym = asm_label_push(label);
++        if (sym || asm_is_local_label(label))
++            sym = asm_pass_label_push(label);
++        else
++            sym = asm_label_push(label), restore = 1, old_type = sym->type.t;
+     }
+     if (!sym->c)
+       put_extern_sym2(sym, SHN_UNDEF, 0, 0, 1);
+     esym = elfsym(sym);
++    if (is_local != 1 || asm_is_local_label(label)) /* not '.' */
++        asm_pass_label(sym, label, sh_num, value, restore, &old, old_type);
+     esym->st_shndx = sh_num;
+     esym->st_value = value;
+     if (is_local != 2) {
+@@ -952,8 +974,282 @@ ST_FUNC void asm_finish(void)
+     asm_macro_count = asm_macro_level = 0;
+     tcc_free(asm_locals);
+     asm_locals = NULL, nb_asm_locals = 0;
++    asm_pass_free();
++}
++
++/* ------------------------------------------------------------------ */
++/* Passes.  GNU as computes a difference of labels defined later in the
++   code (".byte 2f-1f", or the ".skip" padding of the Linux kernel's
++   ALTERNATIVE() macros) when it relaxes the code at the end.  tcc
++   assembles an asm statement again instead: the first pass records where
++   the labels get defined, and each next one uses the values of the pass
++   before, until they do not move any more.  The output of a pass is
++   dropped before the next one. */
++
++typedef struct AsmPassLabel {
++    Sym *sym;
++    int label, sh_num, value;
++    int restore, old_sh_num, old_value, old_type; /* the symbol before */
++} AsmPassLabel;
++
++static struct {
++    int pass;           /* 0: none, 1: the first, 2...: again */
++    int again;          /* the first pass met a label defined later */
++    AsmPassLabel **defs; /* the definitions of the pass before */
++    int nb_defs;
++    AsmPassLabel **cur; /* the definitions of this pass */
++    int nb_cur;
++    AsmPassLabel **pred; /* the values forward local labels will get */
++    int nb_pred;
++    Sym **pushed;       /* local labels this pass made, in order */
++    int nb_pushed;
++    Sym **old_pushed;   /* those of the pass before, made again */
++    int nb_old_pushed;
++    AsmMacro *macros;   /* the macros before */
++    /* the state at the start, for the next pass */
++    unsigned long *offsets, *data_ends;
++    int nb_sections, nb_syms, ind, macro_count, dbg[8];
++    Section *text, *last_text;
++#if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
++    int seg_size, code16gcc;
++#endif
++} asm_pass;
++
++#define ASM_PASS_MAX 64
++
++/* "L..1", the name of the numeric label "1:" */
++static int asm_is_local_label(int v)
++{
++    const char *p = get_tok_str(v, NULL);
++    return p[0] == 'L' && p[1] == '.' && p[2] == '.' && isnum(p[3]);
++}
++
++/* a new label that hides the one before: a numeric local one, or a
++   symbol given a value again ("x = x + 1").  A pass done again makes
++   the same ones as the pass before, which keeps their ELF symbols. */
++static Sym *asm_pass_label_push(int label)
++{
++    Sym *sym, **ps;
++    int i = asm_pass.nb_pushed, addeddot;
++
++    if (!asm_pass.pass)
++        return asm_label_push(label);
++    if (i < asm_pass.nb_old_pushed
++        && (sym = asm_pass.old_pushed[i])->v == asm2cname(label, &addeddot)) {
++        ElfSym *esym = elfsym(sym);
++        ps = &table_ident[sym->v - TOK_IDENT]->sym_identifier;
++        while (*ps != NULL && (*ps)->sym_scope)
++            ps = &(*ps)->prev_tok;
++        sym->prev_tok = *ps;
++        *ps = sym;
++        sym->type.t = VT_ASM | VT_EXTERN | VT_STATIC;
++        if (esym)
++            esym->st_shndx = SHN_UNDEF, esym->st_value = 0;
++    } else {
++        sym = asm_label_push(label);
++    }
++    dynarray_add(&asm_pass.pushed, &asm_pass.nb_pushed, sym);
++    return sym;
++}
++
++/* the value a forward local label will get: the next definition of
++   'label' in the pass before */
++static void asm_pass_predict(Sym *sym, int label)
++{
++    int i;
++    if (asm_pass.pass < 2)
++        return;
++    for (i = 0; i < asm_pass.nb_pred; i++)
++        if (asm_pass.pred[i]->sym == sym)
++            return;
++    for (i = asm_pass.nb_cur; i < asm_pass.nb_defs; i++) {
++        AsmPassLabel *d = asm_pass.defs[i];
++        if (d->label == label) {
++            AsmPassLabel *p = tcc_malloc(sizeof *p);
++            *p = *d, p->sym = sym;
++            dynarray_add(&asm_pass.pred, &asm_pass.nb_pred, p);
++            break;
++        }
++    }
++}
++
++/* section and value of a label: defined, predicted, or a named label
++   the pass before has defined later */
++static int asm_pass_lookup(Sym *sym, int *sh_num, int *value)
++{
++    ElfSym *esym = elfsym(sym);
++    int i;
++    if (esym && esym->st_shndx != SHN_UNDEF) {
++        *sh_num = esym->st_shndx, *value = esym->st_value;
++        return 1;
++    }
++    for (i = 0; i < asm_pass.nb_pred; i++)
++        if (asm_pass.pred[i]->sym == sym) {
++            *sh_num = asm_pass.pred[i]->sh_num, *value = asm_pass.pred[i]->value;
++            return 1;
++        }
++    if (asm_pass.pass >= 2)
++        for (i = 0; i < asm_pass.nb_defs; i++)
++            if (asm_pass.defs[i]->sym == sym && !asm_is_local_label(asm_pass.defs[i]->label)) {
++                *sh_num = asm_pass.defs[i]->sh_num, *value = asm_pass.defs[i]->value;
++                return 1;
++            }
++    return 0;
++}
++
++/* 'pe->sym - e2->sym' with a label not defined yet: a constant if both
++   are in one section; the first pass takes 0 and asks for another */
++static int asm_pass_resolve(ExprValue *pe, ExprValue *e2)
++{
++    int s1, v1, s2, v2;
++    if (!asm_pass.pass)
++        return 0;
++    if (asm_pass_lookup(pe->sym, &s1, &v1) && asm_pass_lookup(e2->sym, &s2, &v2)
++        && s1 == s2) {
++        pe->v += v1 - v2;
++        pe->sym = NULL;
++        return 1;
++    }
++    if (asm_pass.pass == 1) {
++        asm_pass.again = 1;
++        pe->sym = NULL;
++        return 1;
++    }
++    return 0;
+ }
+ 
++static void asm_pass_label(Sym *sym, int label, int sh_num, int value,
++                           int restore, ElfSym *old, int old_type)
++{
++    AsmPassLabel *d;
++    if (!asm_pass.pass)
++        return;
++    /* a label defined in place gets back its value before the pass,
++       but not a local one that the pass has made */
++    if (asm_is_local_label(label) && sym->c >= asm_pass.nb_syms)
++        restore = 0;
++    d = tcc_malloc(sizeof *d);
++    d->sym = sym, d->label = label, d->sh_num = sh_num, d->value = value;
++    d->restore = restore, d->old_type = old_type;
++    d->old_sh_num = old ? old->st_shndx : SHN_UNDEF;
++    d->old_value = old ? old->st_value : 0;
++    dynarray_add(&asm_pass.cur, &asm_pass.nb_cur, d);
++}
++
++static void asm_pass_start(TCCState *s1)
++{
++    int i;
++    asm_pass_free();
++    asm_pass.pass = 1;
++    asm_pass.nb_sections = s1->nb_sections;
++    asm_pass.offsets = tcc_malloc(2 * s1->nb_sections * sizeof (unsigned long));
++    asm_pass.data_ends = asm_pass.offsets + s1->nb_sections;
++    for (i = 1; i < s1->nb_sections; i++) {
++        asm_pass.offsets[i] = s1->sections[i]->data_offset;
++        asm_pass.data_ends[i] = s1->sections[i]->asm_data_end;
++    }
++    asm_pass.nb_syms = symtab_section->data_offset / sizeof (ElfSym);
++    asm_pass.ind = ind;
++    asm_pass.text = cur_text_section;
++    asm_pass.last_text = last_text_section;
++    asm_pass.macro_count = asm_macro_count;
++    asm_pass.macros = asm_macros;
++    tcc_debug_line_state(s1, asm_pass.dbg, 0);
++#if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
++    asm_pass.seg_size = s1->seg_size;
++    asm_pass.code16gcc = s1->code16gcc;
++#endif
++}
++
++/* drop what the pass has done */
++static void asm_pass_rollback(TCCState *s1)
++{
++    int i;
++
++    for (i = 1; i < s1->nb_sections; i++) {
++        Section *s = s1->sections[i];
++        if (s->sh_type == SHT_SYMTAB || s->sh_type == SHT_STRTAB
++            || s->sh_type == SHT_HASH || !strncmp(s->name, ".debug_", 7))
++            continue;
++        s->data_offset = i < asm_pass.nb_sections ? asm_pass.offsets[i] : 0;
++        s->asm_data_end = i < asm_pass.nb_sections ? asm_pass.data_ends[i] : 0;
++    }
++    /* labels the pass defined in place get their old value, and those it
++       made are forgotten */
++    for (i = asm_pass.nb_cur; --i >= 0;) {
++        AsmPassLabel *d = asm_pass.cur[i];
++        ElfSym *esym = elfsym(d->sym);
++        if (d->restore && esym) {
++            esym->st_shndx = d->old_sh_num;
++            esym->st_value = d->old_value;
++            d->sym->type.t = d->old_type;
++        }
++    }
++    for (i = asm_pass.nb_pushed; --i >= 0;) {
++        Sym *s = asm_pass.pushed[i], **ps;
++        ps = &table_ident[s->v - TOK_IDENT]->sym_identifier;
++        while (*ps != s)
++            ps = &(*ps)->prev_tok;
++        *ps = s->prev_tok;
++    }
++    tcc_free(asm_pass.old_pushed);
++    asm_pass.old_pushed = asm_pass.pushed, asm_pass.nb_old_pushed = asm_pass.nb_pushed;
++    asm_pass.pushed = NULL, asm_pass.nb_pushed = 0;
++    /* also the macros it has defined */
++    while (asm_macros && asm_macros != asm_pass.macros)
++        asm_macro_delete(&asm_macros);
++    ind = asm_pass.ind;
++    cur_text_section = asm_pass.text;
++    last_text_section = asm_pass.last_text;
++    /* the same names from \@ */
++    asm_macro_count = asm_pass.macro_count;
++    tcc_debug_line_state(s1, asm_pass.dbg, 1);
++#if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
++    s1->seg_size = asm_pass.seg_size;
++    s1->code16gcc = asm_pass.code16gcc;
++#endif
++}
++
++/* after a pass: 1 if the code must be assembled again */
++static int asm_pass_next(TCCState *s1)
++{
++    int i, again;
++    if (asm_pass.pass == 1) {
++        again = asm_pass.again;
++    } else {
++        /* done when the labels got the values of the pass before */
++        again = asm_pass.nb_cur != asm_pass.nb_defs;
++        for (i = 0; !again && i < asm_pass.nb_cur; i++)
++            again = asm_pass.cur[i]->sh_num != asm_pass.defs[i]->sh_num
++                 || asm_pass.cur[i]->value != asm_pass.defs[i]->value;
++        if (again && asm_pass.pass >= ASM_PASS_MAX)
++            tcc_error("cannot resolve the differences of labels defined later");
++    }
++    dynarray_reset(&asm_pass.defs, &asm_pass.nb_defs);
++    dynarray_reset(&asm_pass.pred, &asm_pass.nb_pred);
++    if (again) {
++        asm_pass_rollback(s1);
++        asm_pass.defs = asm_pass.cur, asm_pass.nb_defs = asm_pass.nb_cur;
++        asm_pass.cur = NULL, asm_pass.nb_cur = 0;
++        asm_pass.pass++;
++        return 1;
++    }
++    asm_pass_free();
++    return 0;
++}
++
++static void asm_pass_free(void)
++{
++    dynarray_reset(&asm_pass.defs, &asm_pass.nb_defs);
++    dynarray_reset(&asm_pass.cur, &asm_pass.nb_cur);
++    dynarray_reset(&asm_pass.pred, &asm_pass.nb_pred);
++    tcc_free(asm_pass.pushed);
++    tcc_free(asm_pass.old_pushed);
++    tcc_free(asm_pass.offsets);
++    memset(&asm_pass, 0, sizeof asm_pass);
++}
++/* ------------------------------------------------------------------ */
++
+ /* Text is rebuilt from the tokens: a blank where the source has one
+    (PARSE_FLAG_SPACES), and one where two tokens would run together
+    (they come from a #define, which keeps no blanks).  Strings stay as
+@@ -2353,11 +2649,14 @@ static void tcc_assemble_inline(TCCState *s1, const char *str, int len, int glob
+ 
+     if (s1->output_asm) /* operands substituted */
+         cstr_cat(&s1->asm_texts, str, len), cstr_ccat(&s1->asm_texts, '\n');
+-    tcc_open_bf(s1, ":asm:", len);
+-    memcpy(file->buffer, str, len);
+-    macro_ptr = NULL;
+-    tcc_assemble_internal(s1, 0, global);
+-    tcc_close();
++    asm_pass_start(s1);
++    do {
++        tcc_open_bf(s1, ":asm:", len);
++        memcpy(file->buffer, str, len);
++        macro_ptr = NULL;
++        tcc_assemble_internal(s1, 0, global);
++        tcc_close();
++    } while (asm_pass_next(s1));
+ 
+ #if !defined(TCC_TARGET_RISCV64) && !defined(TCC_TARGET_X86_64)
+     set_idnum('$', dolid);
+diff --git a/tccdbg.c b/tccdbg.c
+index b303cfa..a45ffa0 100644
+--- a/tccdbg.c
++++ b/tccdbg.c
+@@ -1494,6 +1494,24 @@ ST_FUNC void tcc_debug_eincl(TCCState *s1)
+ }
+ 
+ /* generate line number info */
++/* save or restore the line program, for the assembler's passes: the
++   lines of a pass done again are dropped */
++ST_FUNC void tcc_debug_line_state(TCCState *s1, int *state, int restore)
++{
++    int *v[] = { &last_line_num, &new_file, &dwarf_line.line_size,
++                 &dwarf_line.cur_file, &dwarf_line.last_file,
++                 &dwarf_line.last_pc, &dwarf_line.last_line };
++    int i;
++
++    if (!s1->do_debug)
++        return;
++    for (i = 0; i < sizeof v / sizeof *v; i++)
++        if (restore)
++            *v[i] = state[i];
++        else
++            state[i] = *v[i];
++}
++
+ ST_FUNC void tcc_debug_line(TCCState *s1)
+ {
+     BufferedFile *f;
+diff --git a/tests/tests2/271_asm_later_labels.c b/tests/tests2/271_asm_later_labels.c
+new file mode 100644
+index 0000000..b2acfaf
+--- /dev/null
++++ b/tests/tests2/271_asm_later_labels.c
+@@ -0,0 +1,71 @@
++/* differences of labels defined later in an asm statement, as GNU as
++   computes them */
++#include <stdio.h>
++
++#ifdef __leading_underscore
++# define _ "_"
++#else
++# define _
++#endif
++
++#define ITEMS \
++    I(byte, ".byte 2f-1f, 1f-0f\n0: nop\n1: nop; nop\n2:") \
++    I(imm, "mov $(1f-0f), %eax\n0: nop; nop; nop\n1:") \
++    I(named, ".long .Lnamed_end - .Lnamed_start\n.Lnamed_start: nop\n" \
++             ".Lnamed_end:") \
++    I(pcrel, ".long 1f - .\nnop\n1:") \
++    I(alt, "771: nop\n772:\n" \
++           ".skip -(((775f-774f)-(772b-771b)) > 0) * " \
++           "((775f-774f)-(772b-771b)),0x90\n773:\n" \
++           ".pushsection .text.t271_repl,\"ax\",@progbits\n" \
++           "774: nop; nop; nop; nop\n775:\n.popsection") \
++    I(back, "1: nop\n.byte 3f-2f\n2: nop; nop\n3: .byte 1b - 3b") \
++    I(set, "x271 = 1\n.byte x271\nx271 = x271 + (2f-1f)\n.byte x271\n" \
++           "1: nop; nop; nop\n2:") \
++    I(macro, ".macro m271 a\n.byte \\a\n.endm\nm271 5\n.byte 2f-1f\n" \
++             "1: nop\n2:\n.purgem m271") \
++    I(before, ".long 5b - .\n.byte 3f-2f\n2: nop\n3:\n5: nop")
++
++#define I(n, s) extern unsigned char n[], n##_end[];
++ITEMS
++#undef I
++
++/* each item in a statement of its own; "before" refers to the 5: of
++   the first statement, not to its own, which comes later */
++#define I(n, s) __asm__(".section .text.t271,\"ax\",@progbits\n" \
++                        _#n ":\n" s "\n" _#n "_end:\n.text");
++__asm__(".section .text.t271,\"ax\",@progbits\n5: nop\n.text");
++ITEMS
++#undef I
++
++static void dump(const char *s, unsigned char *p, unsigned char *e)
++{
++    printf("%s:", s);
++    while (p < e)
++        printf(" %02x", *p++);
++    printf("\n");
++}
++
++/* in a function: "1f" is a label of the next statement, and the
++   symbol given a value again has the name of a local variable */
++extern unsigned char later_data[];
++static void later(void)
++{
++    int y271 = 3;
++    __asm__(".pushsection .data.t271,\"aw\",@progbits\n"
++            _"later_data: .long 1f - .\n"
++            "y271 = 1\ny271 = y271 + (3f-2f)\n.byte y271\n"
++            "2: .byte 0, 0\n3:\n.popsection");
++    __asm__(".pushsection .data.t271,\"aw\",@progbits\n"
++            ".byte 0x55\n1: .byte 0x42\n.popsection");
++    printf("later: %d %d %d\n", later_data[*(int *)later_data],
++           later_data[4], y271);
++}
++
++int main(void)
++{
++#define I(n, s) dump(#n, n, n##_end);
++    ITEMS
++    later();
++    return 0;
++}
+diff --git a/tests/tests2/271_asm_later_labels.expect b/tests/tests2/271_asm_later_labels.expect
+new file mode 100644
+index 0000000..d3bea90
+--- /dev/null
++++ b/tests/tests2/271_asm_later_labels.expect
+@@ -0,0 +1,10 @@
++byte: 02 01 90 90 90
++imm: b8 03 00 00 00 90 90 90
++named: 01 00 00 00 90
++pcrel: 05 00 00 00 90
++alt: 90 90 90 90
++back: 90 02 90 90 fc
++set: 01 04 90 90 90
++macro: 05 01 90
++before: d7 ff ff ff 01 90 90
++later: 66 3 3
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index c47e635..850044d 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -45,7 +45,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
+- SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test # x86 asm
++ SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 271_asm_later_labels.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test # x86 asm
+  SKIP += 255_output_asm.test 256_output_asm_text.test # -S on x86 only
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf
+@@ -90,7 +90,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 212_builtin_trap.test # fork
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+  SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
+- SKIP += 265_dwarf_line_end.test 269_asm_nops.test # ELF sections
++ SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test # ELF sections
+  SKIP += 257_int128.test # no __int128
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+@@ -106,7 +106,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 266_x86_64_reloc32.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
+- SKIP += 265_dwarf_line_end.test 269_asm_nops.test # ELF sections
++ SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test # ELF sections
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+ endif
+ ifeq ($(CONFIG_pie),yes)

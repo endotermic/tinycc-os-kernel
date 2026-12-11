@@ -1,0 +1,848 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 22:19:07 +0200
+Subject: [PATCH] i386-gen: jumps relaxed to rel8 when the function is complete
+
+gjmp() and gjmp_cond() emit the rel32 forms (5 and 6 bytes, one more
+with -m16) since the target of a forward jump is not known yet, but
+most displacements fit a rel8 (2 bytes).  The jumps of a function are
+now recorded, and gfunc_epilog() shortens those whose displacement
+fits once the jumps before them have shrunk, until nothing changes
+(displacements only ever shrink).  The code is moved, the jumps are
+written in their new forms, and the relocations and symbols of the
+function are moved with it.  The short jumps of gjmp_addr() are
+recorded too, for their displacements.
+
+gen_relax_map() maps an offset of the function to its new place:
+label_pop() defines the symbols of labels with it, and tccdbg.c
+writes the function's DWARF line program again from its recorded rows
+and opcodes, and maps the stabs line entries and the lexical blocks.
+
+A function with an asm statement is not relaxed (the assembler
+resolves displacements of its own), nor is one with bounds checking.
+
+The i386 code of tcc.c is 9.5% smaller, the kernel's real-mode setup
+7.8%.  i386-tcc compiles tcc.c 3% slower.
+---
+ i386-asm.c                         |   3 +
+ i386-gen.c                         | 228 ++++++++++++++++++++++++++++-
+ tcc.h                              |   9 ++
+ tccdbg.c                           | 173 ++++++++++++++++------
+ tccgen.c                           |   5 +-
+ tests/tests2/283_i386_relax.c      | 158 ++++++++++++++++++++
+ tests/tests2/283_i386_relax.expect |  23 +++
+ tests/tests2/Makefile              |   2 +-
+ 8 files changed, 553 insertions(+), 48 deletions(-)
+ create mode 100644 tests/tests2/283_i386_relax.c
+ create mode 100644 tests/tests2/283_i386_relax.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 1c71c1b..4495b59 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -2661,6 +2661,9 @@ ST_FUNC void asm_gen_code(ASMOperand *operands, int nb_operands,
+     static const uint8_t reg_saved[] = { 3, 6, 7 };
+ #endif
+ 
++#ifdef TCC_TARGET_I386
++    gen_relax_asm(); /* the function is not relaxed */
++#endif
+     /* mark all used registers */
+     memcpy(regs_allocated, clobber_regs, sizeof(regs_allocated));
+     for(i = 0; i < nb_operands;i++) {
+diff --git a/i386-gen.c b/i386-gen.c
+index 1764207..43aa201 100644
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -964,6 +964,221 @@ ST_FUNC void gfunc_call(int nb_args)
+     vtop--;
+ }
+ 
++/* Jump relaxation: gjmp() and gjmp_cond() emit the rel32 forms (5 and 6
++   bytes, one more with -m16), since the target of a forward jump is not
++   known yet, but most displacements fit a rel8 (2 bytes).  The jumps of
++   a function are recorded, and when it is complete (gfunc_epilog())
++   relax_function() shortens those whose displacement fits once the
++   jumps before them have shrunk, moves the code, and patches the
++   displacements and the relocations and symbols of the function.  The
++   short jumps of gjmp_addr() are recorded too, for their displacements.
++   tccdbg.c and label_pop() map their addresses with gen_relax_map().
++   Not done for a function with an asm statement (the assembler resolves
++   displacements of its own) or with bounds checking (offsets patched
++   later). */
++enum { RJ_JMP, RJ_JCC, RJ_SHORT };
++typedef struct RelaxJump {
++    int pos;    /* offset of the instruction (prefix included) */
++    int len;    /* its length */
++    int nlen;   /* its length after relaxation */
++    int kind;
++    int cc;     /* RJ_JCC: the 0x8x condition opcode */
++    int target; /* the target, at the offsets before relaxation */
++    int ti;     /* the number of jumps before the target */
++    int saved;  /* the bytes the jumps before this one save */
++} RelaxJump;
++static RelaxJump *rjumps;
++static int nb_rjumps, nb_rjumps_alloc;
++static int relax_off;          /* no relaxation for this function */
++static int relax_rel, relax_sym; /* the relocations and symbols before it */
++static int relax_start, relax_end, relax_saved; /* the last function */
++
++static void rj_reset(void)
++{
++    Section *sr = cur_text_section->reloc;
++    nb_rjumps = 0;
++    relax_saved = 0;
++    relax_off = 0;
++#ifdef CONFIG_TCC_BCHECK
++    if (tcc_state->do_bounds_check)
++        relax_off = 1;
++#endif
++    relax_rel = sr ? sr->data_offset : 0;
++    relax_sym = symtab_section->data_offset;
++}
++
++static void rj_add(int pos, int len, int kind, int cc)
++{
++    RelaxJump *rj;
++    if (nocode_wanted)
++        return; /* nothing was emitted */
++    if (nb_rjumps >= nb_rjumps_alloc) {
++        nb_rjumps_alloc = nb_rjumps_alloc ? 2 * nb_rjumps_alloc : 64;
++        rjumps = tcc_realloc(rjumps, nb_rjumps_alloc * sizeof *rjumps);
++    }
++    rj = &rjumps[nb_rjumps++];
++    rj->pos = pos;
++    rj->len = rj->nlen = len;
++    rj->kind = kind;
++    rj->cc = cc;
++}
++
++ST_FUNC void gen_relax_free(void)
++{
++    tcc_free(rjumps);
++    rjumps = NULL;
++    nb_rjumps = nb_rjumps_alloc = 0;
++}
++
++/* the number of jumps that start before 'off' */
++static int rj_index(int off)
++{
++    int lo = 0, hi = nb_rjumps, mid;
++    while (lo < hi) {
++        mid = (lo + hi) / 2;
++        if (rjumps[mid].pos < off)
++            lo = mid + 1;
++        else
++            hi = mid;
++    }
++    return lo;
++}
++
++/* an offset of the function before relaxation, after it with the
++   current lengths; i = rj_index(off) */
++static int rj_map2(int off, int i)
++{
++    RelaxJump *rj;
++    if (i == 0)
++        return off;
++    rj = &rjumps[i - 1];
++    if (off >= rj->pos + rj->len)
++        return off - rj->saved - (rj->len - rj->nlen);
++    /* inside it: not a target, a line or a symbol */
++    off -= rj->pos;
++    return rj->pos - rj->saved + (off < rj->nlen ? off : rj->nlen);
++}
++
++/* an offset of the last function before relaxation, after it (the
++   identity elsewhere) */
++ST_FUNC int gen_relax_map(int off)
++{
++    if (!relax_saved || off <= relax_start || off > relax_end)
++        return off;
++    return rj_map2(off, rj_index(off));
++}
++
++/* an asm statement in the function: the assembler resolves
++   displacements of its own, the function is not relaxed */
++ST_FUNC void gen_relax_asm(void)
++{
++    relax_off = 1;
++}
++
++/* the bytes relaxation saved in the last function */
++ST_FUNC int gen_relax_saved(void)
++{
++    return relax_saved;
++}
++
++/* the displacement of a jump with its current length */
++static int rj_disp(RelaxJump *rj)
++{
++    return rj_map2(rj->target, rj->ti) - (rj->pos - rj->saved + rj->nlen);
++}
++
++static void rj_saved(void)
++{
++    int i, k;
++    for (i = 0, k = 0; i < nb_rjumps; i++)
++        rjumps[i].saved = k, k += rjumps[i].len - rjumps[i].nlen;
++    relax_saved = k;
++}
++
++static void relax_function(void)
++{
++    int i, n = nb_rjumps, changed, disp, start = func_ind, end = ind;
++    int src, dst, seg, k;
++    unsigned char *d = cur_text_section->data;
++    RelaxJump *rj;
++    Section *sr;
++    ElfW_Rel *rel;
++    ElfW(Sym) *sym;
++
++    relax_start = start, relax_end = end, relax_saved = 0;
++    if (relax_off || n == 0)
++        return;
++    for (i = 0; i < n; i++) {
++        rj = &rjumps[i];
++        if (rj->kind == RJ_SHORT)
++            rj->target = rj->pos + 2 + (signed char)d[rj->pos + 1];
++        else
++            rj->target = rj->pos + rj->len + (int)read32le(d + rj->pos + rj->len - 4);
++        if (rj->target < start || rj->target > end)
++            return; /* not a jump within the function */
++        rj->ti = rj_index(rj->target);
++    }
++    /* a jump shrinks when its displacement fits a rel8 with what the
++       jumps before it save; that brings other targets closer: until
++       nothing changes (displacements only shrink) */
++    do {
++        changed = 0;
++        rj_saved();
++        for (i = 0; i < n; i++) {
++            rj = &rjumps[i];
++            if (rj->kind == RJ_SHORT || rj->nlen == 2)
++                continue;
++            rj->nlen = 2;
++            disp = rj_disp(rj);
++            if (disp == (signed char)disp)
++                changed = 1;
++            else
++                rj->nlen = rj->len;
++        }
++    } while (changed);
++    rj_saved();
++    if (relax_saved == 0)
++        return;
++    /* move the code and write the jumps */
++    for (i = 0, src = dst = start; i < n; i++) {
++        rj = &rjumps[i];
++        seg = rj->pos - src;
++        memmove(d + dst, d + src, seg);
++        dst += seg;
++        src = rj->pos + rj->len;
++        disp = rj_disp(rj);
++        k = dst;
++        if (rj->nlen == 2) {
++            d[k++] = rj->kind == RJ_JCC ? rj->cc - 0x10 : 0xeb;
++            d[k++] = disp;
++        } else {
++            if (M16)
++                d[k++] = 0x66;
++            if (rj->kind == RJ_JCC)
++                d[k++] = 0x0f, d[k++] = rj->cc;
++            else
++                d[k++] = 0xe9;
++            write32le(d + k, disp);
++        }
++        dst += rj->nlen;
++    }
++    seg = end - src;
++    memmove(d + dst, d + src, seg);
++    dst += seg;
++    memset(d + dst, 0, end - dst);
++    ind = dst;
++    /* the relocations and the symbols of the function */
++    sr = cur_text_section->reloc;
++    if (sr)
++        for (rel = (ElfW_Rel *)(sr->data + relax_rel);
++             rel < (ElfW_Rel *)(sr->data + sr->data_offset); rel++)
++            rel->r_offset = gen_relax_map(rel->r_offset);
++    for (sym = (ElfW(Sym) *)(symtab_section->data + relax_sym);
++         sym < (ElfW(Sym) *)(symtab_section->data + symtab_section->data_offset); sym++)
++        if (sym->st_shndx == cur_text_section->sh_num)
++            sym->st_value = gen_relax_map(sym->st_value);
++}
++
+ /* %ebx is saved with -fPIC, whose GOT accesses load it */
+ #define SAVE_EBX (USE_EBX || PIC)
+ #ifdef TCC_TARGET_PE
+@@ -1008,6 +1223,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
+     }
+     param_index = 0;
+ 
++    rj_reset();
+     ind += FUNC_PROLOG_SIZE;
+     func_sub_sp_offset = ind;
+     /* if the function returns a structure, then add an
+@@ -1129,26 +1345,32 @@ ST_FUNC void gfunc_epilog(void)
+     if (SAVE_EBX)
+         o(0x53); /* push ebx */
+     ind = saved_ind;
++    relax_function();
+ }
+ 
+ /* generate a jump to a label */
+ ST_FUNC int gjmp(int t)
+ {
++    int p = ind;
+     o66();
+-    return gjmp2(0xe9, t);
++    t = gjmp2(0xe9, t);
++    rj_add(p, 5 + M16, RJ_JMP, 0);
++    return t;
+ }
+ 
+ /* generate a jump to a fixed address */
+ ST_FUNC void gjmp_addr(int a)
+ {
+-    int r;
++    int r, p = ind;
+     r = a - ind - 2;
+     if (r == (signed char)r) {
+         g(0xeb);
+         g(r);
++        rj_add(p, 2, RJ_SHORT, 0);
+     } else {
+         o66();
+         oad(0xe9, a - ind - 5);
++        rj_add(p, 5 + M16, RJ_JMP, 0);
+     }
+ }
+ 
+@@ -1180,9 +1402,11 @@ ST_FUNC int gjmp_append(int n, int t)
+ 
+ ST_FUNC int gjmp_cond(int op, int t)
+ {
++    int p = ind;
+     o66();
+     g(0x0f);
+     t = gjmp2(op - 16, t);
++    rj_add(p, 6 + M16, RJ_JCC, op - 16);
+     return t;
+ }
+ 
+diff --git a/tcc.h b/tcc.h
+index 7e5bd35..c662416 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -1688,6 +1688,15 @@ ST_FUNC int gjmp_cond(int op, int t);
+ ST_FUNC int gjmp_append(int n, int t);
+ #ifdef TCC_TARGET_I386
+ ST_FUNC int gen_cmp_mem(int op);
++/* jump relaxation: an offset of the last function before and after it,
++   the bytes it saved, its buffer */
++ST_FUNC int gen_relax_map(int off);
++ST_FUNC int gen_relax_saved(void);
++ST_FUNC void gen_relax_free(void);
++ST_FUNC void gen_relax_asm(void);
++#else
++#define gen_relax_map(off) (off)
++#define gen_relax_saved() 0
+ #endif
+ ST_FUNC void gen_opi(int op);
+ ST_FUNC void gen_opf(int op);
+diff --git a/tccdbg.c b/tccdbg.c
+index a45ffa0..8b3effa 100644
+--- a/tccdbg.c
++++ b/tccdbg.c
+@@ -394,6 +394,17 @@ struct _tccdbg {
+         int base_type_used[N_DEFAULT_DEBUG];
+     } dwarf_info;
+ 
++    /* the line program of the current function as rows (pc, line, file)
++       and other opcodes (pc -1, the byte in line), written again with
++       the addresses mapped when the code generator moved code
++       (gen_relax_map()) */
++    struct {
++        struct line_ev { int pc, line, file; } *ev;
++        int n, alloc;
++        int in_row;    /* in dwarf_line_row() or a replay: not recorded */
++        int line_mark, stab_mark, last_pc, last_line, last_file;
++    } line_evs;
++
+     struct dwarf_str_hash *dwarf_str[N_STR_HASH];
+     struct dwarf_str_hash *dwarf_line_str[N_STR_HASH];
+ 
+@@ -424,6 +435,7 @@ struct _tccdbg {
+ #define dwarf_sym                 s1->dState->dwarf_sym
+ #define dwarf_line                s1->dState->dwarf_line
+ #define dwarf_info                s1->dState->dwarf_info
++#define line_evs                  s1->dState->line_evs
+ #define dwarf_str                 s1->dState->dwarf_str
+ #define dwarf_line_str            s1->dState->dwarf_line_str
+ #define tcov_data                 s1->dState->tcov_data
+@@ -668,8 +680,21 @@ static void dwarf_line_strp(Section *s, const char *str)
+     dwarf_string(s, dwarf_line_str_section, dwarf_sym.line_str, str);
+ }
+ 
++static void line_ev_add(TCCState *s1, int pc, int line, int file)
++{
++    struct line_ev *ev;
++    if (line_evs.n >= line_evs.alloc) {
++        line_evs.alloc = line_evs.alloc ? 2 * line_evs.alloc : 256;
++        line_evs.ev = tcc_realloc(line_evs.ev, line_evs.alloc * sizeof *ev);
++    }
++    ev = &line_evs.ev[line_evs.n++];
++    ev->pc = pc, ev->line = line, ev->file = file;
++}
++
+ static void dwarf_line_op(TCCState *s1, unsigned char op)
+ {
++    if (func_ind != -1 && !line_evs.in_row)
++        line_ev_add(s1, -1, op, 0);
+     if (dwarf_line.line_size >= dwarf_line.line_max_size) {
+ 	dwarf_line.line_max_size += 1024;
+ 	dwarf_line.line_data =
+@@ -1426,6 +1451,9 @@ ST_FUNC void tcc_debug_end(TCCState *s1)
+ 	ptr = section_ptr_add(dwarf_line_section, dwarf_line.line_size - 3);
+ 	memmove(ptr - 3, dwarf_line.line_data, dwarf_line.line_size);
+ 	tcc_free(dwarf_line.line_data);
++	tcc_free(line_evs.ev);
++	line_evs.ev = NULL;
++	line_evs.n = line_evs.alloc = 0;
+ 	write32le(dwarf_line_section->data + dwarf_line.start,
+ 		  dwarf_line_section->data_offset - dwarf_line.start - 4);
+     }
+@@ -1493,6 +1521,52 @@ ST_FUNC void tcc_debug_eincl(TCCState *s1)
+     new_file = 1;
+ }
+ 
++/* a row of the line program: the address pc, its line and file */
++static void dwarf_line_row(TCCState *s1, int pc, int line, int file)
++{
++    int in_row = line_evs.in_row;
++    int len_pc = (pc - dwarf_line.last_pc) / DWARF_MIN_INSTR_LEN;
++    int len_line = line - dwarf_line.last_line;
++    int n = len_pc * DWARF_LINE_RANGE + len_line + DWARF_OPCODE_BASE - DWARF_LINE_BASE;
++
++    line_evs.in_row = 1;
++    if (file != dwarf_line.last_file) {
++        dwarf_line.last_file = file;
++        dwarf_line_op(s1, DW_LNS_set_file);
++        dwarf_uleb128_op(s1, file);
++    }
++    if (len_pc &&
++        len_line >= DWARF_LINE_BASE && len_line <= (DWARF_OPCODE_BASE + DWARF_LINE_BASE) &&
++        n >= DWARF_OPCODE_BASE && n <= 255)
++        dwarf_line_op(s1, n);
++    else {
++        if (len_pc) {
++            n = len_pc * DWARF_LINE_RANGE + 0 + DWARF_OPCODE_BASE - DWARF_LINE_BASE;
++            if (n >= DWARF_OPCODE_BASE && n <= 255)
++                dwarf_line_op(s1, n);
++            else {
++                dwarf_line_op(s1, DW_LNS_advance_pc);
++                dwarf_uleb128_op(s1, len_pc);
++            }
++        }
++        if (len_line) {
++            n = 0 * DWARF_LINE_RANGE + len_line + DWARF_OPCODE_BASE - DWARF_LINE_BASE;
++            if (len_line >= DWARF_LINE_BASE && len_line <= (DWARF_OPCODE_BASE + DWARF_LINE_BASE) &&
++                n >= DWARF_OPCODE_BASE && n <= 255)
++                dwarf_line_op(s1, n);
++            else {
++                dwarf_line_op(s1, DW_LNS_advance_line);
++                dwarf_sleb128_op(s1, len_line);
++                /* advance by nothing */
++                dwarf_line_op(s1, DWARF_OPCODE_BASE - DWARF_LINE_BASE);
++            }
++        }
++    }
++    dwarf_line.last_pc = pc;
++    dwarf_line.last_line = line;
++    line_evs.in_row = in_row;
++}
++
+ /* generate line number info */
+ /* save or restore the line program, for the assembler's passes: the
+    lines of a pass done again are dropped */
+@@ -1528,44 +1602,9 @@ ST_FUNC void tcc_debug_line(TCCState *s1)
+     last_line_num = f->line_num;
+ 
+     if (s1->dwarf) {
+-	int len_pc = (ind - dwarf_line.last_pc) / DWARF_MIN_INSTR_LEN;
+-	int len_line = f->line_num - dwarf_line.last_line;
+-	int n = len_pc * DWARF_LINE_RANGE + len_line + DWARF_OPCODE_BASE - DWARF_LINE_BASE;
+-
+-	if (dwarf_line.cur_file != dwarf_line.last_file) {
+-	    dwarf_line.last_file = dwarf_line.cur_file;
+-	    dwarf_line_op(s1, DW_LNS_set_file);
+-	    dwarf_uleb128_op(s1, dwarf_line.cur_file);
+-	}
+-	if (len_pc &&
+-	    len_line >= DWARF_LINE_BASE && len_line <= (DWARF_OPCODE_BASE + DWARF_LINE_BASE) &&
+-	    n >= DWARF_OPCODE_BASE && n <= 255)
+-            dwarf_line_op(s1, n);
+-	else {
+-	    if (len_pc) {
+-	        n = len_pc * DWARF_LINE_RANGE + 0 + DWARF_OPCODE_BASE - DWARF_LINE_BASE;
+-	        if (n >= DWARF_OPCODE_BASE && n <= 255)
+-                    dwarf_line_op(s1, n);
+-		else {
+-	            dwarf_line_op(s1, DW_LNS_advance_pc);
+-		    dwarf_uleb128_op(s1, len_pc);
+-		}
+-	    }
+-	    if (len_line) {
+-	        n = 0 * DWARF_LINE_RANGE + len_line + DWARF_OPCODE_BASE - DWARF_LINE_BASE;
+-	        if (len_line >= DWARF_LINE_BASE && len_line <= (DWARF_OPCODE_BASE + DWARF_LINE_BASE) &&
+-		    n >= DWARF_OPCODE_BASE && n <= 255)
+-	            dwarf_line_op(s1, n);
+-		else {
+-	            dwarf_line_op(s1, DW_LNS_advance_line);
+-		    dwarf_sleb128_op(s1, len_line);
+-                    /* advance by nothing */
+-	            dwarf_line_op(s1, DWARF_OPCODE_BASE - DWARF_LINE_BASE);
+-		}
+-	    }
+-	}
+-	dwarf_line.last_pc = ind;
+-	dwarf_line.last_line = f->line_num;
++        if (func_ind != -1)
++            line_ev_add(s1, ind, f->line_num, dwarf_line.cur_file);
++        dwarf_line_row(s1, ind, f->line_num, dwarf_line.cur_file);
+     }
+     else
+     {
+@@ -1578,6 +1617,38 @@ ST_FUNC void tcc_debug_line(TCCState *s1)
+     }
+ }
+ 
++/* the code generator moved code of the function (i386-gen.c's jump
++   relaxation): write its part of the line program again with the
++   addresses mapped, or map the stabs N_SLINE entries.
++   tcc_debug_finish() maps the scopes. */
++static void tcc_debug_relax_lines(TCCState *s1)
++{
++    int i;
++    if (!gen_relax_saved())
++        return;
++    if (s1->dwarf) {
++        dwarf_line.line_size = line_evs.line_mark;
++        dwarf_line.last_pc = line_evs.last_pc;
++        dwarf_line.last_line = line_evs.last_line;
++        dwarf_line.last_file = line_evs.last_file;
++        line_evs.in_row = 1;
++        for (i = 0; i < line_evs.n; i++) {
++            struct line_ev *ev = &line_evs.ev[i];
++            if (ev->pc == -1)
++                dwarf_line_op(s1, ev->line);
++            else
++                dwarf_line_row(s1, gen_relax_map(ev->pc), ev->line, ev->file);
++        }
++        line_evs.in_row = 0;
++    } else {
++        Stab_Sym *st = (Stab_Sym *)(stab_section->data + line_evs.stab_mark);
++        Stab_Sym *end = (Stab_Sym *)(stab_section->data + stab_section->data_offset);
++        for (; st < end; st++)
++            if (st->n_type == N_SLINE)
++                st->n_value = gen_relax_map(func_ind + st->n_value) - func_ind;
++    }
++}
++
+ static void tcc_debug_stabs (TCCState *s1, const char *str, int type, unsigned long value,
+                              Section *sec, int sym_index, int info)
+ {
+@@ -2235,7 +2306,14 @@ static void tcc_debug_finish (TCCState *s1, struct _debug_info *cur)
+ {
+     while (cur) {
+         struct _debug_info *next = cur->next;
+-        int i;
++        int i, start = cur->start, end = cur->end;
++
++        /* an inner scope was recorded before the code generator moved
++           code (the function's own ends after it) */
++        if (cur->parent) {
++            start = gen_relax_map(func_ind + start) - func_ind;
++            end = gen_relax_map(func_ind + end) - func_ind;
++        }
+ 
+         if (s1->dwarf) {
+ 
+@@ -2285,11 +2363,11 @@ static void tcc_debug_finish (TCCState *s1, struct _debug_info *cur)
+ 			cur->child ? DWARF_ABBREV_LEXICAL_BLOCK
+ 			           : DWARF_ABBREV_LEXICAL_EMPTY_BLOCK);
+             dwarf_reloc(dwarf_info_section, section_sym, R_DATA_PTR,
+-                        func_ind + cur->start);
++                        func_ind + start);
+ #if PTR_SIZE == 4
+-            dwarf_data4(dwarf_info_section, cur->end - cur->start);
++            dwarf_data4(dwarf_info_section, end - start);
+ #else
+-            dwarf_data8(dwarf_info_section, cur->end - cur->start);
++            dwarf_data8(dwarf_info_section, end - start);
+ #endif
+             tcc_debug_finish (s1, cur->child);
+ 	    if (cur->child)
+@@ -2308,9 +2386,9 @@ static void tcc_debug_finish (TCCState *s1, struct _debug_info *cur)
+                 tcc_free (s->str);
+             }
+             tcc_free (cur->sym);
+-            put_stabn(s1, N_LBRAC, 0, 0, cur->start);
++            put_stabn(s1, N_LBRAC, 0, 0, start);
+             tcc_debug_finish (s1, cur->child);
+-            put_stabn(s1, N_RBRAC, 0, 0, cur->end);
++            put_stabn(s1, N_RBRAC, 0, 0, end);
+         }
+         tcc_free (cur);
+         cur = next;
+@@ -2358,6 +2436,12 @@ ST_FUNC void tcc_debug_funcstart(TCCState *s1, Sym *sym)
+         return;
+     debug_info_root = NULL;
+     debug_info = NULL;
++    line_evs.n = 0;
++    line_evs.line_mark = dwarf_line.line_size;
++    line_evs.stab_mark = stab_section ? stab_section->data_offset : 0;
++    line_evs.last_pc = dwarf_line.last_pc;
++    line_evs.last_line = dwarf_line.last_line;
++    line_evs.last_file = dwarf_line.last_file;
+     tcc_debug_stabn(s1, N_LBRAC, ind - func_ind);
+     f = put_new_file(s1);
+     if (!f)
+@@ -2410,6 +2494,7 @@ ST_FUNC void tcc_debug_funcend(TCCState *s1, int size)
+ #endif
+     if (!s1->do_debug)
+         return;
++    tcc_debug_relax_lines(s1);
+     min_instr_len = dwarf_line.last_pc == ind ? 0 : DWARF_MIN_INSTR_LEN;
+     ind -= min_instr_len;
+     tcc_debug_line(s1);
+diff --git a/tccgen.c b/tccgen.c
+index 65fce7d..306d4bc 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -497,6 +497,9 @@ ST_FUNC int tccgen_compile(TCCState *s1)
+ ST_FUNC void tccgen_finish(TCCState *s1)
+ {
+     tcc_debug_end(s1); /* just in case of errors: free memory */
++#ifdef TCC_TARGET_I386
++    gen_relax_free();
++#endif
+     free_inline_functions(s1);
+     dynarray_reset(&pending_aliases, &nb_pending_aliases);
+ #ifdef CONFIG_TCC_ASM
+@@ -934,7 +937,7 @@ ST_FUNC void label_pop(Sym **ptop, Sym *slast, int keep)
+             if (s->c) {
+                 /* define corresponding symbol. A size of
+                    1 is put. */
+-                put_extern_sym(s, cur_text_section, s->jind, 1);
++                put_extern_sym(s, cur_text_section, gen_relax_map(s->jind), 1);
+             }
+         }
+         /* remove label */
+diff --git a/tests/tests2/283_i386_relax.c b/tests/tests2/283_i386_relax.c
+new file mode 100644
+index 0000000..f73f58a
+--- /dev/null
++++ b/tests/tests2/283_i386_relax.c
+@@ -0,0 +1,158 @@
++/* the jumps of a function relaxed to rel8 when it is complete (i386):
++   blocks of every size near the 127-byte limit, forward and backward,
++   chains of jumps, labels whose address is taken, relocations and
++   symbols after shrunk jumps, a switch; the results compared with gcc's,
++   and the forms of the code */
++#include <stdio.h>
++
++/* how often the 'n' bytes 'pat' (bits under 'mask') occur in the code
++   of fn, up to its leave; ret: the form of the code (i386 tcc) */
++static int count(void *fn, const char *pat, const char *mask, int n)
++{
++    unsigned char *p = fn;
++    int i, j, c = 0;
++
++    for (i = 0; i < 256 && !(p[i] == 0xc9 && p[i + 1] == 0xc3); i++) {
++        for (j = 0; j < n && (p[i + j] & mask[j]) == (unsigned char)pat[j]; j++)
++            ;
++        c += j == n;
++    }
++    return c;
++}
++#define COUNT(fn, pat, mask) count((void *)fn, pat, mask, sizeof pat - 1)
++#define NEAR_JUMPS(fn) (COUNT(fn, "\x0f\x80", "\xff\xf0") + COUNT(fn, "\xe9", "\xff"))
++
++static void p(const char *name, long long v) { printf("%s: %lld\n", name, v); }
++#define P(e) p(#e, (long long)(e))
++
++#define S1 s += k; k ^= s >> 3;
++#define S2 S1 S1
++#define S4 S2 S2
++#define S8 S4 S4
++#define BLOCK(n, body) static int blk##n(int c, int s, int k) \
++    { if (c) { body } else { s -= 1; } return s + k; }
++BLOCK(1, S1) BLOCK(2, S2) BLOCK(3, S2 S1) BLOCK(4, S4) BLOCK(5, S4 S1) BLOCK(6, S4 S2)
++BLOCK(7, S4 S2 S1) BLOCK(8, S8) BLOCK(9, S8 S1) BLOCK(10, S8 S2) BLOCK(11, S8 S2 S1)
++BLOCK(12, S8 S4) BLOCK(13, S8 S4 S1) BLOCK(14, S8 S4 S2) BLOCK(15, S8 S4 S2 S1)
++BLOCK(16, S8 S8) BLOCK(20, S8 S8 S4) BLOCK(24, S8 S8 S8) BLOCK(32, S8 S8 S8 S8)
++
++static int loop_sizes(int n)
++{
++    int s = 0, k = 1, i;
++    for (i = 0; i < n; i++) { S1 }
++    for (i = 0; i < n; i++) { S4 }
++    for (i = 0; i < n; i++) { S8 S4 }
++    for (i = 0; i < n; i++) { S8 S8 }
++    for (i = 0; i < n; i++) { S8 S8 S8 S8 }
++    while (s > 100000) { S8 S4 S2 s -= 100000; }
++    do { S8 S4 S1 } while (k < 0);
++    for (i = 0; i < n; i++) { if (i & 1) continue; S8 S8 if (s & 4) break; }
++    return s + k;
++}
++
++static int many_branches(int x)
++{
++    int r = 0, s = 0, k = x;
++    if (x > 1) r += 1; else r -= 1;
++    if (x > 2) { r += 2; S4 } else { r -= 2; S4 }
++    if (x > 3) { r += 3; S8 } else { r -= 3; S8 }
++    if (x > 4) { r += 4; S8 S8 } else if (x > 2) { r -= 4; S8 S8 } else { S8 S4 }
++    if (x == 5 || x == 7 || (x > 20 && x < 30) || !(x & 1)) { r += 1000; S8 }
++    switch (x) {
++    case 1: r += 10; break;
++    case 2: r += 20; S8 break;
++    case 3: r += 30; S8 S8 break;
++    case 4: r += 40;
++    case 5: r += 50; S8 S8 S4 break;
++    case 6: r += 60; S4 break;
++    default: r += 70; break;
++    }
++    return r + x + s + k;
++}
++
++static int backward(int n)
++{
++    int s = 0, k = 3, i = 0;
++again:
++    S8 S8 S4
++    if (++i < n) goto again;
++    S8
++    if (i < 2 * n) { i++; goto again; }
++    return s;
++}
++
++static int computed(int x)
++{
++    static const void *tbl[] = { &&l0, &&l1, &&l2, &&l3 };
++    int s = 0, k = x;
++    if (x > 3) { S8 S8 S8 return s; }
++    goto *tbl[x];
++l0: s += 1; S8 goto done;
++l1: s += 2; S8 S8 goto done;
++l2: s += 3; S4 goto done;
++l3: s += 4; S8 S8 S4 goto done;
++done:
++    S8
++    return s + x;
++}
++
++/* a label address taken after the label, and one of an inner scope */
++static int label_addrs(int x)
++{
++    int s = 0, k = x;
++    void *a, *b;
++    if (x) { S8 S8 }
++top:
++    S4
++    a = &&top;
++    {
++        __label__ inner;
++        if (x > 1) { S8 S8 S8 }
++    inner:
++        b = &&inner;
++        S2
++    }
++    if (x++ < 3)
++        goto *(x & 1 ? a : b);
++    return s + (a != b);
++}
++
++static const char *strs[] = { "zero", "one", "two" };
++static int gi = 5;
++static int static_fn(int x) { return x * 3; }
++static int relocs_after_jumps(int x)
++{
++    int s = 0, k = x;
++    if (x > 1) { S8 S4 }
++    s += static_fn(x) + (int)strs[x & 1][0] + gi;
++    if (x > 2) { S8 S8 S8 }
++    s += static_fn(s) + printf("%s\n", strs[x % 3]);
++    return s + k;
++}
++
++static int form_branch(int x) { if (x) x = 3; else x = 4; return x; }
++
++static void forms(void)
++{
++    printf("near jumps: %d\n", NEAR_JUMPS(form_branch));
++}
++
++int main(void)
++{
++    int i;
++    forms();
++    for (i = 0; i < 2; i++)
++        printf("blk %d: %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", i,
++               blk1(i, 5, 3), blk2(i, 5, 3), blk3(i, 5, 3), blk4(i, 5, 3), blk5(i, 5, 3),
++               blk6(i, 5, 3), blk7(i, 5, 3), blk8(i, 5, 3), blk9(i, 5, 3), blk10(i, 5, 3),
++               blk11(i, 5, 3), blk12(i, 5, 3), blk13(i, 5, 3), blk14(i, 5, 3),
++               blk15(i, 5, 3), blk16(i, 5, 3), blk20(i, 5, 3), blk24(i, 5, 3),
++               blk32(i, 5, 3));
++    P(loop_sizes(0)); P(loop_sizes(1)); P(loop_sizes(7));
++    for (i = 0; i < 9; i++)
++        printf("branches %d: %d %d %d\n", i, many_branches(i), backward(i + 1),
++               computed(i & 7));
++    P(label_addrs(0)); P(label_addrs(2));
++    P(relocs_after_jumps(0)); P(relocs_after_jumps(2)); P(relocs_after_jumps(5));
++    return 0;
++}
+diff --git a/tests/tests2/283_i386_relax.expect b/tests/tests2/283_i386_relax.expect
+new file mode 100644
+index 0000000..0b61bbb
+--- /dev/null
++++ b/tests/tests2/283_i386_relax.expect
+@@ -0,0 +1,23 @@
++near jumps: 0
++blk 0: 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7
++blk 1: 10 13 15 18 19 22 23 26 26 29 29 32 39 42 48 48 61 99 196
++loop_sizes(0): 11
++loop_sizes(1): 13786
++loop_sizes(7): 109666949
++branches 0: 1064 972 1
++branches 1: 24 7826 21
++branches 2: 1348 886243 30
++branches 3: 385 6908311 68
++branches 4: 5516 751165236 174
++branches 5: 4368 -1200569831 158
++branches 6: 1731 227869935 128
++branches 7: 1391 2004929700 114
++branches 8: 2415 972086867 1
++label_addrs(0): 1
++label_addrs(2): 10876
++zero
++relocs_after_jumps(0): 513
++two
++relocs_after_jumps(2): 635
++two
++relocs_after_jumps(5): 6466
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index f6c285b..795128a 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -18,7 +18,7 @@ ifeq (,$(filter i386,$(ARCH)))
+  SKIP += 186_i386_regparm_stdcall.test 187_i386_regparm_ptr_call.test
+  SKIP += 229_i386_regparm.test 230_i386_mregparm.test 231_i386_mrtd.test 232_i386_asm.test 233_i386_code16.test 235_i386_code16gcc.test
+  SKIP += 250_i386_pic.test 251_i386_asm_got.test 270_i386_asm_nops.test 281_i386_asm_quad.test
+- SKIP += 282_i386_codesize.test
++ SKIP += 282_i386_codesize.test 283_i386_relax.test
+ endif
+ ifneq (,$(filter i386,$(ARCH)))
+  SKIP += 268_func_conv_ignored.test # other targets

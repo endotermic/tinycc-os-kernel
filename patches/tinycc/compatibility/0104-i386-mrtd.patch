@@ -1,0 +1,347 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 18:02:24 +0200
+Subject: [PATCH] i386: -mrtd
+
+As with gcc, a function pops its stack arguments on return unless it
+is variadic or declared cdecl (new func_cdecl).  Under -mrtd, a cdecl
+and a plain declaration have different types, and a plain one that is
+not variadic and a stdcall one the same.  The helpers of libtcc1 are
+not built with -mrtd and stay cdecl, unlike with gcc, as do the
+implicitly declared functions.
+---
+ i386-gen.c                        |  4 +-
+ libtcc.c                          |  4 ++
+ tcc-doc.texi                      |  6 ++
+ tcc.c                             |  1 +
+ tcc.h                             |  4 +-
+ tccgen.c                          | 41 ++++++++++++--
+ tests/tests2/231_i386_mrtd.c      | 92 +++++++++++++++++++++++++++++++
+ tests/tests2/231_i386_mrtd.expect | 11 ++++
+ tests/tests2/Makefile             |  3 +-
+ 9 files changed, 158 insertions(+), 8 deletions(-)
+ create mode 100644 tests/tests2/231_i386_mrtd.c
+ create mode 100644 tests/tests2/231_i386_mrtd.expect
+
+diff --git a/i386-gen.c b/i386-gen.c
+index 827ef1a..2743599 100644
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -578,7 +578,7 @@ static int regparm_words(int nregs, CType *type)
+ 
+ /* the calling convention of a function: regparm(n) also by -mregparm,
+    none for a variadic function; whether the callee pops its stack
+-   arguments */
++   arguments, also by -mrtd */
+ static int func_conv(Sym *s, int *pops)
+ {
+     int fc = s->f.func_call;
+@@ -590,6 +590,8 @@ static int func_conv(Sym *s, int *pops)
+     if (fc >= FUNC_FASTCALL1 && fc <= FUNC_FASTCALL3
+         && s->f.func_type == FUNC_ELLIPSIS)
+         fc = FUNC_CDECL, *pops = 0; /* as gcc: all on the stack */
++    else if (tcc_state->rtd && !s->f.func_cdecl && s->f.func_type != FUNC_ELLIPSIS)
++        *pops = 1;
+     return fc;
+ }
+ 
+diff --git a/libtcc.c b/libtcc.c
+index 5cc7610..4eaa7ec 100644
+--- a/libtcc.c
++++ b/libtcc.c
+@@ -2135,6 +2135,10 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
+                 s->regparm = x;
+                 continue;
+             }
++            if (!strcmp(optarg, "rtd") || !strcmp(optarg, "no-rtd")) {
++                s->rtd = optarg[0] == 'r';
++                continue;
++            }
+ #endif
+             if (set_flag(s, options_m, optarg) < 0) {
+                 if (x = atoi(optarg), x != 32 && x != 64)
+diff --git a/tcc-doc.texi b/tcc-doc.texi
+index 7bccbaa..6d75cb7 100644
+--- a/tcc-doc.texi
++++ b/tcc-doc.texi
+@@ -523,6 +523,12 @@ Pass the first N (0 to 3) arguments of a function in registers, as
+ or has a calling convention of its own; @code{regparm(0)} keeps the
+ arguments on the stack.
+ 
++@item -mrtd (i386 only)
++A function pops its stack arguments on return, as with
++@code{__attribute__((stdcall))}, unless it is variadic or declared
++@code{cdecl}.  The helper functions of libtcc1 and implicitly declared
++functions are cdecl.
++
+ @item -m32, -m64
+ Pass command line to the i386/x86_64 cross compiler.
+ 
+diff --git a/tcc.c b/tcc.c
+index 20ec566..d20dfb8 100644
+--- a/tcc.c
++++ b/tcc.c
+@@ -137,6 +137,7 @@ static const char help2[] =
+ #endif
+ #ifdef TCC_TARGET_I386
+     "  regparm=N                     pass N arguments in registers\n"
++    "  rtd                           the callee pops the arguments\n"
+ #endif
+     "-Wl,... linker options:\n"
+     "  -nostdlib                     do not search standard library paths\n"
+diff --git a/tcc.h b/tcc.h
+index cd90ec8..352e495 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -523,7 +523,8 @@ struct FuncAttr {
+     func_alwinl : 1, /* always_inline */
+     func_stdcall : 1, /* regparm(n) with stdcall: the callee pops */
+     func_noregparm : 1, /* regparm(0): not -mregparm either */
+-    xxxx        : 13;
++    func_cdecl  : 1, /* cdecl: not -mrtd either */
++    xxxx        : 12;
+ };
+ 
+ /* symbol management */
+@@ -809,6 +810,7 @@ struct TCCState {
+ #endif
+ #ifdef TCC_TARGET_I386
+     unsigned char regparm; /* -mregparm=N */
++    unsigned char rtd; /* -mrtd */
+ #endif
+ #ifdef TCC_TARGET_ARM
+     unsigned char float_abi; /* float ABI of the generated code*/
+diff --git a/tccgen.c b/tccgen.c
+index 9e3c88c..667a8a3 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -395,8 +395,10 @@ ST_FUNC void tccgen_init(TCCState *s1)
+     func_old_type.ref = sym_push(SYM_FIELD, &int_type, 0, 0);
+     func_old_type.ref->f.func_call = FUNC_CDECL;
+     func_old_type.ref->f.func_type = FUNC_OLD;
+-    /* the helpers of libtcc1 and libc take no -mregparm registers */
++    /* the helpers of libtcc1 and libc take no -mregparm registers
++       and do not pop the arguments with -mrtd */
+     func_old_type.ref->f.func_noregparm = 1;
++    func_old_type.ref->f.func_cdecl = 1;
+ #ifdef precedence_parser
+     init_prec();
+ #endif
+@@ -1243,6 +1245,8 @@ static void merge_funcattr(struct FuncAttr *fa, struct FuncAttr *fa1)
+       fa->func_dtor = 1;
+     if (fa1->func_noregparm)
+       fa->func_noregparm = 1;
++    if (fa1->func_cdecl)
++      fa->func_cdecl = 1;
+ }
+ 
+ /* Merge attributes.  */
+@@ -2872,19 +2876,38 @@ static inline int is_null_pointer(SValue *p)
+ }
+ 
+ /* compare function types. OLD functions match any new functions */
++/* the calling convention of a function type, to compare: under -mrtd
++   one without cdecl pops its arguments as stdcall (gcc), unless it is
++   variadic */
++static int func_call_conv(Sym *s)
++{
++    int fc = s->f.func_call, pops = s->f.func_stdcall;
++#ifdef TCC_TARGET_I386
++    if (tcc_state->rtd && !s->f.func_cdecl && s->f.func_type != FUNC_ELLIPSIS) {
++        if (fc == FUNC_CDECL)
++            fc = FUNC_STDCALL;
++        else if (fc >= FUNC_FASTCALL1 && fc <= FUNC_FASTCALL3)
++            pops = 1;
++    }
++#endif
++    return fc | pops << 8;
++}
++
+ static int is_compatible_func(CType *type1, CType *type2)
+ {
+     Sym *s1, *s2;
+ 
+     s1 = type1->ref;
+     s2 = type2->ref;
+-    if (s1->f.func_call != s2->f.func_call
+-        || s1->f.func_stdcall != s2->f.func_stdcall)
++    if (func_call_conv(s1) != func_call_conv(s2))
+         return 0;
+ #ifdef TCC_TARGET_I386
+-    /* regparm(0) differs from the -mregparm default, as for gcc */
++    /* regparm(0) differs from the -mregparm default, cdecl from -mrtd,
++       as for gcc */
+     if (tcc_state->regparm && s1->f.func_noregparm != s2->f.func_noregparm)
+         return 0;
++    if (tcc_state->rtd && s1->f.func_cdecl != s2->f.func_cdecl)
++        return 0;
+ #endif
+     if (s1->f.func_type != s2->f.func_type
+         && s1->f.func_type != FUNC_OLD
+@@ -4236,6 +4259,7 @@ redo:
+             if (ad->f.func_call < FUNC_FASTCALL1 || ad->f.func_call > FUNC_FASTCALL3)
+                 ad->f.func_call = FUNC_CDECL;
+             ad->f.func_stdcall = 0;
++            ad->f.func_cdecl = 1;
+             break;
+         case TOK_STDCALL1:
+         case TOK_STDCALL2:
+@@ -4928,7 +4952,8 @@ static void func_type_conv(CType *type, struct FuncAttr *fa)
+ 
+     if ((fa->func_call && fa->func_call != f->f.func_call)
+         || (fa->func_stdcall && !f->f.func_stdcall)
+-        || (fa->func_noregparm && !f->f.func_noregparm)) {
++        || (fa->func_noregparm && !f->f.func_noregparm)
++        || (fa->func_cdecl && !f->f.func_cdecl)) {
+         s = sym_push(SYM_FIELD, &f->type, f->r, f->c);
+         s->a = f->a;
+         s->f = f->f;
+@@ -4937,6 +4962,12 @@ static void func_type_conv(CType *type, struct FuncAttr *fa)
+             s->f.func_call = fa->func_call;
+         s->f.func_stdcall |= fa->func_stdcall;
+         s->f.func_noregparm |= fa->func_noregparm;
++        if (fa->func_cdecl) {
++            if (s->f.func_call == FUNC_STDCALL)
++                s->f.func_call = FUNC_CDECL;
++            s->f.func_stdcall = 0;
++            s->f.func_cdecl = 1;
++        }
+         type->ref = s;
+     }
+ }
+diff --git a/tests/tests2/231_i386_mrtd.c b/tests/tests2/231_i386_mrtd.c
+new file mode 100644
+index 0000000..58b1c5c
+--- /dev/null
++++ b/tests/tests2/231_i386_mrtd.c
+@@ -0,0 +1,92 @@
++/* -mrtd on i386 (see the Makefile), as gcc */
++#include <stdio.h>
++#include <stdarg.h>
++
++/* callees in asm: pop8 and pop4 pop their stack arguments, pop0 not */
++int __attribute__((cdecl)) getsp(void) __asm__("getsp");
++__asm__(".text\n"
++        ".globl pop8, pop4, pop0\n"
++        "getsp:\n"
++        "  leal 4(%esp),%eax\n"
++        "  ret\n"
++        "pop8:\n"
++        "  movl 4(%esp),%eax\n"
++        "  addl 8(%esp),%eax\n"
++        "  ret $8\n"
++        "pop4:\n"
++        "  addl 4(%esp),%eax\n"
++        "  ret $4\n"
++        "pop0:\n"
++        "  movl 4(%esp),%eax\n"
++        "  addl 8(%esp),%eax\n"
++        "  ret\n");
++
++int a(int, int) __asm__("pop8");
++int b() __asm__("pop8");
++int __attribute__((regparm(1))) c(int, int) __asm__("pop4");
++int __attribute__((cdecl)) d(int, int) __asm__("pop0");
++int e(int, ...) __asm__("pop0");
++int (__attribute__((cdecl)) *pd)(int, int);
++/* without cdecl, the same as stdcall */
++int __attribute__((stdcall)) a(int, int) __asm__("pop8");
++int __attribute__((regparm(1), stdcall)) c(int, int) __asm__("pop4");
++
++#define CALL(e) do { \
++        int sp = getsp(), r = e; \
++        printf("%s: %d %d\n", #e, r, getsp() - sp); \
++    } while (0)
++
++/* callees of tcc: chk() calls fn(x, y) and returns the bytes left on
++   the stack */
++int chk_ret;
++int __attribute__((cdecl)) chk(void *fn, int x, int y) __asm__("chk");
++__asm__(".text\n"
++        "chk:\n"
++        "  pushl %ebx\n"
++        "  movl %esp,%ebx\n"
++        "  pushl 16(%ebx)\n"
++        "  pushl 12(%ebx)\n"
++        "  call *8(%ebx)\n"
++        "  movl %eax,chk_ret\n"
++        "  movl %ebx,%eax\n"
++        "  subl %esp,%eax\n"
++        "  movl %ebx,%esp\n"
++        "  popl %ebx\n"
++        "  ret\n");
++
++int ta(int x, int y) { return x - y; }
++int tb(x, y) int x, y; { return x * y; }
++int __attribute__((cdecl)) td(int x, int y) { return x + y; }
++int tf(int x, int y);
++int __attribute__((stdcall)) tf(int x, int y) { return x * 2 + y; }
++int te(int n, ...)
++{
++    va_list ap;
++    int r;
++    va_start(ap, n);
++    r = n * 10 + va_arg(ap, int);
++    va_end(ap);
++    return r;
++}
++
++#define CHK(f) do { \
++        int left = chk((void *)f, 7, 3); \
++        printf("%s: %d %d\n", #f, chk_ret, left); \
++    } while (0)
++
++int main(void)
++{
++    CALL(a(1, 2));
++    CALL(b(3, 4));
++    CALL(c(5, 6));
++    CALL(d(7, 8));
++    CALL(e(9, 10));
++    pd = (void *)d;
++    CALL(pd(11, 12));
++    CHK(ta);
++    CHK(tb);
++    CHK(td);
++    CHK(te);
++    CHK(tf);
++    return 0;
++}
+diff --git a/tests/tests2/231_i386_mrtd.expect b/tests/tests2/231_i386_mrtd.expect
+new file mode 100644
+index 0000000..5c32df5
+--- /dev/null
++++ b/tests/tests2/231_i386_mrtd.expect
+@@ -0,0 +1,11 @@
++a(1, 2): 3 0
++b(3, 4): 7 0
++c(5, 6): 11 0
++d(7, 8): 15 0
++e(9, 10): 19 0
++pd(11, 12): 23 0
++ta: 4 0
++tb: 21 0
++td: 10 8
++te: 73 8
++tf: 17 0
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index cdde5c1..aab8b63 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -16,7 +16,7 @@ ifeq (,$(filter i386,$(ARCH)))
+  SKIP += 98_al_ax_extend.test 99_fastcall.test
+  SKIP += 183_i386_addend_wrap.test 185_i386_asm_regvar_pair.test
+  SKIP += 186_i386_regparm_stdcall.test 187_i386_regparm_ptr_call.test
+- SKIP += 229_i386_regparm.test 230_i386_mregparm.test
++ SKIP += 229_i386_regparm.test 230_i386_mregparm.test 231_i386_mrtd.test
+ endif
+ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 159_x86_64_asm.test # x86_64 asm
+@@ -142,6 +142,7 @@ endif
+ 156_typeof_unqual.test : GEN = $(GEN-TCC)
+ 179_fnptr_callconv.test : FLAGS += -Werror
+ 230_i386_mregparm.test : FLAGS += -mregparm=3
++231_i386_mrtd.test : FLAGS += -mrtd
+ 
+ GEN-ALWAYS =
+ # GEN-ALWAYS += 95_bitfields.expect # does not work

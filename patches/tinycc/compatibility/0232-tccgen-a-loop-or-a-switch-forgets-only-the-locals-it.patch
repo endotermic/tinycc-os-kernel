@@ -1,0 +1,388 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 11:02:59 +0200
+Subject: [PATCH] tccgen: a loop or a switch forgets only the locals it assigns
+
+    int on = IS_ENABLED(CONFIG_X), i;
+    for (i = 0; i < n; i++)
+        if (on)
+            x_add(i);
+
+still referenced x_add: a loop forgot all known locals at its head.
+It is read ahead now (as for a loop without code) and forgets only
+the variables it assigns: x = ..., x op= ..., ++x, x++, (x) = ...,
+&x and any name in an asm statement.  What stays known holds in the
+whole loop and after it.  A switch does the same for its cases and
+after it.  A loop or a switch with a label in it (a goto may enter
+from elsewhere) still forgets everything.
+---
+ tccgen.c                            | 124 +++++++++++++++++++++-------
+ tests/tests2/295_known_loops.c      |  86 +++++++++++++++++++
+ tests/tests2/295_known_loops.expect |   3 +
+ 3 files changed, 185 insertions(+), 28 deletions(-)
+ create mode 100644 tests/tests2/295_known_loops.c
+ create mode 100644 tests/tests2/295_known_loops.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 5a15285..d76c242 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -119,6 +119,7 @@ static struct switch_t {
+     struct scope *scope;
+     struct switch_t *prev;
+     SValue sv;
++    struct known *known; /* what the cases know */
+ } *cur_switch; /* current switch */
+ 
+ #define MAX_TEMP_LOCAL_VARIABLE_NUMBER 8
+@@ -8121,14 +8122,48 @@ struct dead_loop {
+     TokenString *str;
+     int p1, p2, live, sw, nl, ng, na;
+     int l[8], g[8], a[8];
++    int pre, pid, asmp, kill; /* which of the known are assigned */
+ };
+ 
++/* the variable named v is assigned */
++static void dl_kill(struct dead_loop *d, int v)
++{
++    int i;
++    for (i = 0; i < known.n; i++)
++        if (known.e[i].s->v == v)
++            d->kill |= 1 << i;
++}
++
+ static void dl_add(struct dead_loop *d)
+ {
+     int t = tok, p = d->p2;
+ 
+     if (t == TOK_EOF)
+         tcc_error("unexpected end of file");
++    /* what is assigned: x = ++x x++ &x (x) = asm(... x ...) */
++    if (t == '=' || TOK_ASSIGN(t) || t == TOK_INC || t == TOK_DEC) {
++        if (d->p1 >= TOK_UIDENT && p != '.' && p != TOK_ARROW)
++            dl_kill(d, d->p1);
++        else if (d->p1 == ')' && d->pid)
++            dl_kill(d, d->pid);
++    }
++    if (t >= TOK_UIDENT && (d->pre || d->asmp > 0))
++        dl_kill(d, t);
++    if (t == ')')
++        d->pid = d->p1 >= TOK_UIDENT && p == '(' ? d->p1
++            : d->p1 == ')' ? d->pid : 0;
++    if (t == TOK_INC || t == TOK_DEC || (t == '&' && !(d->p1 >= TOK_UIDENT
++        || (d->p1 >= TOK_CCHAR && d->p1 <= TOK_CLDOUBLE)
++        || d->p1 == ')' || d->p1 == ']')))
++        d->pre = 1; /* prefix */
++    else if (t != '(')
++        d->pre = 0;
++    if (t == TOK_ASM1 || t == TOK_ASM2 || t == TOK_ASM3)
++        d->asmp = -1;
++    else if (t == '(' && d->asmp)
++        d->asmp = d->asmp < 0 ? 1 : d->asmp + 1;
++    else if (t == ')' && d->asmp > 0)
++        d->asmp--;
+     if (t == ':' && d->p1 >= TOK_UIDENT
+         && (p == ';' || p == '{' || p == '}' || p == ')' || p == ':'
+             || p == TOK_ELSE || p == TOK_DO || p == 0)) {
+@@ -8226,24 +8261,47 @@ static int dl_stmt(struct dead_loop *d, int depth)
+     return 1;
+ }
+ 
+-static int dead_loop(int t)
++/* Read the loop or the body of the switch t ahead and give it back.
++   What it assigns is forgotten in known (all when it has labels: a goto
++   from elsewhere may enter it) and *h is what stays known in it. */
++static int dl_read(struct dead_loop *d, int t, struct known *h)
+ {
+-    struct dead_loop d;
+-    int i, k, ok;
++    int ok, i;
+ 
+-    if (nocode_wanted != CODE_OFF_BIT || nocode_loop)
+-        return 0;
+-    memset(&d, 0, sizeof d);
+-    d.str = tok_str_alloc();
++    memset(d, 0, sizeof *d);
++    d->str = tok_str_alloc();
++    d->sw = t == TOK_SWITCH;
+     if (t == TOK_DO) /* body, then "while (...) ;" as a statement */
+-        ok = dl_stmt(&d, 0) && tok == TOK_WHILE;
++        ok = dl_stmt(d, 0) && tok == TOK_WHILE;
+     else
+-        ok = tok == '(' && dl_paren(&d);
+-    ok = ok && dl_stmt(&d, 0);
+-    tok_str_add(d.str, 0);
++        ok = t == TOK_SWITCH || (tok == '(' && dl_paren(d));
++    ok = ok && dl_stmt(d, 0);
++    tok_str_add(d->str, 0);
+     unget_tok(0);
+-    begin_macro(d.str, 1);
++    begin_macro(d->str, 1);
+     next();
++    if (!ok || d->live || d->nl)
++        known.n = 0;
++    for (i = known.n; i--; )
++        if (d->kill >> i & 1)
++            known.e[i] = known.e[--known.n];
++    if (h)
++        *h = known;
++    return ok;
++}
++
++static int dead_loop(int t, struct known *h)
++{
++    struct dead_loop d;
++    int i, k, ok;
++
++    if ((nocode_wanted != CODE_OFF_BIT || nocode_loop) && !known.n) {
++        *h = known;
++        return 0;
++    }
++    ok = dl_read(&d, t, h);
++    if (nocode_wanted != CODE_OFF_BIT || nocode_loop)
++        return 0;
+     if (!ok || d.live || d.nl > 8 || d.ng > 8 || d.na > 8)
+         return 0;
+     for (i = 0; i < d.nl; i++) {
+@@ -8408,9 +8466,9 @@ again:
+         prev_scope_s(&o);
+ 
+     } else if (t == TOK_WHILE) {
++        struct known h;
+         new_scope_s(&o);
+-        known.n = 0; /* a loop may change anything */
+-        e = dead_loop(t);
++        e = dead_loop(t, &h);
+         d = gind();
+         skip('(');
+         gexpr();
+@@ -8421,9 +8479,9 @@ again:
+         gjmp_addr(d);
+         gsym_addr(b, d);
+         gsym(a);
++        known = h;
+         prev_scope_s(&o);
+         nocode_loop &= !e;
+-        known.n = 0;
+ 
+     } else if (t == '{') {
+         if (debug_modes)
+@@ -8507,9 +8565,9 @@ again:
+         skip(';');
+ 
+     } else if (t == TOK_FOR) {
+-        struct known k;
++        struct known h, k;
+         new_scope(&o);
+-        f = dead_loop(t);
++        f = dead_loop(t, &h);
+ 
+         skip('(');
+         if (tok != ';') {
+@@ -8521,7 +8579,7 @@ again:
+             }
+         }
+         skip(';');
+-        known.n = 0;
++        known = h; /* the loop does not change what h knows */
+         a = b = 0;
+         c = d = gind();
+         if (tok != ';') {
+@@ -8530,7 +8588,7 @@ again:
+         }
+         skip(';');
+         if (tok != ')') {
+-            k = known, known.n = 0; /* it runs after the body */
++            k = known, known = h; /* it runs after the body */
+             e = gjmp(0);
+             d = gind();
+             gexpr();
+@@ -8544,18 +8602,22 @@ again:
+         gjmp_addr(d);
+         gsym_addr(b, d);
+         gsym(a);
++        known = h;
+         prev_scope(&o, 0);
+         nocode_loop &= !f;
+-        known.n = 0;
+ 
+     } else if (t == TOK_DO) {
++        struct known h;
+         new_scope_s(&o);
+-        known.n = 0;
+-        e = dead_loop(t);
++        e = dead_loop(t, &h);
+         a = b = 0;
+         d = gind();
+         lblock(&a, &b);
+-        known.n = 0; /* also after a continue */
++        /* also after a continue */
++        if (nocode_wanted)
++            known = h;
++        else
++            known_and(&known, &h);
+         gsym(b);
+         skip(TOK_WHILE);
+         skip('(');
+@@ -8565,12 +8627,14 @@ again:
+         skip(';');
+ 	gsym_addr(c, d);
+         gsym(a);
++        known = h;
+         prev_scope_s(&o);
+         nocode_loop &= !e;
+-        known.n = 0;
+ 
+     } else if (t == TOK_SWITCH) {
+         struct switch_t *sw;
++        struct dead_loop dl;
++        struct known h;
+ 
+         sw = tcc_mallocz(sizeof *sw);
+         sw->bsym = &a;
+@@ -8589,7 +8653,11 @@ again:
+         if (klocal(vtop))
+             vtop->sym = NULL; /* read after the body: not as known then */
+         sw->sv = *vtop--; /* save switch value */
+-        known.n = 0; /* the cases */
++        if (known.n)
++            dl_read(&dl, t, &h); /* what the cases know */
++        else
++            h = known;
++        sw->known = &h;
+         sw->cst = (sw->sv.r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST;
+         a = 0;
+         b = gjmp(0); /* jump to first case */
+@@ -8597,6 +8665,7 @@ again:
+         a = gjmp(a); /* add implicit break */
+         /* case lookup */
+         gsym(b);
++        known = h;
+         prev_scope_s(&o);
+         if (sw->nocode_wanted)
+             goto skip_switch;
+@@ -8621,13 +8690,12 @@ again:
+         /* break label */
+         gsym(a);
+         end_switch();
+-        known.n = 0;
+ 
+     } else if (t == TOK_CASE) {
+         struct case_t *cr;
+         if (!cur_switch)
+             expect("switch");
+-        known.n = 0;
++        known = *cur_switch->known;
+         cr = tcc_malloc(sizeof(struct case_t));
+         dynarray_add(&cur_switch->p, &cur_switch->n, cr);
+         t = cur_switch->sv.type.t;
+@@ -8654,7 +8722,7 @@ again:
+     } else if (t == TOK_DEFAULT) {
+         if (!cur_switch)
+             expect("switch");
+-        known.n = 0;
++        known = *cur_switch->known;
+         if (cur_switch->def_sym)
+             tcc_error("too many 'default'");
+         cur_switch->def_sym = cur_switch->nocode_wanted
+diff --git a/tests/tests2/295_known_loops.c b/tests/tests2/295_known_loops.c
+new file mode 100644
+index 0000000..5e24ce4
+--- /dev/null
++++ b/tests/tests2/295_known_loops.c
+@@ -0,0 +1,86 @@
++/* a loop or a switch forgets only the locals it assigns */
++#include <stdio.h>
++
++extern int undefined_fn(int);
++int n = 3, zero;
++
++static int known(void)
++{
++    int on = 0, i, j = 0, s = 0, *p = &s;
++
++    for (i = 0; i < n; i++) {
++        if (on)
++            undefined_fn(1);
++        j += i, (*p)++;
++    }
++    while (n-- > 0)
++        if (on)
++            undefined_fn(2);
++    n = 3;
++    do
++        switch (j) {
++        case 1:
++            if (on)
++                undefined_fn(3);
++            j = 2;
++        default:
++            if (on)
++                undefined_fn(4);
++        }
++    while (zero);
++    if (on)
++        undefined_fn(5);
++    return j + s;
++}
++
++/* what the loops assign */
++static void unknown(void)
++{
++    int a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0, h = 0, i, *p;
++
++    for (i = 0; i < 2; i++) {
++        printf("%d%d%d%d%d%d%d%d ", a, b, c, d, e, f, g, h);
++        a = 1;
++        b++;
++        --c;
++        d |= 4;
++        (e) = 5;
++        ++(f);
++        p = &g, *p = 7;
++        __asm__("" : "=r"(h) : "0"(8));
++    }
++    printf("\n");
++
++    a = 0;
++    switch (n) {
++    case 3:
++        a = 1;
++    case 4:
++        printf("%d", a);
++    }
++    a = 0, i = 0;
++    if (n)
++        goto in;
++    while (i++ < 2) {
++        printf(" %d", a);
++    in:
++        a = 0;
++        a++;
++    }
++    b = 0, i = 0;
++    switch (n) {
++        do {
++        case 3:
++            printf(" %d", b);
++            b = 1;
++        } while (i++ < 1);
++    }
++    printf("\n");
++}
++
++int main(void)
++{
++    printf("%d\n", known());
++    unknown();
++    return 0;
++}
+diff --git a/tests/tests2/295_known_loops.expect b/tests/tests2/295_known_loops.expect
+new file mode 100644
+index 0000000..7e42187
+--- /dev/null
++++ b/tests/tests2/295_known_loops.expect
+@@ -0,0 +1,3 @@
++6
++00000000 11-145178 
++1 1 1 0 1

@@ -1,0 +1,946 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 17:12:39 +0200
+Subject: [PATCH] x86_64: __int128 and unsigned __int128
+
+As gcc on x86-64 SysV (not Windows): VT_QLONG, so far only the ABI class
+of a 16-byte integer struct, becomes the type, 16 bytes, aligned to 16,
+ranked above long long.  The value is held in two registers, built by
+the two-word code of the 32-bit targets on long long words: + - * &
+| ^ and the comparisons come from it; a shift by a variable is inline
+(gen_shift128()), / and % call __divti3, __modti3, __udivti3 and
+__umodti3, which libtcc1 gets.  Calls pass it in two registers or on
+the stack as gcc (checked by linking with gcc objects both ways).
+__SIZEOF_INT128__ is defined; __int128_t and __uint128_t of tccdefs.h
+become the real types.
+
+Constants stay 64-bit: an __int128 constant is its sign-extended low
+word, and gen_opic128() folds only what keeps that form; other
+operations, and unsigned 64-bit constants at or above 2^63, are done
+at run time (refused in a static initializer).
+
+Not supported, with an error: conversions to and from floating point,
+an __int128 asm operand in registers.  Other targets say, as gcc,
+"__int128 is not supported on this target".
+---
+ include/tccdefs.h              |   9 +-
+ lib/libtcc1.c                  |  79 +++++++++++++
+ tcc.h                          |  14 ++-
+ tccasm.c                       |   5 +
+ tccgen.c                       | 209 +++++++++++++++++++++++++++++++--
+ tccpp.c                        |   3 +
+ tcctok.h                       |   7 ++
+ tests/tests2/257_int128.c      | 108 +++++++++++++++++
+ tests/tests2/257_int128.expect |  43 +++++++
+ tests/tests2/Makefile          |   2 +
+ x86_64-gen.c                   |  48 +++++++-
+ 11 files changed, 509 insertions(+), 18 deletions(-)
+ create mode 100644 tests/tests2/257_int128.c
+ create mode 100644 tests/tests2/257_int128.expect
+
+diff --git a/include/tccdefs.h b/include/tccdefs.h
+index 1a02b9e..5c730ca 100644
+--- a/include/tccdefs.h
++++ b/include/tccdefs.h
+@@ -297,11 +297,16 @@
+ # endif
+ #endif
+ 
+-    /* GCC's __uint128_t appears in some Linux/OSX header files.
+-       Just make it some type with same size and alignment. */
++    /* GCC's __uint128_t appears in some Linux/OSX header files. */
++#if defined __x86_64__ && !defined _WIN32
++    typedef __int128 __int128_t;
++    typedef unsigned __int128 __uint128_t;
++#else
++    /* Just make it some type with same size and alignment. */
+     struct __uint128__ { char x[16]; } __attribute((__aligned__(16)));
+     #define __int128_t struct __uint128__
+     #define __uint128_t struct __uint128__
++#endif
+ 
+     /* __builtin_va_list */
+ #if defined __x86_64__
+diff --git a/lib/libtcc1.c b/lib/libtcc1.c
+index 878f951..269ba41 100644
+--- a/lib/libtcc1.c
++++ b/lib/libtcc1.c
+@@ -476,6 +476,85 @@ long long __ashldi3(long long a, int b)
+ 
+ #endif /* __i386__ */
+ 
++#if defined __x86_64__ && defined __SIZEOF_INT128__
++/* __int128 division: a struct of two words is passed and returned like
++   an unsigned __int128 */
++typedef struct { unsigned long long lo, hi; } TWtype;
++
++static TWtype __udivmodti4(TWtype n, TWtype d, TWtype *rem)
++{
++    TWtype q, r;
++    int i;
++
++    q.lo = q.hi = r.lo = r.hi = 0;
++    if (n.hi == 0 && d.hi == 0) {
++        q.lo = n.lo / d.lo;
++        r.lo = n.lo % d.lo;
++    } else {
++        for (i = 127; i >= 0; i--) {
++            r.hi = (r.hi << 1) | (r.lo >> 63);
++            r.lo = (r.lo << 1) | ((i >= 64 ? n.hi >> (i - 64) : n.lo >> i) & 1);
++            if (r.hi > d.hi || (r.hi == d.hi && r.lo >= d.lo)) {
++                unsigned long long t = r.lo - d.lo;
++                r.hi = r.hi - d.hi - (r.lo < d.lo);
++                r.lo = t;
++                if (i >= 64)
++                    q.hi |= 1ULL << (i - 64);
++                else
++                    q.lo |= 1ULL << i;
++            }
++        }
++    }
++    if (rem)
++        *rem = r;
++    return q;
++}
++
++static TWtype __negti(TWtype a)
++{
++    TWtype r;
++    r.lo = -a.lo;
++    r.hi = ~a.hi + (a.lo == 0);
++    return r;
++}
++
++TWtype __udivti3(TWtype n, TWtype d)
++{
++    return __udivmodti4(n, d, 0);
++}
++
++TWtype __umodti3(TWtype n, TWtype d)
++{
++    TWtype r;
++    __udivmodti4(n, d, &r);
++    return r;
++}
++
++TWtype __divti3(TWtype n, TWtype d)
++{
++    int neg = 0;
++    TWtype q;
++    if ((long long)n.hi < 0)
++        n = __negti(n), neg ^= 1;
++    if ((long long)d.hi < 0)
++        d = __negti(d), neg ^= 1;
++    q = __udivmodti4(n, d, 0);
++    return neg ? __negti(q) : q;
++}
++
++TWtype __modti3(TWtype n, TWtype d)
++{
++    int neg = 0;
++    TWtype r;
++    if ((long long)n.hi < 0)
++        n = __negti(n), neg = 1;
++    if ((long long)d.hi < 0)
++        d = __negti(d);
++    __udivmodti4(n, d, &r);
++    return neg ? __negti(r) : r;
++}
++#endif /* __x86_64__ */
++
+ /* XXX: fix tcc's code generator to do this instead */
+ float __floatundisf(unsigned long long a)
+ {
+diff --git a/tcc.h b/tcc.h
+index d966e97..8e2efe9 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -185,6 +185,11 @@ extern long double strtold (const char *__nptr, char **__endptr);
+ # endif
+ #endif
+ 
++/* __int128 (in two registers, as the SysV ABI passes it) */
++#if defined TCC_TARGET_X86_64 && !defined TCC_TARGET_PE
++# define TCC_HAS_INT128 1
++#endif
++
+ /* only native compiler supports -run */
+ #if defined _WIN32 == defined TCC_TARGET_PE \
+     && defined __APPLE__ == defined TCC_TARGET_MACHO
+@@ -1085,7 +1090,7 @@ struct filespec {
+ #define VT_DOUBLE           9  /* IEEE double */
+ #define VT_LDOUBLE         10  /* IEEE long double */
+ #define VT_BOOL            11  /* ISOC99 boolean type */
+-#define VT_QLONG           13  /* 128-bit integer. Only used for x86-64 ABI */
++#define VT_QLONG           13  /* 128-bit integer (TCC_HAS_INT128), else x86-64 ABI only */
+ #define VT_QFLOAT          14  /* 128-bit float. Only used for x86-64 ABI */
+ 
+ #define VT_UNSIGNED    0x0010  /* unsigned type */
+@@ -1169,7 +1174,7 @@ struct filespec {
+ #define TOK_UDIV    0x83 /* unsigned division */
+ #define TOK_UMOD    0x84 /* unsigned modulo */
+ #define TOK_PDIV    0x85 /* fast division with undefined rounding for pointers */
+-#define TOK_UMULL   0x86 /* unsigned 32x32 -> 64 mul */
++#define TOK_UMULL   0x86 /* unsigned word x word -> two-word mul */
+ #define TOK_ADDC1   0x87 /* add with carry generation */
+ #define TOK_ADDC2   0x88 /* add with carry use */
+ #define TOK_SUBC1   0x89 /* add with carry generation */
+@@ -1524,7 +1529,7 @@ ST_FUNC void vrott(int n);
+ ST_FUNC void vrotb(int n);
+ ST_FUNC void vrev(int n);
+ ST_FUNC void vpop(void);
+-#if PTR_SIZE == 4
++#if PTR_SIZE == 4 || defined TCC_HAS_INT128
+ ST_FUNC void lexpand(void);
+ #endif
+ #ifdef TCC_TARGET_ARM
+@@ -1727,6 +1732,9 @@ ST_FUNC void gen_increment_tcov (SValue *sv);
+ /* ------------ x86_64-gen.c ------------ */
+ #ifdef TCC_TARGET_X86_64
+ ST_FUNC void gen_opl(int op);
++#ifdef TCC_HAS_INT128
++ST_FUNC void gen_shift128(int op);
++#endif
+ #ifdef TCC_TARGET_PE
+ ST_FUNC void gen_vla_result(int addr);
+ #else
+diff --git a/tccasm.c b/tccasm.c
+index 6211480..900d868 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -1517,6 +1517,11 @@ static void parse_asm_operands(ASMOperand *operands, int *nb_operands_ptr,
+                 }
+             }
+             op->vt = vtop;
++#ifdef TCC_HAS_INT128
++            if ((vtop->type.t & VT_BTYPE) == VT_QLONG
++                && !strpbrk(op->constraint, "moV"))
++                tcc_error("unsupported: __int128 asm operand in a register");
++#endif
+             skip(')');
+             if (tok == ',') {
+                 next();
+diff --git a/tccgen.c b/tccgen.c
+index b4e4ce9..8bb046c 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -97,6 +97,13 @@ static CString initstr;
+ # define TOK___modw TOK___moddi3
+ # define TOK___udivw TOK___udivdi3
+ # define TOK___umodw TOK___umoddi3
++#elif defined TCC_HAS_INT128
++# define VT_DWORD VT_QLONG
++# define VT_WORD VT_LLONG
++# define TOK___divw TOK___divti3
++# define TOK___modw TOK___modti3
++# define TOK___udivw TOK___udivti3
++# define TOK___umodw TOK___umodti3
+ #endif
+ #define WORD_BITS (PTR_SIZE * 8)
+ 
+@@ -233,7 +240,11 @@ static inline int is_integer_btype(int bt)
+         || bt == VT_BOOL
+         || bt == VT_SHORT
+         || bt == VT_INT
+-        || bt == VT_LLONG;
++        || bt == VT_LLONG
++#ifdef TCC_HAS_INT128
++        || bt == VT_QLONG
++#endif
++        ;
+ }
+ 
+ static int btype_size(int bt)
+@@ -242,6 +253,7 @@ static int btype_size(int bt)
+         bt == VT_SHORT ? 2 :
+         bt == VT_INT ? 4 :
+         bt == VT_LLONG ? 8 :
++        bt == VT_QLONG ? 16 :
+         bt == VT_PTR ? PTR_SIZE : 0;
+ }
+ 
+@@ -2010,7 +2022,11 @@ ST_FUNC int gv(int rc)
+                     vtop->c.i = ll; /* first word */
+                     load(r, vtop);
+                     vtop->r = r; /* save register value */
++#if PTR_SIZE == 8
++                    vpush64(VT_LLONG, -(ll >> 63)); /* __int128: the sign */
++#else
+                     vpushi(ll >> 32); /* second word */
++#endif
+                 } else if (vtop->r & VT_LVAL) {
+                     /* We do not want to modifier the long long pointer here.
+                        So we save any other instances down the stack */
+@@ -2096,7 +2112,8 @@ ST_FUNC void lexpand(void)
+     v = vtop->r & (VT_VALMASK | VT_LVAL);
+     if (v == VT_CONST) {
+         vdup();
+-        vtop[0].c.i >>= 32;
++        /* an __int128 constant is its sign-extended low word */
++        vtop[0].c.i = PTR_SIZE == 4 ? vtop[0].c.i >> 32 : -(vtop[0].c.i >> 63);
+     } else if (v == (VT_LVAL|VT_CONST) || v == (VT_LVAL|VT_LOCAL)) {
+         vdup();
+         vtop[0].c.i += PTR_SIZE;
+@@ -2242,6 +2259,14 @@ static void gen_opw(int op)
+                 op1 = TOK_ADDC1;
+             else
+                 op1 = TOK_SUBC1;
++#if PTR_SIZE == 8
++            /* a constant H1 loaded later (with xor) would lose the carry */
++            if ((vtop[-3].r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST) {
++                vrotb(4);
++                gv(RC_INT);
++                vrott(4);
++            }
++#endif
+             gen_op(op1);
+             /* stack: H1 H2 (L1 op L2) */
+             vrotb(3);
+@@ -2315,6 +2340,10 @@ static void gen_opw(int op)
+                 vswap();
+             lbuild(t);
+         } else {
++#ifdef TCC_HAS_INT128
++            gen_shift128(op);
++            break;
++#endif
+             /* XXX: should provide a faster fallback on x86 ? */
+             switch(op) {
+             case TOK_SAR:
+@@ -2397,7 +2426,7 @@ static void gen_opw(int op)
+ /* normalize values */
+ static uint64_t value64(uint64_t l1, int t)
+ {
+-    if ((t & VT_BTYPE) == VT_LLONG
++    if ((t & VT_BTYPE) == VT_LLONG || (t & VT_BTYPE) == VT_QLONG
+         || (PTR_SIZE == 8 && (t & VT_BTYPE) == VT_PTR))
+         return l1;
+     else if (t & VT_UNSIGNED)
+@@ -2417,6 +2446,86 @@ static int gen_opic_lt(uint64_t a, uint64_t b)
+     return (a ^ (uint64_t)1 << 63) < (b ^ (uint64_t)1 << 63);
+ }
+ 
++#ifdef TCC_HAS_INT128
++/* An __int128 constant is held as its low word, the high word being
++   the sign of it.  Fold an operation when its result has that form too,
++   else return 0: it is computed at run time. */
++static int gen_opic128(int op, uint64_t *pl1, uint64_t l2)
++{
++    uint64_t l1 = *pl1, r;
++    int64_t a = l1, b = l2;
++    int c = l2 & 127;
++
++    switch (op) {
++    case '+':
++        r = l1 + l2;
++        if ((int64_t)((l1 ^ r) & (l2 ^ r)) < 0)
++            return 0;
++        break;
++    case '-':
++        r = l1 - l2;
++        if ((int64_t)((l1 ^ l2) & (l1 ^ r)) < 0)
++            return 0;
++        break;
++    case '*':
++        r = l1 * l2;
++        if (b == -1 ? a == INT64_MIN : b && (int64_t)r / b != a)
++            return 0;
++        break;
++    case '&': r = l1 & l2; break;
++    case '^': r = l1 ^ l2; break;
++    case '|': r = l1 | l2; break;
++    case '/':
++    case TOK_PDIV:
++        if (b == 0 || (a == INT64_MIN && b == -1))
++            return 0;
++        r = a / b;
++        break;
++    case '%':
++        if (b == 0)
++            return 0;
++        r = b == -1 ? 0 : a % b;
++        break;
++    case TOK_UDIV:
++    case TOK_UMOD:
++        if (b <= 0 || a < 0)
++            return 0;
++        r = op == TOK_UDIV ? l1 / l2 : l1 % l2;
++        break;
++    case TOK_SHL:
++        r = c >= 64 ? 0 : l1 << c;
++        if ((c >= 64 && l1) || (int64_t)r >> (c & 63) != a)
++            return 0;
++        break;
++    case TOK_SHR:
++        if (a < 0 && c && c <= 64)
++            return 0;
++        r = c == 0 ? l1 : c < 64 ? l1 >> c : a < 0 ? ~(uint64_t)0 >> (c - 64) : 0;
++        break;
++    case TOK_SAR:
++        r = c >= 64 ? (uint64_t)(a >> 63) : (uint64_t)(a >> c);
++        break;
++    /* the sign-extended words are ordered as the values */
++    case TOK_ULT: r = l1 < l2; break;
++    case TOK_UGE: r = l1 >= l2; break;
++    case TOK_EQ: r = l1 == l2; break;
++    case TOK_NE: r = l1 != l2; break;
++    case TOK_ULE: r = l1 <= l2; break;
++    case TOK_UGT: r = l1 > l2; break;
++    case TOK_LT: r = a < b; break;
++    case TOK_GE: r = a >= b; break;
++    case TOK_LE: r = a <= b; break;
++    case TOK_GT: r = a > b; break;
++    case TOK_LAND: r = l1 && l2; break;
++    case TOK_LOR: r = l1 || l2; break;
++    default:
++        return 0;
++    }
++    *pl1 = r;
++    return 1;
++}
++#endif
++
+ /* handle integer constant optimizations and various machine
+    independent opt */
+ static void gen_opic(int op)
+@@ -2433,6 +2542,12 @@ static void gen_opic(int op)
+     int r;
+ 
+     if (c1 && c2) {
++#ifdef TCC_HAS_INT128
++        if (t1 == VT_QLONG) {
++            if (!gen_opic128(op, &l1, l2))
++                goto general_case;
++        } else
++#endif
+         switch(op) {
+         case '+': l1 += l2; break;
+         case '-': l1 -= l2; break;
+@@ -2499,7 +2614,8 @@ static void gen_opic(int op)
+             vpop();
+         } else if (c2 && ((l2 == 0 && (op == '&' || op == '*')) ||
+                           (op == '|' &&
+-                            (l2 == -1 || (l2 == 0xFFFFFFFF && t2 != VT_LLONG))) ||
++                            (l2 == -1 || (l2 == 0xFFFFFFFF && t2 != VT_LLONG
++                                          && t2 != VT_QLONG))) ||
+                           (l2 == 1 && (op == '%' || op == TOK_UMOD)))) {
+             /* treat (x & 0), (x * 0), (x | -1) and (x % 1) as constant */
+             if (l2 == 1)
+@@ -2513,12 +2629,14 @@ static void gen_opic(int op)
+                             op == TOK_SHL || op == TOK_SHR || op == TOK_SAR) &&
+                            l2 == 0) ||
+                           (op == '&' &&
+-                            (l2 == -1 || (l2 == 0xFFFFFFFF && t2 != VT_LLONG))))) {
++                            (l2 == -1 || (l2 == 0xFFFFFFFF && t2 != VT_LLONG
++                                          && t2 != VT_QLONG))))) {
+             /* filter out NOP operations like x*1, x-0, x&-1... */
+             vtop--;
+         } else if (c2 && (op == '*' || op == TOK_PDIV || op == TOK_UDIV || op == TOK_UMOD)) {
+             /* try to use shifts instead of muls or divs */
+-            if (l2 > 0 && (l2 & (l2 - 1)) == 0) {
++            if (l2 > 0 && (l2 & (l2 - 1)) == 0
++                && !(t2 == VT_QLONG && l2 >> 63)) {
+                 int n = -1;
+                 if (op == TOK_UMOD) {
+                     vtop->c.i = l2 - 1;
+@@ -2778,6 +2896,9 @@ static void type_to_str(char *buf, int buf_size,
+     case VT_INT:
+         tstr = "int";
+         goto maybe_long;
++    case VT_QLONG:
++        tstr = "__int128";
++        goto add_tstr;
+     case VT_LLONG:
+         tstr = "long long";
+     maybe_long:
+@@ -3135,6 +3256,11 @@ static int combine_types(CType *dest, SValue *op1, SValue *op2, int op)
+         } else {
+             type.t = VT_FLOAT;
+         }
++    } else if (bt1 == VT_QLONG || bt2 == VT_QLONG) {
++        type.t = VT_QLONG;
++        if ((t1 & (VT_BTYPE | VT_UNSIGNED)) == (VT_QLONG | VT_UNSIGNED) ||
++            (t2 & (VT_BTYPE | VT_UNSIGNED)) == (VT_QLONG | VT_UNSIGNED))
++            type.t |= VT_UNSIGNED;
+     } else if (bt1 == VT_LLONG || bt2 == VT_LLONG) {
+         /* cast to biggest op */
+         type.t = VT_LLONG | VT_LONG;
+@@ -3225,6 +3351,9 @@ op_err:
+             if (bt2 == VT_LLONG)
+                 /* XXX: truncate here because gen_opw can't handle ptr + long long */
+                 gen_cast_s(VT_INT);
++#else
++            if (bt2 == VT_QLONG)
++                gen_cast_s(VT_PTRDIFF_T);
+ #endif
+             type1 = vtop[-1].type;
+             vpush_type_size(pointed_type(&vtop[-1].type), &align);
+@@ -3414,7 +3543,16 @@ error:
+ 
+         if (df && !sf && !is_integer_btype(sbt_bt))
+             goto error;
++        if ((sf || df) && (sbt_bt == VT_QLONG || dbt_bt == VT_QLONG))
++            tcc_error("unsupported: conversion between __int128 and floating point");
+         c = (vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST;
++        if (c && dbt_bt == VT_QLONG && vtop->c.i >> 63
++            && (sbt == (VT_LLONG | VT_UNSIGNED) || sbt_bt == VT_PTR)) {
++            /* not an __int128 constant (gen_opic128()) */
++            if (nocode_wanted & DATA_ONLY_WANTED)
++                tcc_error("unsupported: __int128 constant above INT64_MAX");
++            c = 0;
++        }
+         if (c) {
+             /* constant case: we can do it now */
+             /* XXX: in ISOC, cannot do it if error in convert */
+@@ -3449,14 +3587,16 @@ error:
+                     else
+                         vtop->c.i = (int64_t)vtop->c.ld;
+                 }
+-                else if (sbt_bt == VT_LLONG || (PTR_SIZE == 8 && sbt == VT_PTR))
++                else if (sbt_bt == VT_LLONG || sbt_bt == VT_QLONG
++                         || (PTR_SIZE == 8 && sbt == VT_PTR))
+                     ;
+                 else if (sbt & VT_UNSIGNED)
+                     vtop->c.i = (uint32_t)vtop->c.i;
+                 else
+                     vtop->c.i = ((uint32_t)vtop->c.i | -(vtop->c.i & 0x80000000));
+ 
+-                if (dbt_bt == VT_LLONG || (PTR_SIZE == 8 && dbt == VT_PTR))
++                if (dbt_bt == VT_LLONG || dbt_bt == VT_QLONG
++                    || (PTR_SIZE == 8 && dbt == VT_PTR))
+                     ;
+                 else if (dbt == VT_BOOL)
+                     vtop->c.i = (vtop->c.i != 0);
+@@ -3519,7 +3659,7 @@ error:
+         /* same size and no sign conversion needed */
+         if (ds == ss && ds >= 4)
+             goto done;
+-        if (dbt_bt == VT_PTR || sbt_bt == VT_PTR) {
++        if ((dbt_bt == VT_PTR || sbt_bt == VT_PTR) && ds < 16) {
+             tcc_warning("cast between pointer and integer of different size");
+             if (sbt_bt == VT_PTR) {
+                 /* put integer type to allow logical operations below */
+@@ -3565,6 +3705,31 @@ error:
+         ss = 4;
+ 
+ #elif PTR_SIZE == 8
++#ifdef TCC_HAS_INT128
++        if (ds == 16) {
++            /* high word: zero or the sign */
++            if (ss < 8)
++                gen_cast_s(VT_LLONG | (sbt & VT_UNSIGNED));
++            if ((sbt & VT_UNSIGNED) || sbt_bt == VT_PTR) {
++                vpushll(0);
++                gv(RC_INT);
++            } else {
++                gv_dup();
++                vpushi(63);
++                gen_op(TOK_SAR);
++            }
++            lbuild(dbt);
++            goto done;
++        }
++        if (ss == 16) {
++            /* the low word */
++            lexpand();
++            vpop();
++            if (ds == 8)
++                goto done;
++            ss = 8;
++        }
++#endif
+         if (ds == 8) {
+             /* need to convert from 32bit to 64bit */
+             if (sbt & VT_UNSIGNED) {
+@@ -3660,7 +3825,11 @@ ST_FUNC int type_size(CType *type, int *a)
+         *a = 2;
+         return 2;
+     } else if (bt == VT_QLONG || bt == VT_QFLOAT) {
++#ifdef TCC_HAS_INT128
++        *a = bt == VT_QLONG ? 16 : 8;
++#else
+         *a = 8;
++#endif
+         return 16;
+     } else {
+         /* char, void, function, _Bool */
+@@ -3874,6 +4043,7 @@ static void verify_assign_cast(CType *dt)
+     case VT_SHORT:
+     case VT_INT:
+     case VT_LLONG:
++    case VT_QLONG:
+         if (sbt == VT_PTR || sbt == VT_FUNC) {
+             tcc_warning("assignment makes integer from pointer without a cast");
+         } else if (sbt == VT_STRUCT) {
+@@ -4682,7 +4852,10 @@ static void struct_layout(CType *type, AttributeDef *ad)
+ /* Does 'n' fit into integer type 't' ? */
+ static int in_range(long long n, int t)
+ {
+-    unsigned long long m = (1ULL << (btype_size(t & VT_BTYPE) * 8 - 1)) - 1;
++    unsigned long long m;
++    if ((t & VT_BTYPE) == VT_QLONG)
++        return 1;
++    m = (1ULL << (btype_size(t & VT_BTYPE) * 8 - 1)) - 1;
+     if (t & VT_UNSIGNED)
+         return n <= (m << 1) + 1;
+     return n >= -(long long)m - 1 && n <= (long long)m;
+@@ -5043,7 +5216,7 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
+             } else {
+                 if (bt != -1 || (st != -1 && u != VT_INT))
+                     goto tmbt;
+-                if ((t & VT_DEFSIGN) && (u == VT_VOID || u > VT_LLONG))
++                if ((t & VT_DEFSIGN) && (u == VT_VOID || (u > VT_LLONG && u != VT_QLONG)))
+                     goto tmbt;
+                 bt = u;
+             }
+@@ -5060,6 +5233,12 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
+         case TOK_INT:
+             u = VT_INT;
+             goto basic_type;
++        case TOK_INT128:
++#ifndef TCC_HAS_INT128
++            tcc_error("'__int128' is not supported on this target");
++#endif
++            u = VT_QLONG;
++            goto basic_type;
+         case TOK_AUTO_TYPE:
+             /* the type of the initializer, see decl_initializer_alloc() */
+             ad->auto_type = 1;
+@@ -7421,7 +7600,9 @@ static int gcase(struct case_t **base, int len, int dsym)
+     int t, l2, e;
+ 
+     t = vtop->type.t & VT_BTYPE;
+-    if (t != VT_LLONG)
++    if (t == VT_QLONG) /* the case values are 64-bit */
++        t = VT_LLONG | (vtop->type.t & VT_UNSIGNED);
++    else if (t != VT_LLONG)
+         t = VT_INT;
+     while (len) {
+         /* binary search while len > 8, else linear */
+@@ -8487,6 +8668,10 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
+             case VT_INT:
+                 write32le(ptr, val);
+                 break;
++            case VT_QLONG:
++                write64le(ptr, val);
++                write64le((unsigned char *)ptr + 8, -(val >> 63));
++                break;
+ #else
+ 	    case VT_LLONG:
+                 write64le(ptr, val);
+diff --git a/tccpp.c b/tccpp.c
+index 4dba6e5..c5e0105 100644
+--- a/tccpp.c
++++ b/tccpp.c
+@@ -3798,6 +3798,9 @@ static void tcc_predefs(TCCState *s1, CString *cs, int is_asm)
+       putdef(cs, "__leading_underscore");
+     cstr_printf(cs, "#define __SIZEOF_POINTER__ %d\n", PTR_SIZE);
+     cstr_printf(cs, "#define __SIZEOF_LONG__ %d\n", LONG_SIZE);
++#ifdef TCC_HAS_INT128
++    putdef(cs, "__SIZEOF_INT128__ 16");
++#endif
+     cstr_printf(cs, "#define __SIZEOF_WCHAR_T__ %d\n",
+                 s1->short_wchar ? 2 : (int)sizeof(nwchar_t));
+     if (!is_asm) {
+diff --git a/tcctok.h b/tcctok.h
+index 0d023f0..ba3eff7 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -72,6 +72,7 @@
+      DEF(TOK_TYPEOF_UNQUAL3, "__typeof_unqual")
+      DEF(TOK_AUTO_TYPE, "__auto_type")
+      DEF(TOK_LABEL, "__label__")
++     DEF(TOK_INT128, "__int128")
+ 
+ /*********************************************************************/
+ /* the following are not keywords. They are included to ease parsing */
+@@ -260,6 +261,12 @@
+      DEF(TOK___ashrdi3, "__ashrdi3")
+      DEF(TOK___lshrdi3, "__lshrdi3")
+      DEF(TOK___ashldi3, "__ashldi3")
++# ifdef TCC_HAS_INT128
++     DEF(TOK___divti3, "__divti3")
++     DEF(TOK___modti3, "__modti3")
++     DEF(TOK___udivti3, "__udivti3")
++     DEF(TOK___umodti3, "__umodti3")
++# endif
+      DEF(TOK___floatundisf, "__floatundisf")
+      DEF(TOK___floatundidf, "__floatundidf")
+ # ifndef TCC_ARM_VFP
+diff --git a/tests/tests2/257_int128.c b/tests/tests2/257_int128.c
+new file mode 100644
+index 0000000..4e0761f
+--- /dev/null
++++ b/tests/tests2/257_int128.c
+@@ -0,0 +1,108 @@
++#include <stdio.h>
++#include <stddef.h>
++
++typedef unsigned long long u64;
++typedef long long s64;
++typedef unsigned __int128 u128;
++typedef __int128 s128;
++
++static void p(const char *name, u128 v)
++{
++    printf("%s %016llx %016llx\n", name, (u64)(v >> 64), (u64)v);
++}
++
++struct S { char c; u128 x; };
++u128 gu = 12345, garr[2] = { 1, -1 };
++s128 gs = -2;
++
++u128 r7(int a, int b, int c, int d, int e, int f, int g, u128 x, int h, u128 y)
++{
++    return x + y + a + b + c + d + e + f + g + h;
++}
++
++s128 rs(s128 x, s128 y) { return x * y; }
++
++struct S rst(struct S s) { s.x <<= 1; s.c++; return s; }
++
++static int sw(u128 v)
++{
++    switch (v) {
++    case 1: return 10;
++    case 0x7fffffffffffffffll: return 30;
++    default: return 99;
++    }
++}
++
++int main(void)
++{
++    volatile u64 a = 0xfedcba9876543210ull, b = 0x123456789abcdef1ull;
++    volatile s64 sa = -5;
++    volatile int ia = -7, n = 7, n70 = 70;
++    volatile unsigned ua = 0x80000001u;
++    u128 x, y = ((u128)a << 64) | b;
++    s128 s;
++    struct S st = { 1, 0 };
++
++    printf("%d %d %d %d\n", (int)sizeof(u128), (int)_Alignof(s128),
++           (int)sizeof(struct S), (int)offsetof(struct S, x));
++    printf("%d %d\n", _Generic((u128)1, u128: 1, s128: 2, default: 0),
++           _Generic((s128)1 + 1ull, u128: 1, s128: 2, default: 0));
++
++    /* constants, folded or not */
++    p("c1", (u128)-1);
++    p("c2", (u128)1 << 127);
++    p("c3", ~(u128)0 >> 1);
++    p("c4", (u128)0x100000000ull * 0x100000000ull);
++    p("c5", (u128)-1 / 3);
++    p("c6", (u128)0xffffffffffffffffull + 1);
++    p("c7", (u128)((s128)-3 * 0x7fffffffffffffffll));
++    printf("c8 %d %d %d\n", (u128)-1 > 1, (s128)-1 > 1, ((u128)1 << 64) > 1);
++
++    /* conversions */
++    x = a; p("zext", x);
++    s = sa; p("sext", s);
++    x = ia; p("sext32", x);
++    x = ua; p("zext32", x);
++    printf("trunc %d %u %lld %llu %d\n", (int)y, (unsigned)y, (s64)y,
++           (u64)y, (_Bool)(y >> 64 << 64));
++
++    /* arithmetic */
++    p("add", y + y);
++    p("sub", y - ((u128)1 << 64) - b - 1);
++    p("neg", -y);
++    p("and", y & ((u128)0xff00ff00ff00ff00ull << 32));
++    p("xor", y ^ ((u128)b << 64));
++    p("shl", y << 5);
++    p("shl70", y << 70);
++    p("shr", y >> 3);
++    p("sar70", (s128)y >> 70);
++    p("vshl", y << n);
++    p("vshl70", y << n70);
++    p("vshr", y >> n);
++    p("vsar70", (s128)y >> n70);
++    p("mul", (u128)a * b);
++    p("muls", (s128)sa * (s64)b);
++    p("mul128", y * y);
++    p("div", y / a);
++    p("mod", y % 7);
++    p("divs", (s128)y / sa);
++    p("mods", -(s128)y % 7);
++
++    /* comparisons */
++    x = a;
++    printf("cmp %d%d%d%d %d%d%d\n", x < y, x >= y, x == y, x != y,
++           (s128)y < 0, (s128)y < (s128)x, y > (u128)0xffffffffffffffffull);
++
++    /* compound assignment, memory */
++    x = y;
++    x |= 1; x += 0x100; x <<= 3; x >>= 1; x *= 5; x /= 3; x %= (u128)1 << 120;
++    x++; p("compound", x);
++    st.x = y; st = rst(st); p("struct", st.x); printf("c %d\n", st.c);
++    p("globals", gu + garr[0] + garr[1] + gs);
++
++    /* calls with arguments on the stack */
++    p("r7", r7(1, 2, 3, 4, 5, 6, 7, y, 8, x));
++    p("rs", rs(-3, 1000000007));
++    printf("switch %d %d %d\n", sw(1), sw(0x7fffffffffffffffll), sw(y));
++    return 0;
++}
+diff --git a/tests/tests2/257_int128.expect b/tests/tests2/257_int128.expect
+new file mode 100644
+index 0000000..4f250f4
+--- /dev/null
++++ b/tests/tests2/257_int128.expect
+@@ -0,0 +1,43 @@
++16 16 32 16
++1 2
++c1 ffffffffffffffff ffffffffffffffff
++c2 8000000000000000 0000000000000000
++c3 7fffffffffffffff ffffffffffffffff
++c4 0000000000000001 0000000000000000
++c5 5555555555555555 5555555555555555
++c6 0000000000000001 0000000000000000
++c7 fffffffffffffffe 8000000000000003
++c8 1 0 1
++zext 0000000000000000 fedcba9876543210
++sext ffffffffffffffff fffffffffffffffb
++sext32 ffffffffffffffff fffffffffffffff9
++zext32 0000000000000000 0000000080000001
++trunc -1698898191 2596069105 1311768467463790321 1311768467463790321 1
++add fdb97530eca86420 2468acf13579bde2
++sub fedcba987654320e ffffffffffffffff
++neg 0123456789abcdef edcba9876543210f
++and 0000000076003200 1200560000000000
++xor ece8ece0ece8ece1 123456789abcdef1
++shl db97530eca864202 468acf13579bde20
++shl70 8d159e26af37bc40 0000000000000000
++shr 1fdb97530eca8642 02468acf13579bde
++sar70 ffffffffffffffff fffb72ea61d950c8
++vshl 6e5d4c3b2a190809 1a2b3c4d5e6f7880
++vshl70 8d159e26af37bc40 0000000000000000
++vshr 01fdb97530eca864 202468acf13579bd
++vsar70 ffffffffffffffff fffb72ea61d950c8
++mul 121fa00ad77d7423 224a4396cc6d0110
++muls ffffffffffffffff a4fa4fa4fa4fa54b
++mul128 45dfee09ccd0aefc ca4ab582281edee1
++div 0000000000000001 0000000000000000
++mod 0000000000000000 0000000000000003
++divs 003a4114b5225c63 2f8f21e7e10d6d03
++mods 0000000000000000 0000000000000001
++cmp 1001 111
++compound 0014dbf86a314dc0 795ceb240795d4f2
++struct fdb97530eca86420 2468acf13579bde2
++c 2
++globals 0000000000000000 0000000000003037
++r7 fef19690e0857fd0 8b91419ca252b407
++rs ffffffffffffffff ffffffff4d2fa1eb
++switch 10 30 99
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 96bbcda..274f951 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -26,6 +26,7 @@ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 176_x86_64_reloc8.test # x86_64 ELF objects
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test # x86_64 ELF objects
+  SKIP += 248_x86_64_ms_abi.test 249_x86_64_mcmodel_large.test # x86_64 ELF
++ SKIP += 257_int128.test # x86_64 SysV
+  SKIP += 226_asm_xmm.test 243_asm_mem_high_reg.test 253_x86_64_asm_rip_imm.test # x86_64 asm
+ endif
+ ifeq (,$(filter i386 x86_64,$(ARCH)))
+@@ -84,6 +85,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 212_builtin_trap.test # fork
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+  SKIP += 215_section_align.test # ELF sections
++ SKIP += 257_int128.test # no __int128
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+  SKIP += 106_versym.test # no pthread_condattr_setpshared
+diff --git a/x86_64-gen.c b/x86_64-gen.c
+index a252055..2a70c99 100644
+--- a/x86_64-gen.c
++++ b/x86_64-gen.c
+@@ -245,7 +245,8 @@ static int is64_type(int t)
+ {
+     return ((t & VT_BTYPE) == VT_PTR ||
+             (t & VT_BTYPE) == VT_FUNC ||
+-            (t & VT_BTYPE) == VT_LLONG);
++            (t & VT_BTYPE) == VT_LLONG ||
++            (t & VT_BTYPE) == VT_QLONG);
+ }
+ 
+ /* instruction + 4 bytes data. Return the address of the data */
+@@ -506,6 +507,7 @@ void load(int r, SValue *sv)
+         } else {
+             assert(((ft & VT_BTYPE) == VT_INT)
+                    || ((ft & VT_BTYPE) == VT_LLONG)
++                   || ((ft & VT_BTYPE) == VT_QLONG)
+                    || ((ft & VT_BTYPE) == VT_PTR)
+                    || ((ft & VT_BTYPE) == VT_FUNC)
+                 );
+@@ -1184,6 +1186,7 @@ static X86_64_Mode classify_x86_64_inner(CType *ty)
+     case VT_BYTE:
+     case VT_SHORT:
+     case VT_LLONG:
++    case VT_QLONG:
+     case VT_BOOL:
+     case VT_PTR:
+     case VT_FUNC:
+@@ -1450,6 +1453,8 @@ void gfunc_call(int nb_args)
+ 		/* simple type */
+ 		/* XXX: implicit cast ? */
+ 		r = gv(RC_INT);
++		if (reg_count == 2) /* __int128 */
++		    orex(0,vtop->r2,0,0x50 + REG_VALUE(vtop->r2)); /* push r2 */
+ 		orex(0,r,0,0x50 + REG_VALUE(r)); /* push r */
+ 		break;
+ 	}
+@@ -1902,6 +1907,17 @@ void gen_opi(int op)
+         }
+         vtop--;
+         break;
++    case TOK_UMULL:
++        gv2(RC_RAX, RC_RCX);
++        fr = vtop[0].r;
++        vtop--;
++        save_reg(TREG_RDX);
++        save_reg_upstack(TREG_RAX, 1);
++        orex(1, fr, 0, 0xf7); /* mul fr */
++        o(0xe0 + REG_VALUE(fr));
++        vtop->r = TREG_RAX;
++        vtop->r2 = TREG_RDX;
++        break;
+     case TOK_UDIV:
+     case TOK_UMOD:
+         uu = 1;
+@@ -1938,6 +1954,36 @@ void gen_opl(int op)
+     gen_opi(op);
+ }
+ 
++#ifdef TCC_HAS_INT128
++/* __int128 shift by a variable count, inline as with gcc */
++ST_FUNC void gen_shift128(int op)
++{
++    gv2(RC_IRET, RC_RCX);
++    if (op == TOK_SHL) {
++        o(0xc2a50f48);          /* shld %cl,%rax,%rdx */
++        o(0xe0d348);            /* shl %cl,%rax */
++        o(0x40c1f6);            /* test $64,%cl */
++        o(0x0574);              /* je 1f */
++        o(0xc28948);            /* mov %rax,%rdx */
++        o(0xc031);              /* xor %eax,%eax */
++    } else {
++        o(0xd0ad0f48);          /* shrd %cl,%rdx,%rax */
++        o(op == TOK_SHR ? 0xead348 : 0xfad348); /* shr/sar %cl,%rdx */
++        o(0x40c1f6);            /* test $64,%cl */
++        if (op == TOK_SHR) {
++            o(0x0574);          /* je 1f */
++            o(0xd08948);        /* mov %rdx,%rax */
++            o(0xd231);          /* xor %edx,%edx */
++        } else {
++            o(0x0774);          /* je 1f */
++            o(0xd08948);        /* mov %rdx,%rax */
++            o(0x3ffac148);      /* sar $63,%rdx */
++        }
++    }
++    vtop--;                     /* 1: */
++}
++#endif
++
+ /* generate a floating point operation 'v = t1 op t2' instruction. The
+    two operands are guaranteed to have the same floating point type */
+ /* XXX: need to use ST1 too */

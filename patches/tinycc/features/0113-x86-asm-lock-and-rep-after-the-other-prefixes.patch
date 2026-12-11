@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 18:34:08 +0200
+Subject: [PATCH] x86-asm: lock and rep after the other prefixes
+
+    rep movsw
+    lock addw $1,%es:(%eax)
+
+GNU as puts a lock or rep prefix written on the line of its instruction
+after the segment, address and operand size prefixes: 66 f3 a5, where
+tcc gave f3 66 a5.  Both work, but the bytes differ from GNU as'.  A
+prefix on its own line stays where it is.
+---
+ i386-asm.c                          | 25 ++++++++++++++++++-------
+ tests/tests2/159_x86_64_asm.c       |  6 +++++-
+ tests/tests2/159_x86_64_asm.expect  |  5 +++++
+ tests/tests2/232_i386_asm.c         |  9 ++++++++-
+ tests/tests2/232_i386_asm.expect    |  8 ++++++++
+ tests/tests2/233_i386_code16.c      |  9 ++++++++-
+ tests/tests2/233_i386_code16.expect |  8 ++++++++
+ 7 files changed, 60 insertions(+), 10 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index e86ca9e..8317a2d 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -597,12 +597,17 @@ static void gen_disp16(ExprValue *pe)
+ }
+ #endif
+ 
++/* the lock or rep prefix of the next instruction */
++static int lock_rep_prefix;
++
+ /* the operand size prefix of a 16-bit (size 1) or 32-bit (size 2)
+-   operation */
++   operation, and then a lock or rep prefix */
+ static void gen_opsize(int size)
+ {
+     if (size == (CODE16 ? 2 : 1))
+         g(0x66);
++    if (lock_rep_prefix)
++        g(lock_rep_prefix), lock_rep_prefix = 0;
+ }
+ 
+ /* the operand size that the mnemonic of an instruction without size
+@@ -836,6 +841,14 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+ #endif
+ 
+     maybe_print_stats();
++    /* a lock or rep before its instruction on the same line: after the
++       other prefixes of the instruction, as GNU as orders them */
++    if (opcode >= TOK_ASM_lock && opcode <= TOK_ASM_repnz
++        && tok != ';' && tok != TOK_LINEFEED) {
++        lock_rep_prefix = op0_codes[opcode - TOK_ASM_first];
++        unget_tok(';');
++        return;
++    }
+     /* force synthetic ';' after prefix instruction, so we can handle */
+     /* one-line things like "rep stosb" instead of only "rep\nstosb" */
+     if (opcode >= TOK_ASM_wait && opcode <= TOK_ASM_repnz)
+@@ -1006,10 +1019,9 @@ again:
+             b = op0_codes[opcode - TOK_ASM_first];
+             /* a 0x66 in the table: a 16-bit operation (cbtw) */
+             v = (b >> 8) == 0x66 ? 1 : mnemonic_size(opcode);
+-            if (v) {
+-                gen_opsize(v);
++            if (v)
+                 b &= 0xff;
+-            }
++            gen_opsize(v);
+             if (b & 0xff00)
+                 g(b >> 8);
+             g(b);
+@@ -1142,9 +1154,8 @@ again:
+             opsize = 2;
+     }
+ #endif
+-    if (opsize)
+-        gen_opsize(opsize);
+-    else {
++    gen_opsize(opsize);
++    if (!opsize) {
+ 	/* accepting mmx+sse in all operands --> needs 0x66 to
+ 	   switch to sse mode.  Accepting only sse in an operand --> is
+ 	   already SSE insn and needs 0x66/f2/f3 handling.  */
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 6c81b32..19aa0d6 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -141,7 +141,11 @@
+     I(seg5, "mov %ax,%ds") \
+     I(seg6, "movw (%rax),%es") \
+     I(seg7, "mov %ds,%ax") \
+-    I(seg8, "movw %ds,(%rax)")
++    I(seg8, "movw %ds,(%rax)") \
++    I(pre1, "lock addw $1,%es:(%rax)") \
++    I(pre2, "rep movsw") \
++    I(pre3, "rep movsq") \
++    I(pre4, "lock\n addl $1,(%rax)")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index e8ececb..954fbc3 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -131,3 +131,8 @@ mov %ax,%ds: 8e d8
+ movw (%rax),%es: 8e 00
+ mov %ds,%ax: 66 8c d8
+ movw %ds,(%rax): 8c 18
++lock addw $1,%es:(%rax): 26 66 f0 83 00 01
++rep movsw: 66 f3 a5
++rep movsq: f3 48 a5
++lock
++ addl $1,(%rax): f0 83 00 01
+diff --git a/tests/tests2/232_i386_asm.c b/tests/tests2/232_i386_asm.c
+index 3ff9a5d..2bf5282 100644
+--- a/tests/tests2/232_i386_asm.c
++++ b/tests/tests2/232_i386_asm.c
+@@ -81,7 +81,14 @@
+     I(sz35, "sidtl (%eax)") \
+     I(sz36, "sidtw (%eax)") \
+     I(sz37, "1: calll 1b") \
+-    I(sz38, "1: callw 1b")
++    I(sz38, "1: callw 1b") \
++    I(pre0, "lock addw $1,%es:(%eax)") \
++    I(pre1, "rep movsw") \
++    I(pre2, "repne scasw") \
++    I(pre3, "lock incl (%bx)") \
++    I(pre4, "rep stosl") \
++    I(pre5, "lock cmpxchg %ax,(%eax)") \
++    I(pre6, "lock\n addl $1,(%eax)")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/232_i386_asm.expect b/tests/tests2/232_i386_asm.expect
+index 59afa9c..1cc1b73 100644
+--- a/tests/tests2/232_i386_asm.expect
++++ b/tests/tests2/232_i386_asm.expect
+@@ -77,3 +77,11 @@ sidtl (%eax): 0f 01 08
+ sidtw (%eax): 66 0f 01 08
+ 1: calll 1b: e8 fb ff ff ff
+ 1: callw 1b: 66 e8 fc ff
++lock addw $1,%es:(%eax): 26 66 f0 83 00 01
++rep movsw: 66 f3 a5
++repne scasw: 66 f2 af
++lock incl (%bx): 67 f0 ff 07
++rep stosl: f3 ab
++lock cmpxchg %ax,(%eax): 66 f0 0f b1 00
++lock
++ addl $1,(%eax): f0 83 00 01
+diff --git a/tests/tests2/233_i386_code16.c b/tests/tests2/233_i386_code16.c
+index e829c21..cc44819 100644
+--- a/tests/tests2/233_i386_code16.c
++++ b/tests/tests2/233_i386_code16.c
+@@ -175,7 +175,14 @@
+     I(sz35, "sidtl (%eax)") \
+     I(sz36, "sidtw (%eax)") \
+     I(sz37, "1: calll 1b") \
+-    I(sz38, "1: callw 1b")
++    I(sz38, "1: callw 1b") \
++    I(pre0, "lock addw $1,%es:(%eax)") \
++    I(pre1, "rep movsw") \
++    I(pre2, "repne scasw") \
++    I(pre3, "lock incl (%bx)") \
++    I(pre4, "rep stosl") \
++    I(pre5, "lock cmpxchg %ax,(%eax)") \
++    I(pre6, "lock\n addl $1,(%eax)")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/233_i386_code16.expect b/tests/tests2/233_i386_code16.expect
+index 489f6b7..a8fdac5 100644
+--- a/tests/tests2/233_i386_code16.expect
++++ b/tests/tests2/233_i386_code16.expect
+@@ -171,3 +171,11 @@ sidtl (%eax): 67 66 0f 01 08
+ sidtw (%eax): 67 0f 01 08
+ 1: calll 1b: 66 e8 fa ff ff ff
+ 1: callw 1b: e8 fd ff
++lock addw $1,%es:(%eax): 26 67 f0 83 00 01
++rep movsw: f3 a5
++repne scasw: f2 af
++lock incl (%bx): 66 f0 ff 07
++rep stosl: 66 f3 ab
++lock cmpxchg %ax,(%eax): 67 f0 0f b1 00
++lock
++ addl $1,(%eax): f0 67 66 83 00 01

@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 15:01:16 +0200
+Subject: [PATCH] tccgen: an array initialized from a parenthesized string
+ literal
+
+gcc takes char a[2] = ("00"); tcc wanted a '{'.  Linux's rtw88
+driver puts its macro argument in parentheses so in
+COUNTRY_REGD_ENT().
+---
+ tccgen.c                                  | 27 +++++++++++++++++++++++
+ tests/tests2/207_paren_string_init.c      | 18 +++++++++++++++
+ tests/tests2/207_paren_string_init.expect |  1 +
+ 3 files changed, 46 insertions(+)
+ create mode 100644 tests/tests2/207_paren_string_init.c
+ create mode 100644 tests/tests2/207_paren_string_init.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 76921b5..6e4dba9 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -8223,6 +8223,31 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
+    allocation. 'flags & DIF_FIRST' is true if array '{' must be read (multi
+    dimension implicit array init handling). 'flags & DIF_SIZE_ONLY' is true if
+    size only evaluation is wanted (only for arrays). */
++/* gcc: an array may be initialized from a parenthesized string literal,
++   char a[] = ("abc").  Else the tokens are given back unchanged. */
++static void init_unparen_string(void)
++{
++    TokenString *all = tok_str_alloc(), *lit = tok_str_alloc(), *use = all;
++    int n = 0;
++
++    while (tok == '(')
++        tok_str_add_tok(all), next(), n++;
++    if (tok == TOK_STR || tok == TOK_LSTR) {
++        while (tok == TOK_STR || tok == TOK_LSTR)
++            tok_str_add_tok(all), tok_str_add_tok(lit), next();
++        while (n && tok == ')')
++            tok_str_add_tok(all), next(), n--;
++        if (n == 0 && (tok == ',' || tok == '}' || tok == ';' || tok == TOK_EOF))
++            use = lit;
++    }
++    if (tok != TOK_EOF)
++        tok_str_add_tok(use);
++    tok_str_add(use, 0);
++    tok_str_free(use == all ? lit : all);
++    begin_macro(use, 1);
++    next();
++}
++
+ static void decl_initializer(init_params *p, CType *type, unsigned long c, int flags)
+ {
+     int len, n, no_oblock, i, csize;
+@@ -8235,6 +8260,8 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
+     if (debug_modes && !(flags & DIF_SIZE_ONLY) && !p->sec)
+         tcc_debug_line(tcc_state), tcc_tcov_check_line (tcc_state, 1);
+ 
++    if (!(flags & DIF_HAVE_ELEM) && tok == '(' && (type->t & VT_ARRAY))
++        init_unparen_string();
+     if (!(flags & DIF_HAVE_ELEM) && tok != '{' &&
+ 	/* In case of strings we have special handling for arrays, so
+ 	   don't consume them as initializer value (which would commit them
+diff --git a/tests/tests2/207_paren_string_init.c b/tests/tests2/207_paren_string_init.c
+new file mode 100644
+index 0000000..57748f6
+--- /dev/null
++++ b/tests/tests2/207_paren_string_init.c
+@@ -0,0 +1,18 @@
++/* gcc: an array initialized from a parenthesized string literal */
++#include <stdio.h>
++
++#define REGD(c) { (c), 1 }
++struct regd { char cc[3]; int n; };
++
++static char a[] = ("abc");
++static char b[4] = (("de"));
++static struct regd r[] = { REGD("lv"), REGD("ee") };
++static int m[2][2] = { (1), 2, (3) };
++
++int main(void)
++{
++    char l[] = ("local" "s");
++    printf("%s %d %s %s %s %s %d %d\n", a, (int)sizeof a, b, r[0].cc, r[1].cc, l,
++           m[0][0] + m[0][1], m[1][0]);
++    return 0;
++}
+diff --git a/tests/tests2/207_paren_string_init.expect b/tests/tests2/207_paren_string_init.expect
+new file mode 100644
+index 0000000..f318abd
+--- /dev/null
++++ b/tests/tests2/207_paren_string_init.expect
+@@ -0,0 +1 @@
++abc 4 de lv ee locals 3 3

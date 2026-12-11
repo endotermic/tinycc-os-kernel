@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 12:36:52 +0200
+Subject: [PATCH] i386: long long division by a constant without the libgcc
+ helpers
+
+    unsigned long long f(unsigned long long x) { return x / 10; }
+
+called __udivdi3 (x % 10 __umoddi3, signed ones __divdi3, __moddi3),
+which freestanding code such as the Linux kernel does not have: gcc
+never calls them for a constant divisor.  A divisor of at most 32 bits
+is now two divl (the new op TOK_UDIVL of gen_opi(): %edx:%eax by a
+register, the quotient in the low and the remainder in the high word):
+q_hi = hi / d, then (hi % d : lo) / d, each with the high word below
+the divisor.  A signed division goes through |x|, with the sign of
+the quotient (x and d) or the remainder (x) restored.
+---
+ i386-gen.c                               | 11 +++
+ tcc.h                                    |  2 +
+ tccgen.c                                 | 85 +++++++++++++++++++++---
+ tests/tests2/311_i386_div64_const.c      | 46 +++++++++++++
+ tests/tests2/311_i386_div64_const.expect |  4 ++
+ tests/tests2/Makefile                    |  2 +-
+ 6 files changed, 140 insertions(+), 10 deletions(-)
+ create mode 100644 tests/tests2/311_i386_div64_const.c
+ create mode 100644 tests/tests2/311_i386_div64_const.expect
+
+diff --git a/i386-gen.c b/i386-gen.c
+index f7e6294..39ace88 100644
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -1730,6 +1730,17 @@ ST_FUNC void gen_opi(int op)
+         }
+         vtop->r = r;
+         break;
++    case TOK_UDIVL:
++        /* %edx:%eax / r32: quotient and remainder (gen_divw_const()) */
++        gv2(RC_EAX, RC_ECX);
++        fr = vtop[0].r;
++        vtop--;
++        save_reg_upstack(TREG_EAX, 1);
++        save_reg_upstack(TREG_EDX, 1);
++        o66(), o(0xf0f7 + fr * 0x100); /* div fr */
++        vtop->r = TREG_EAX;
++        vtop->r2 = TREG_EDX;
++        break;
+     default:
+         opc = 7;
+         goto gen_op8;
+diff --git a/tcc.h b/tcc.h
+index ddda738..ced7b58 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -1196,6 +1196,8 @@ struct filespec {
+ #define TOK_SUBC1   0x89 /* add with carry generation */
+ #define TOK_SUBC2   0x8a /* add with carry use */
+ #define TOK_SMULL   0x8c /* signed word x word -> two-word mul */
++#define TOK_UDIVL   0x8d /* unsigned two-word / word -> remainder:quotient
++                            (i386, the high word below the divisor) */
+ #define TOK_SHL     '<' /* shift left */
+ #define TOK_SAR     '>' /* signed shift right */
+ #define TOK_SHR     0x8b /* unsigned shift right */
+diff --git a/tccgen.c b/tccgen.c
+index a4b60eb..68be5b5 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -2292,18 +2292,85 @@ static int gen_mul128(void)
+ 
+ #ifdef VT_DWORD
+ #if PTR_SIZE == 4
+-/* a signed long long division or modulo by a constant 2^k, as with gcc:
+-   with the bias b = (x >> 63) & (2^k - 1), q = (x + b) >> k and
+-   r = ((x + b) & (2^k - 1)) - b, no call of __divdi3 or __moddi3 */
+-static int gen_divw_pow2(int op)
++/* A long long division or modulo by a constant, as with gcc, without
++   the call of __divdi3 and its kin: a signed one by 2^k with the bias
++   b = (x >> 63) & (2^k - 1), q = (x + b) >> k and
++   r = ((x + b) & (2^k - 1)) - b; on i386 one by any other constant of
++   at most 32 bits with two divl (TOK_UDIVL): q_hi = hi / d, then
++   (hi % d : lo) / d, a signed one through |x| with the sign restored
++   (the remainder takes the sign of x). */
++static int gen_divw_const(int op)
+ {
+     uint64_t m = vtop->c.i;
+-    int t = vtop[-1].type.t, k;
++    int t = vtop[-1].type.t, k, sign = op == '/' || op == '%';
+ 
+-    if ((op != '/' && op != '%')
+-        || (vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) != VT_CONST
+-        || (int64_t)m < 2 || (m & (m - 1)))
++    if ((!sign && op != TOK_UDIV && op != TOK_UMOD)
++        || (vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) != VT_CONST)
++        return 0;
++    if (!sign || (int64_t)m < 2 || (m & (m - 1))) {
++#ifdef TCC_TARGET_I386
++        int neg = sign && (int64_t)m < 0;
++        if (neg)
++            m = -m;
++        if (m == 0 || m >> 32)
++            return 0;
++        vpop();
++        if (sign) {
++            gv_dup();               /* x x */
++            vpushi(63);
++            gen_op(TOK_SAR);        /* x s (0 or -1) */
++            gv_dup();
++            gv_dup();
++            vrotb(4);
++            vswap();                /* s s x s */
++            gen_op('^');
++            vswap();
++            gen_op('-');            /* s |x| */
++            vtop->type.t = VT_LLONG | VT_UNSIGNED;
++        }
++        lexpand();                  /* lo hi */
++        vpushi(0);
++        lbuild(VT_LLONG | VT_UNSIGNED); /* lo (0:hi) */
++        vpushi((int)m);
++        gen_opi(TOK_UDIVL);         /* lo (r1:qh) */
++        lexpand();
++        vrotb(3);
++        vswap();
++        lbuild(VT_LLONG | VT_UNSIGNED); /* qh (r1:lo) */
++        vpushi((int)m);
++        gen_opi(TOK_UDIVL);         /* qh (r2:ql) */
++        lexpand();                  /* qh ql r2 */
++        if (op == '%' || op == TOK_UMOD) {
++            vrotb(3);
++            vpop();
++            vswap();
++            vpop();
++            vpushi(0);
++        } else {
++            vpop();
++            vswap();
++        }
++        lbuild(VT_LLONG | VT_UNSIGNED);
++        if (sign) {                 /* s q: (q ^ s) - s */
++            if (neg && op == '/') {
++                vswap();            /* the sign of the quotient */
++                vpush64(VT_LLONG, -1);
++                gen_op('^');
++                vswap();
++            }
++            vswap();
++            gv_dup();
++            vrott(3);
++            gen_op('^');
++            vswap();
++            gen_op('-');
++        }
++        vtop->type.t = t;
++        return 1;
++#else
+         return 0;
++#endif
++    }
+     for (k = 0; m > 1; m >>= 1)
+         k++;
+     vpop();
+@@ -2343,7 +2410,7 @@ static void gen_opw(int op)
+     if (op == '*' && gen_mul128())
+         return;
+ #elif PTR_SIZE == 4
+-    if (gen_divw_pow2(op))
++    if (gen_divw_const(op))
+         return;
+ #endif
+     switch(op) {
+diff --git a/tests/tests2/311_i386_div64_const.c b/tests/tests2/311_i386_div64_const.c
+new file mode 100644
+index 0000000..192d4ab
+--- /dev/null
++++ b/tests/tests2/311_i386_div64_const.c
+@@ -0,0 +1,46 @@
++/* a long long divided by a constant of at most 32 bits is two divl on
++   i386: the helpers are not called */
++#include <stdlib.h>
++#include <stdio.h>
++
++long long __divdi3(long long a, long long b) { abort(); return 0; }
++long long __moddi3(long long a, long long b) { abort(); return 0; }
++unsigned long long __udivdi3(unsigned long long a, unsigned long long b) { abort(); return 0; }
++unsigned long long __umoddi3(unsigned long long a, unsigned long long b) { abort(); return 0; }
++
++static void put(unsigned long long x, int last)
++{
++    char b[17];
++    int i;
++    for (i = 15; i >= 0; i--, x >>= 4)
++        b[i] = "0123456789abcdef"[x & 15];
++    b[16] = last ? '\n' : ' ';
++    fwrite(b, 1, 17, stdout);
++}
++
++static volatile long long v[] = {
++    0, 1, -1, 2, 9, -9, 10, -10, 999, 0x7fffffff, 0x80000000LL, 0xffffffffLL,
++    -0xffffffffLL, 0x100000000LL, 0x123456789abcdefLL, -0x123456789abcdefLL,
++    0x7fffffffffffffffLL, -0x7fffffffffffffffLL - 1, 0xfffffffffLL,
++};
++
++static unsigned long long h;
++#define S(d) h = h * 31 + (unsigned long long)(x / (d)) * 7 + (unsigned long long)(x % (d))
++#define U(d) h = h * 31 + (u / (d)) * 7 + u % (d)
++
++int main(void)
++{
++    unsigned i;
++
++    for (i = 0; i < sizeof v / sizeof v[0]; i++) {
++        long long x = v[i];
++        unsigned long long u = x;
++        S(3); S(10); S(1000); S(0x7fffffff); S(0x12345678); S(-3);
++        S(-10); S(-0x7fffffff); S(0xffffffffLL); S(-0xffffffffLL);
++        U(3); U(10); U(1000); U(0x7fffffff); U(0xffffffffU); U(0x12345678);
++        if (i % 6 == 5)
++            put(x / 10, 0), put(x % -7, 0), put(u / 10, 0), put(u % 0xfffffffbU, 1);
++    }
++    put(h, 1);
++    return 0;
++}
+diff --git a/tests/tests2/311_i386_div64_const.expect b/tests/tests2/311_i386_div64_const.expect
+new file mode 100644
+index 0000000..cf8854a
+--- /dev/null
++++ b/tests/tests2/311_i386_div64_const.expect
+@@ -0,0 +1,4 @@
++0000000000000000 fffffffffffffffe 1999999999999998 0000000000000010
++0000000019999999 0000000000000003 0000000019999999 0000000000000004
++f333333333333334 ffffffffffffffff 0ccccccccccccccc 000000008000000a
++3ed9f018efdcfda4
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 442fd0e..323eb84 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -18,7 +18,7 @@ ifeq (,$(filter i386,$(ARCH)))
+  SKIP += 186_i386_regparm_stdcall.test 187_i386_regparm_ptr_call.test
+  SKIP += 229_i386_regparm.test 230_i386_mregparm.test 231_i386_mrtd.test 232_i386_asm.test 233_i386_code16.test 235_i386_code16gcc.test
+  SKIP += 250_i386_pic.test 251_i386_asm_got.test 270_i386_asm_nops.test 281_i386_asm_quad.test
+- SKIP += 282_i386_codesize.test 283_i386_relax.test 284_i386_relax_asm.test 285_i386_m16_abs.test 309_i386_shift64.test 310_i386_div64_pow2.test
++ SKIP += 282_i386_codesize.test 283_i386_relax.test 284_i386_relax_asm.test 285_i386_m16_abs.test 309_i386_shift64.test 310_i386_div64_pow2.test 311_i386_div64_const.test
+ endif
+ ifneq (,$(filter i386,$(ARCH)))
+  SKIP += 268_func_conv_ignored.test # other targets

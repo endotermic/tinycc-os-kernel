@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 12:08:27 +0200
+Subject: [PATCH] tccgen: patch plain gotos to a label also reached from a
+ cleanup scope
+
+When a label was the target of gotos leaving a scope with cleanup
+variables, only those pending gotos were resolved at the label, and
+the chain of plain forward gotos to it was left unpatched: such a
+goto fell through to the next statement.
+---
+ tccgen.c                                   |  4 +--
+ tests/tests2/162_goto_cleanup_label.c      | 30 ++++++++++++++++++++++
+ tests/tests2/162_goto_cleanup_label.expect |  6 +++++
+ 3 files changed, 38 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/162_goto_cleanup_label.c
+ create mode 100644 tests/tests2/162_goto_cleanup_label.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 57f0fc7..2e41808 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -9635,8 +9635,8 @@ again:
+ 		    for (pcl = s->next; pcl; pcl = pcl->prev)
+ 		      gsym(pcl->jnext);
+ 		    sym_pop(&s->next, NULL, 0);
+-		} else
+-		  gsym(s->jnext);
++		}
++		gsym(s->jnext);
+             } else {
+                 s = label_push(&global_label_stack, t, LABEL_DEFINED);
+             }
+diff --git a/tests/tests2/162_goto_cleanup_label.c b/tests/tests2/162_goto_cleanup_label.c
+new file mode 100644
+index 0000000..4a0c679
+--- /dev/null
++++ b/tests/tests2/162_goto_cleanup_label.c
+@@ -0,0 +1,30 @@
++/* a label reached by plain gotos and by gotos leaving a cleanup scope */
++
++#include <stdio.h>
++
++static void cl(int *p)
++{
++    printf("cleanup %d\n", *p);
++}
++
++static void f(int x)
++{
++    if (x == 1)
++        goto out;
++    {
++        int c __attribute__((cleanup(cl))) = x;
++        if (x == 2)
++            goto out;
++    }
++    printf("middle\n");
++out:
++    printf("out %d\n", x);
++}
++
++int main(void)
++{
++    f(1);
++    f(2);
++    f(3);
++    return 0;
++}
+diff --git a/tests/tests2/162_goto_cleanup_label.expect b/tests/tests2/162_goto_cleanup_label.expect
+new file mode 100644
+index 0000000..12a6aa6
+--- /dev/null
++++ b/tests/tests2/162_goto_cleanup_label.expect
+@@ -0,0 +1,6 @@
++out 1
++cleanup 2
++out 2
++cleanup 3
++middle
++out 3

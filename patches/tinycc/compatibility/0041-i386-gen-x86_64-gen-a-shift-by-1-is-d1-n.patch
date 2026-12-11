@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 14:10:14 +0200
+Subject: [PATCH] i386-gen, x86_64-gen: a shift by 1 is d1 /n
+
+As gcc, use the 2-byte form d1 /n for a shift by the constant 1, not
+c1 /n 01.
+---
+ i386-gen.c                           |  5 +++--
+ tests/tests2/192_shift_by_one.c      | 29 ++++++++++++++++++++++++++++
+ tests/tests2/192_shift_by_one.expect |  3 +++
+ tests/tests2/Makefile                |  1 +
+ x86_64-gen.c                         |  6 ++++--
+ 5 files changed, 40 insertions(+), 4 deletions(-)
+ create mode 100644 tests/tests2/192_shift_by_one.c
+ create mode 100644 tests/tests2/192_shift_by_one.expect
+
+diff --git a/i386-gen.c b/i386-gen.c
+index 111888f..04bfeee 100644
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -928,9 +928,10 @@ ST_FUNC void gen_opi(int op)
+             r = gv(RC_INT);
+             vswap();
+             c = vtop->c.i & 0x1f;
+-            o(0xc1); /* shl/shr/sar $xxx, r */
++            o(c == 1 ? 0xd1 : 0xc1); /* shl/shr/sar $xxx, r */
+             o(opc | r);
+-            g(c);
++            if (c != 1)
++                g(c);
+         } else {
+             /* we generate the shift in ecx */
+             gv2(RC_INT, RC_ECX);
+diff --git a/tests/tests2/192_shift_by_one.c b/tests/tests2/192_shift_by_one.c
+new file mode 100644
+index 0000000..f0a3ec1
+--- /dev/null
++++ b/tests/tests2/192_shift_by_one.c
+@@ -0,0 +1,29 @@
++/* a shift by 1 is the 2-byte d1 /n, as with gcc, not c1 /n 01 */
++
++#include <stdio.h>
++
++int shl1(int x) { return x << 1; }
++unsigned shr1(unsigned x) { return x >> 1; }
++long long sar1(long long x) { return x >> 1; }
++
++static const char *form(void *fn)
++{
++    unsigned char *p = fn;
++    int i;
++
++    for (i = 0; i < 64; i++) {
++        if (p[i] == 0xc1 && (p[i + 1] & 0xe0) == 0xe0 && p[i + 2] == 1)
++            return "c1";
++        if (p[i] == 0xd1 && (p[i + 1] & 0xe0) == 0xe0)
++            return "d1";
++    }
++    return "none";
++}
++
++int main(void)
++{
++    printf("%s %d\n", form(shl1), shl1(-21));
++    printf("%s %u\n", form(shr1), shr1(0x80000001u));
++    printf("%s %lld\n", form(sar1), sar1(-21));
++    return 0;
++}
+diff --git a/tests/tests2/192_shift_by_one.expect b/tests/tests2/192_shift_by_one.expect
+new file mode 100644
+index 0000000..a9bfab8
+--- /dev/null
++++ b/tests/tests2/192_shift_by_one.expect
+@@ -0,0 +1,3 @@
++d1 -42
++d1 1073741824
++d1 -11
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 2413599..2db6089 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -35,6 +35,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
++ SKIP += 192_shift_by_one.test # x86 code
+ endif
+ ifeq ($(CONFIG_backtrace),no)
+  SKIP += 113_btdll.test
+diff --git a/x86_64-gen.c b/x86_64-gen.c
+index ac5c50a..471429a 100644
+--- a/x86_64-gen.c
++++ b/x86_64-gen.c
+@@ -1750,9 +1750,11 @@ void gen_opi(int op)
+             vswap();
+             r = gv(RC_INT);
+             vswap();
+-            orex(ll, r, 0, 0xc1); /* shl/shr/sar $xxx, r */
++            c = vtop->c.i & (ll ? 63 : 31);
++            orex(ll, r, 0, c == 1 ? 0xd1 : 0xc1); /* shl/shr/sar $xxx, r */
+             o(opc | REG_VALUE(r));
+-            g(vtop->c.i & (ll ? 63 : 31));
++            if (c != 1)
++                g(c);
+         } else {
+             /* we generate the shift in ecx */
+             gv2(RC_INT, RC_RCX);

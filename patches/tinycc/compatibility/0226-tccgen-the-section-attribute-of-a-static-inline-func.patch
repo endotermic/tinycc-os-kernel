@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 09:52:30 +0200
+Subject: [PATCH] tccgen: the section attribute of a static inline function
+
+    static inline __attribute__((section("s"))) int f(void) { ... }
+
+put f in .text: the code of a static inline function is generated at
+the end of the unit, in text_section.  When such a definition created
+the section, the section also kept the flags of data, so a non-inline
+function put there later was not executable (a crash when called).
+The section is now computed for both kinds of function and kept with
+the saved body.
+---
+ tcc.h                                  |  1 +
+ tccgen.c                               | 25 ++++++++++++++-----------
+ tests/tests2/289_inline_section.c      | 21 +++++++++++++++++++++
+ tests/tests2/289_inline_section.expect |  2 ++
+ tests/tests2/Makefile                  |  4 ++--
+ 5 files changed, 40 insertions(+), 13 deletions(-)
+ create mode 100644 tests/tests2/289_inline_section.c
+ create mode 100644 tests/tests2/289_inline_section.expect
+
+diff --git a/tcc.h b/tcc.h
+index a4b211f..fd965c9 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -696,6 +696,7 @@ typedef struct AttributeDef {
+ typedef struct InlineFunc {
+     TokenString *func_str;
+     Sym *sym;
++    struct Section *sec;
+     char filename[1];
+ } InlineFunc;
+ 
+diff --git a/tccgen.c b/tccgen.c
+index 011b094..8f356d6 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -9741,7 +9741,7 @@ static void gen_inline_functions(TCCState *s)
+                 tccpp_putfile(fn->filename);
+                 begin_macro(fn->func_str, 1);
+                 next();
+-                cur_text_section = text_section;
++                cur_text_section = fn->sec;
+                 gen_function(sym);
+                 end_macro();
+ 
+@@ -9812,6 +9812,7 @@ static int decl(int l)
+     int v, has_init, r, oldint;
+     CType type, btype;
+     Sym *sym, *sa;
++    Section *sec;
+     AttributeDef ad, adbase;
+ 
+     while (1) {
+@@ -9938,6 +9939,16 @@ static int decl(int l)
+                     }
+                 }
+ 
++                /* compute text section */
++                sec = text_section;
++                if (ad.section) {
++                    sec = ad.section;
++                    if (ad.new_section)
++                        sec->sh_flags = text_section->sh_flags;
++                    if (sec->sh_addralign < text_section->sh_addralign)
++                        sec->sh_addralign = text_section->sh_addralign;
++                }
++
+                 /* static inline functions are just recorded as a kind
+                    of macro. Their code will be emitted at the end of
+                    the compilation unit only if they are used */
+@@ -9946,20 +9957,12 @@ static int decl(int l)
+                     fn = tcc_malloc(sizeof *fn + strlen(file->filename));
+                     strcpy(fn->filename, file->filename);
+                     fn->sym = sym;
++                    fn->sec = sec;
+                     dynarray_add(&tcc_state->inline_fns,
+ 				 &tcc_state->nb_inline_fns, fn);
+                     skip_or_save_block(&fn->func_str);
+                 } else {
+-                    /* compute text section */
+-                    cur_text_section = text_section;
+-                    if (ad.section) {
+-                        cur_text_section = ad.section;
+-                        if (ad.new_section)
+-                            ad.section->sh_flags = text_section->sh_flags;
+-                        if (ad.section->sh_addralign < text_section->sh_addralign)
+-                            ad.section->sh_addralign = text_section->sh_addralign;
+-                        //tcc_warning("attr.section %s %04x", cur_text_section->name,  cur_text_section->sh_flags);
+-                    }
++                    cur_text_section = sec;
+                     gen_function(sym);
+                 }
+                 break;
+diff --git a/tests/tests2/289_inline_section.c b/tests/tests2/289_inline_section.c
+new file mode 100644
+index 0000000..34eb18b
+--- /dev/null
++++ b/tests/tests2/289_inline_section.c
+@@ -0,0 +1,21 @@
++/* a static inline function with a section attribute is in that section */
++#include <stdio.h>
++
++extern char __start_t289[], __stop_t289[];
++
++static inline __attribute__((section("t289"))) int f(void) { return 7; }
++static __attribute__((section("t289"))) int h(void) { return 8; }
++static inline int k(void) __attribute__((section("t289")));
++static inline int k(void) { return 9; }
++
++static int in(void *p)
++{
++    return (char *)p >= __start_t289 && (char *)p < __stop_t289;
++}
++
++int main(void)
++{
++    printf("%d %d %d\n", f(), h(), k());
++    printf("%d %d %d\n", in((void *)f), in((void *)h), in((void *)k));
++    return 0;
++}
+diff --git a/tests/tests2/289_inline_section.expect b/tests/tests2/289_inline_section.expect
+new file mode 100644
+index 0000000..809e911
+--- /dev/null
++++ b/tests/tests2/289_inline_section.expect
+@@ -0,0 +1,2 @@
++7 8 9
++1 1 1
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 48c14e0..04aaff1 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -90,7 +90,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 212_builtin_trap.test # fork
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+- SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
++ SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test 289_inline_section.test
+  SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 278_x86_64_quad_pcrel.test 279_asm_set_alias.test 281_i386_asm_quad.test # ELF sections
+  SKIP += 257_int128.test # no __int128
+ endif
+@@ -106,7 +106,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
+  SKIP += 266_x86_64_reloc32.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+- SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
++ SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test 289_inline_section.test
+  SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 278_x86_64_quad_pcrel.test 279_asm_set_alias.test 281_i386_asm_quad.test # ELF sections
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+ endif

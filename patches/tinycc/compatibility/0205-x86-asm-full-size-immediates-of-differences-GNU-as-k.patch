@@ -1,0 +1,449 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 20:06:25 +0200
+Subject: [PATCH] x86 asm: full-size immediates of differences GNU as knows
+ late
+
+        add $(1f - 0f), %ecx
+0:      nop
+1:
+
+was "83 c1 01"; GNU as writes "81 c1 01 00 00 00": it computes a
+difference of labels while it reads only when both are defined and
+no item of variable size is between them (a jmp or jcc that it
+relaxes, an alignment, a .org), and an instruction with another one
+gets the full immediate or displacement, as it cannot relax them.
+GRUB's i386-pc lnxboot.S has "subw $(normalize - start), %bx" with
+a jump between, 81 /5 imm16.
+
+tcc counts these items per section, keeps for each label the count
+where it was defined, and marks an expression 'late' when its labels
+are in different items or one is defined later.  A .set symbol of
+such a difference is late too.  The x86 assembler then takes neither
+the sign-extended imm8, the disp8 nor the shift by 1 (d1).
+---
+ i386-asm.c                            | 24 ++++++---
+ tcc.h                                 |  3 ++
+ tccasm.c                              | 73 +++++++++++++++++++++++++--
+ tests/tests2/274_asm_late_diff.c      | 51 +++++++++++++++++++
+ tests/tests2/274_asm_late_diff.expect | 11 ++++
+ tests/tests2/Makefile                 |  6 +--
+ 6 files changed, 154 insertions(+), 14 deletions(-)
+ create mode 100644 tests/tests2/274_asm_late_diff.c
+ create mode 100644 tests/tests2/274_asm_late_diff.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 7aed3ab..a5d49d9 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -487,7 +487,9 @@ static void parse_operand(TCCState *s1, Operand *op)
+         if (!op->e.sym) {
+             if (op->e.v == (uint8_t)op->e.v)
+                 op->type |= OP_IM8;
+-            if (op->e.v == (int8_t)op->e.v)
++            /* a late difference of labels: GNU as takes the full
++               immediate, not the sign-extended byte */
++            if (op->e.v == (int8_t)op->e.v && !op->e.late)
+                 op->type |= OP_IM8S;
+             if (op->e.v == (uint16_t)op->e.v)
+                 op->type |= OP_IM16;
+@@ -515,7 +517,7 @@ static void parse_operand(TCCState *s1, Operand *op)
+                 unget_tok('(');
+                 op->e.v = 0;
+                 op->e.sym = NULL;
+-                op->e.reloc = 0;
++                op->e.reloc = op->e.late = 0;
+             } else {
+                 /* an offset expression that starts with a parenthesis:
+                    (12), (1+2)*4 */
+@@ -524,6 +526,7 @@ static void parse_operand(TCCState *s1, Operand *op)
+                 op->e.v = e.v;
+                 op->e.sym = e.sym;
+                 op->e.reloc = e.reloc;
++                op->e.late = e.late;
+             }
+ 	    op->e.pcrel = 0;
+         }
+@@ -789,9 +792,11 @@ static inline int asm_modrm(int reg, Operand *op)
+             rm = op->reg == 6 ? 4 : op->reg == 7 ? 5 : op->reg == 5 ? 6 : 7;
+         else
+             rm = (op->reg == 5) * 2 + (op->reg2 == 7);
+-        if (!op->e.sym && !v && rm != 6)
++        /* a late difference of labels takes the full displacement, as
++           with GNU as (see asm_sym_frag()) */
++        if (!op->e.sym && !op->e.late && !v && rm != 6)
+             mod = 0x00;
+-        else if (!op->e.sym && disp8_fits(v))
++        else if (!op->e.sym && !op->e.late && disp8_fits(v))
+             mod = 0x40;
+         else
+             mod = 0x80;
+@@ -806,9 +811,9 @@ static inline int asm_modrm(int reg, Operand *op)
+         if (sib_reg1 == -1) {
+             sib_reg1 = 5;
+             mod = 0x00;
+-        } else if (op->e.v == 0 && !op->e.sym && op->reg != 5) {
++        } else if (op->e.v == 0 && !op->e.sym && !op->e.late && op->reg != 5) {
+             mod = 0x00;
+-        } else if (!op->e.sym && disp8_fits(op->e.v)) {
++        } else if (!op->e.sym && !op->e.late && disp8_fits(op->e.v)) {
+             mod = 0x40;
+         } else {
+             mod = 0x80;
+@@ -1374,7 +1379,7 @@ again:
+                     k = opcode == TOK_ASM_pushw ? 1 : 2;
+                 else if (k == NBWLX - 1 && (ops[nb_ops - 1].type & OP_REG))
+                     k = reg_to_size[ops[nb_ops - 1].type & OP_REG];
+-                if (v == OP_IM8S && (uint32_t)ops[j].e.v == ops[j].e.v
++                if (v == OP_IM8S && !ops[j].e.late && (uint32_t)ops[j].e.v == ops[j].e.v
+                     && (k == 1 ? (int16_t)ops[j].e.v == (int8_t)ops[j].e.v
+                         : k == 2 && (int32_t)ops[j].e.v == (int8_t)ops[j].e.v))
+                     ops[j].type |= OP_IM8S;
+@@ -1693,7 +1698,7 @@ again:
+         v--; /* int $3 case */
+         nb_ops = 0;
+     } else if (v == 0xc0 && OPCT_IS(pa->instr_type, OPC_SHIFT)
+-               && ops[0].e.v == 1 && !ops[0].e.sym) {
++               && ops[0].e.v == 1 && !ops[0].e.sym && !ops[0].e.late) {
+         v = 0xd0; /* shift by 1, as GNU as */
+         op_type[0] = 0;
+     } else if ((v == 0x06 || v == 0x07)) {
+@@ -1825,6 +1830,9 @@ again:
+ 	ElfSym *esym;
+         int jmp_disp, end = ind + 2 + (v >= 0xff);
+ 
++        /* a jmp or jcc that GNU as relaxes: of variable size */
++        if ((v < 0xe0 || v > 0xe3) && ops[0].e.sym)
++            asm_frag_mark(cur_text_section);
+         /* see if we can really generate the jump with a byte offset */
+ 	esym = elfsym(ops[0].e.sym);
+         if (esym && esym->st_shndx == cur_text_section->sh_num) {
+diff --git a/tcc.h b/tcc.h
+index 123ede9..50a5094 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -591,6 +591,7 @@ typedef struct Section {
+     struct Section *hash;    /* hash table for symbols */
+     struct Section *prev;    /* previous section on section stack */
+     unsigned long asm_data_end; /* 1 + where the last data directive ended */
++    int asm_frags; /* the items of variable size the assembler put in it */
+     char name[1];           /* section name */
+ } Section;
+ 
+@@ -715,6 +716,7 @@ typedef struct ExprValue {
+     Sym *sym;
+     int pcrel;
+     int reloc; /* sym@GOTOFF, sym@GOT, sym@PLT...: the relocation type */
++    int late; /* a difference GNU as knows only after relaxation */
+ } ExprValue;
+ 
+ #define MAX_ASM_OPERANDS 30
+@@ -1812,6 +1814,7 @@ ST_FUNC void gen_expr32(ExprValue *pe);
+ ST_FUNC void asm_gen_nops(int n, int after_data);
+ ST_FUNC int asm_pass_jump(Sym *sym, int addend, int end, int *disp);
+ ST_FUNC int asm_pass_defer(void);
++ST_FUNC void asm_frag_mark(Section *sec);
+ ST_FUNC void asm_opcode(TCCState *s1, int opcode);
+ ST_FUNC int asm_parse_regvar(int t);
+ ST_FUNC void asm_compute_constraints(ASMOperand *operands, int nb_operands, int nb_outputs, const uint8_t *clobber_regs, int *pout_reg);
+diff --git a/tccasm.c b/tccasm.c
+index 3e3fdbc..a339d4b 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -163,13 +163,59 @@ static const char *asm_int_suffix(const char *p)
+     }
+ }
+ 
++/* GNU as computes a difference of two labels while it reads only when
++   both are defined and no item of variable size is between them: a jmp
++   or jcc that it relaxes, an alignment, a .org.  The others it knows
++   after relaxation, and an instruction with such a value gets the full
++   immediate or displacement ("subw $(normalize - start), %bx" with a
++   jump between: 81 /5 imm16, not 83 /5 imm8, in GRUB's lnxboot.S).  tcc
++   counts these items per section, keeps for each label the count where
++   it was defined, plus 1 (-1 for a .set symbol of such a difference),
++   and marks the expression 'late'. */
++static int *asm_label_frags, nb_asm_label_frags;
++
++ST_FUNC void asm_frag_mark(Section *sec)
++{
++    sec->asm_frags++;
++}
++
++static void asm_set_frag(Sym *sym, int frag)
++{
++    int i = sym->c;
++    if (i <= 0)
++        return;
++    if (i >= nb_asm_label_frags) {
++        int n = nb_asm_label_frags ? nb_asm_label_frags : 256;
++        while (n <= i)
++            n *= 2;
++        asm_label_frags = tcc_realloc(asm_label_frags, n * sizeof (int));
++        memset(asm_label_frags + nb_asm_label_frags, 0,
++               (n - nb_asm_label_frags) * sizeof (int));
++        nb_asm_label_frags = n;
++    }
++    asm_label_frags[i] = frag;
++}
++
++/* the count of a defined symbol plus 1, 0 if not known; '.', the
++   section symbol, is in the item being filled */
++static int asm_sym_frag(Sym *sym)
++{
++    ElfSym *esym = elfsym(sym);
++    if (esym && ELFW(ST_TYPE)(esym->st_info) == STT_SECTION
++        && esym->st_shndx == cur_text_section->sh_num)
++        return cur_text_section->asm_frags + 1;
++    if (sym->c > 0 && sym->c < nb_asm_label_frags)
++        return asm_label_frags[sym->c];
++    return 0;
++}
++
+ static void asm_expr_unary(TCCState *s1, ExprValue *pe)
+ {
+     Sym *sym;
+     int op, label;
+     uint64_t n;
+     const char *p;
+-    pe->reloc = 0;
++    pe->reloc = pe->late = 0;
+ 
+     switch(tok) {
+     case TOK_PPNUM:
+@@ -257,6 +303,7 @@ static void asm_expr_unary(TCCState *s1, ExprValue *pe)
+                 pe->v = esym->st_value;
+                 pe->sym = NULL;
+ 		pe->pcrel = 0;
++                pe->late = asm_sym_frag(sym) < 0; /* ".set d, b - a" */
+             } else {
+                 pe->v = 0;
+                 pe->sym = sym;
+@@ -309,6 +356,7 @@ static void asm_expr_prod(TCCState *s1, ExprValue *pe)
+         asm_expr_unary(s1, &e2);
+         if (pe->sym || e2.sym)
+             tcc_error("invalid operation with label");
++        pe->late |= e2.late;
+         switch(op) {
+         case '*':
+             pe->v *= e2.v;
+@@ -350,6 +398,7 @@ static void asm_expr_logic(TCCState *s1, ExprValue *pe)
+         asm_expr_prod(s1, &e2);
+         if (pe->sym || e2.sym)
+             tcc_error("invalid operation with label");
++        pe->late |= e2.late;
+         switch(op) {
+         case '&':
+             pe->v &= e2.v;
+@@ -377,6 +426,7 @@ static inline void asm_expr_sum(TCCState *s1, ExprValue *pe)
+             break;
+         next();
+         asm_expr_logic(s1, &e2);
++        pe->late |= e2.late;
+         if (op == '+') {
+             if (pe->sym != NULL && e2.sym != NULL)
+                 goto cannot_relocate;
+@@ -402,10 +452,14 @@ static inline void asm_expr_sum(TCCState *s1, ExprValue *pe)
+ 		if (esym1 && esym2 && esym1->st_shndx == esym2->st_shndx
+ 		    && esym1->st_shndx != SHN_UNDEF) {
+ 		    /* we also accept defined symbols in the same section */
++		    int f1 = asm_sym_frag(pe->sym), f2 = asm_sym_frag(e2.sym);
+ 		    pe->v += (int)(esym1->st_value - esym2->st_value);
+ 		    pe->sym = NULL;
++		    if (f1 && f2 && f1 != f2)
++		        pe->late = 1; /* a jump or an alignment between */
+ 		} else if (asm_pass_resolve(pe, &e2)) {
+ 		    /* labels of one section, one defined later */
++		    pe->late = 1;
+ 		} else if (asm_pass_lookup(e2.sym, &sh2, &v2, NULL)
+ 		           && sh2 == cur_text_section->sh_num) {
+ 		    /* When subtracting a defined symbol in current section
+@@ -470,6 +524,7 @@ static inline void asm_expr_cmp(TCCState *s1, ExprValue *pe)
+             op = 0;
+         } else if (pe->sym || e2.sym)
+             tcc_error("invalid operation with label");
++        pe->late |= e2.late;
+         switch(op) {
+ 	case TOK_EQ:
+ 	    pe->v = pe->v == e2.v;
+@@ -577,6 +632,8 @@ static Sym* asm_new_label1(TCCState *s1, int label, int is_local,
+     esym = elfsym(sym);
+     if (is_local != 1 || asm_is_local_label(label)) /* not '.' */
+         asm_pass_label(sym, label, sh_num, value, restore, &old, old_type);
++    asm_set_frag(sym, sh_num > 0 && sh_num < s1->nb_sections
++                      ? s1->sections[sh_num]->asm_frags + 1 : 0);
+     esym->st_shndx = sh_num;
+     esym->st_value = value;
+     if (is_local != 2) {
+@@ -653,6 +710,8 @@ static Sym* set_symbol(TCCState *s1, int label)
+ 	n += esym->st_value;
+     sym = asm_new_label1(s1, label, 2, esym ? esym->st_shndx : SHN_ABS, n);
+     elfsym(sym)->st_other |= ST_ASM_SET;
++    /* where its value is: the item of the label, or a late difference */
++    asm_set_frag(sym, e.late ? -1 : e.sym ? asm_sym_frag(e.sym) : 0);
+     return sym;
+ }
+ 
+@@ -974,6 +1033,8 @@ ST_FUNC void asm_finish(void)
+     asm_macro_count = asm_macro_level = 0;
+     tcc_free(asm_locals);
+     asm_locals = NULL, nb_asm_locals = 0;
++    tcc_free(asm_label_frags);
++    asm_label_frags = NULL, nb_asm_label_frags = 0;
+     asm_pass_free();
+ }
+ 
+@@ -1015,7 +1076,7 @@ static struct {
+     AsmMacro *macros;   /* the macros before */
+     char *str;          /* an input file in memory, as at the start */
+     /* the state at the start, for the next pass */
+-    unsigned long *offsets, *data_ends;
++    unsigned long *offsets, *data_ends, *frags;
+     int nb_sections, nb_syms, ind, macro_count, dbg[8];
+     Section *text, *last_text;
+ #if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
+@@ -1246,11 +1307,13 @@ static void asm_pass_start(TCCState *s1)
+     asm_pass_free();
+     asm_pass.pass = 1;
+     asm_pass.nb_sections = s1->nb_sections;
+-    asm_pass.offsets = tcc_malloc(2 * s1->nb_sections * sizeof (unsigned long));
++    asm_pass.offsets = tcc_malloc(3 * s1->nb_sections * sizeof (unsigned long));
+     asm_pass.data_ends = asm_pass.offsets + s1->nb_sections;
++    asm_pass.frags = asm_pass.data_ends + s1->nb_sections;
+     for (i = 1; i < s1->nb_sections; i++) {
+         asm_pass.offsets[i] = s1->sections[i]->data_offset;
+         asm_pass.data_ends[i] = s1->sections[i]->asm_data_end;
++        asm_pass.frags[i] = s1->sections[i]->asm_frags;
+     }
+     asm_pass.nb_syms = symtab_section->data_offset / sizeof (ElfSym);
+     asm_pass.ind = ind;
+@@ -1277,6 +1340,7 @@ static void asm_pass_rollback(TCCState *s1)
+             continue;
+         s->data_offset = i < asm_pass.nb_sections ? asm_pass.offsets[i] : 0;
+         s->asm_data_end = i < asm_pass.nb_sections ? asm_pass.data_ends[i] : 0;
++        s->asm_frags = i < asm_pass.nb_sections ? asm_pass.frags[i] : 0;
+     }
+     /* labels the pass defined in place get their old value, and those it
+        made are forgotten */
+@@ -1784,6 +1848,8 @@ static void asm_parse_directive1(TCCState *s1, int global)
+                 tcc_error("alignment must be a positive power of two");
+             offset = (ind + n - 1) & -n;
+             size = offset - ind;
++            if (n > 1)
++                asm_frag_mark(sec); /* of variable size for GNU as */
+             /* the section must have a compatible alignment */
+             if (sec->sh_addralign < n)
+                 sec->sh_addralign = n;
+@@ -2231,6 +2297,7 @@ static void asm_parse_directive1(TCCState *s1, int global)
+                     tcc_error("attempt to .org backwards");
+                 n = ind;
+             }
++            asm_frag_mark(cur_text_section);
+             v = c = 0;
+             size = n - ind;
+             goto zero_pad;
+diff --git a/tests/tests2/274_asm_late_diff.c b/tests/tests2/274_asm_late_diff.c
+new file mode 100644
+index 0000000..4fdc872
+--- /dev/null
++++ b/tests/tests2/274_asm_late_diff.c
+@@ -0,0 +1,51 @@
++/* an immediate or displacement that is a difference of labels GNU as
++   knows only after relaxation (a label defined later, a jump, an
++   alignment or a .org between the two) is of full size, as with GNU as */
++#include <stdio.h>
++
++#ifdef __leading_underscore
++# define _ "_"
++#else
++# define _
++#endif
++#ifdef __x86_64__
++# define BX "%rbx"
++#else
++# define BX "%ebx"
++#endif
++
++#define ITEMS \
++    I(add, "add $(1f-0f), %ecx\n0: nop\n1:") \
++    I(push, "push $(1f-0f)\n0: nop\n1:") \
++    I(shl, "shl $(1f-0f), %eax\n0: nop\n1:") \
++    I(disp, "mov (1f-0f)(" BX "), %ecx\n0: nop\n1:") \
++    I(named, "add $(.Le274-.Ls274), %ecx\n.Ls274: nop\n.Le274:") \
++    I(jump, "0: nop\njmp 0b\n1: add $(1b-0b), %ecx") \
++    I(align, "0: nop\n.p2align 2, 0xcc\n1: add $(1b-0b), %ecx") \
++    I(org, "0: nop\n.org 4\n1: add $(1b-0b), %ecx") \
++    I(loop, "0: nop\nloop 0b\n1: add $(1b-0b), %ecx") \
++    I(set, "0: nop\njmp 0b\n1: .set d274, 1b-0b\nadd $d274, %ecx") \
++    I(dot, "0: nop\njmp 0b\nadd $(.-0b), %ecx")
++
++#define I(n, s) extern unsigned char n[], n##_end[];
++ITEMS
++#undef I
++#define I(n, s) ".section .text.t274_" #n ",\"ax\",@progbits\n" \
++                _#n ":\n" s "\n" _#n "_end:\n"
++__asm__(ITEMS ".text\n");
++#undef I
++
++static void dump(const char *s, unsigned char *p, unsigned char *e)
++{
++    printf("%s:", s);
++    while (p < e)
++        printf(" %02x", *p++);
++    printf("\n");
++}
++
++int main(void)
++{
++#define I(n, s) dump(#n, n, n##_end);
++    ITEMS
++    return 0;
++}
+diff --git a/tests/tests2/274_asm_late_diff.expect b/tests/tests2/274_asm_late_diff.expect
+new file mode 100644
+index 0000000..7cdf812
+--- /dev/null
++++ b/tests/tests2/274_asm_late_diff.expect
+@@ -0,0 +1,11 @@
++add: 81 c1 01 00 00 00 90
++push: 68 01 00 00 00 90
++shl: c1 e0 01 90
++disp: 8b 8b 01 00 00 00 90
++named: 81 c1 01 00 00 00 90
++jump: 90 eb fd 81 c1 03 00 00 00
++align: 90 cc cc cc 81 c1 04 00 00 00
++org: 90 00 00 00 81 c1 04 00 00 00
++loop: 90 e2 fd 83 c1 03
++set: 90 eb fd 81 c1 03 00 00 00
++dot: 90 eb fd 81 c1 03 00 00 00
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index fd017e8..87aba5c 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -45,7 +45,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
+- SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 271_asm_later_labels.test 273_asm_jump_relax.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test # x86 asm
++ SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test # x86 asm
+  SKIP += 255_output_asm.test 256_output_asm_text.test # -S on x86 only
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf
+@@ -90,7 +90,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 212_builtin_trap.test # fork
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+  SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
+- SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test # ELF sections
++ SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test # ELF sections
+  SKIP += 257_int128.test # no __int128
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+@@ -106,7 +106,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 266_x86_64_reloc32.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
+- SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test # ELF sections
++ SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test # ELF sections
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+ endif
+ ifeq ($(CONFIG_pie),yes)

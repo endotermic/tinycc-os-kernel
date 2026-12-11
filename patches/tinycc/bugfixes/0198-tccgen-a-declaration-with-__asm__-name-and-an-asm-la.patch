@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 18:53:23 +0200
+Subject: [PATCH] tccgen: a declaration with __asm__("name") and an asm label
+ of that name
+
+    __asm__("mylab: ret");
+    void g(void) __asm__("mylab");
+
+g() calls gave "unresolved reference to 'mylab'": the C symbol got an
+ELF symbol of its own, undefined and global, beside the local one of
+the label.  As with gcc, whose code and asm statements GNU as
+assembles together, a reference now uses the label's symbol, with the
+asm label first or after; the label keeps its binding (local without
+.globl).  Two C symbols with one assembler name, and a C definition,
+are joined by name as globals, as before.
+---
+ tccasm.c                               |  7 ++++++-
+ tccgen.c                               | 19 +++++++++++++++++++
+ tests/tests2/267_asm_label_decl.c      | 18 ++++++++++++++++++
+ tests/tests2/267_asm_label_decl.expect |  1 +
+ tests/tests2/Makefile                  |  2 +-
+ 5 files changed, 45 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/267_asm_label_decl.c
+ create mode 100644 tests/tests2/267_asm_label_decl.expect
+
+diff --git a/tccasm.c b/tccasm.c
+index cb8e599..bac3178 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -557,8 +557,13 @@ static Sym* asm_new_label1(TCCState *s1, int label, int is_local,
+     esym = elfsym(sym);
+     esym->st_shndx = sh_num;
+     esym->st_value = value;
+-    if (is_local != 2)
++    if (is_local != 2) {
+         sym->type.t &= ~VT_EXTERN;
++        /* the binding of the label, also when a C reference to its
++           name made the ELF symbol: "void g(void) __asm__("lab");" */
++        if (IS_ASM_SYM(sym))
++            update_storage(sym);
++    }
+     return sym;
+ }
+ 
+diff --git a/tccgen.c b/tccgen.c
+index 7e9c983..8a650b5 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -589,7 +589,24 @@ ST_FUNC void put_extern_sym2(Sym *sym, int sh_num,
+     ElfSym *esym;
+     const char *name;
+     char buf1[256];
++    Sym *as = NULL;
+ 
++#ifdef CONFIG_TCC_ASM
++    if (!sym->c && sym->asm_label && !IS_ASM_SYM(sym)) {
++        /* the label of that name in an asm statement, before or after,
++           is the same symbol, as with GNU as */
++        as = get_asm_sym(sym->asm_label, NULL);
++        if (as == sym || !IS_ASM_SYM(as)) {
++            as = NULL; /* C symbols: joined by name as globals */
++        } else if (as->c) {
++            if (sh_num == SHN_UNDEF) {
++                sym->c = as->c;
++                return; /* a reference: the label keeps its binding */
++            }
++            as = NULL; /* a definition: joined by name as globals */
++        }
++    }
++#endif
+     if (!sym->c) {
+         name = get_tok_str(sym->v, NULL);
+         t = sym->type.t;
+@@ -638,6 +655,8 @@ ST_FUNC void put_extern_sym2(Sym *sym, int sh_num,
+ 
+         info = ELFW(ST_INFO)(sym_bind, sym_type);
+         sym->c = put_elf_sym(symtab_section, value, size, info, other, sh_num, name);
++        if (as)
++            as->c = sym->c;
+ 
+         if (debug_modes)
+             tcc_debug_extern_sym(tcc_state, sym, sh_num, sym_bind, sym_type);
+diff --git a/tests/tests2/267_asm_label_decl.c b/tests/tests2/267_asm_label_decl.c
+new file mode 100644
+index 0000000..2561c37
+--- /dev/null
++++ b/tests/tests2/267_asm_label_decl.c
+@@ -0,0 +1,18 @@
++/* a declaration with __asm__("name") refers to the label of an asm
++   statement of that name, defined before or after, without .globl:
++   one symbol, local, as with gcc and GNU as */
++#include <stdio.h>
++
++__asm__(".text\nlab267a: movl $1, %eax\nret");
++int fa(void) __asm__("lab267a");
++int fb(void) __asm__("lab267b");
++__asm__(".text\nlab267b: movl $2, %eax\nret");
++int fc(void) __asm__("lab267c");
++
++int main(void)
++{
++    printf("%d %d %d\n", fa(), fb(), fc());
++    return 0;
++}
++
++__asm__(".text\nlab267c: movl $3, %eax\nret");
+diff --git a/tests/tests2/267_asm_label_decl.expect b/tests/tests2/267_asm_label_decl.expect
+new file mode 100644
+index 0000000..b85905e
+--- /dev/null
++++ b/tests/tests2/267_asm_label_decl.expect
+@@ -0,0 +1 @@
++1 2 3
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 72467df..e49bb0f 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -41,7 +41,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
+- SKIP += 234_asm_word_sym.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test # x86 asm
++ SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test # x86 asm
+  SKIP += 255_output_asm.test 256_output_asm_text.test # -S on x86 only
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf

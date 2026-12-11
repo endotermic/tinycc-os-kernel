@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 20:13:23 +0200
+Subject: [PATCH] tccasm: strings after .file
+
+        .file "x.c"
+        .ascii "ab"
+
+gave "string constant expected": .file reads its name without the
+string parsing of the preprocessor and did not turn it on again, so
+no string of the rest of the input was a string.
+---
+ tccasm.c                                 |  4 ++++
+ tests/tests2/277_asm_file_strings.c      | 22 ++++++++++++++++++++++
+ tests/tests2/277_asm_file_strings.expect |  1 +
+ tests/tests2/Makefile                    |  6 +++---
+ 4 files changed, 30 insertions(+), 3 deletions(-)
+ create mode 100644 tests/tests2/277_asm_file_strings.c
+ create mode 100644 tests/tests2/277_asm_file_strings.expect
+
+diff --git a/tccasm.c b/tccasm.c
+index aaa20e4..3932467 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -2459,6 +2459,8 @@ static void asm_parse_directive1(TCCState *s1, int global)
+     case TOK_ASMDIR_file:
+         {
+             const char *p;
++            int flags = parse_flags;
++            /* the name as it is written, without escapes */
+             parse_flags &= ~PARSE_FLAG_TOK_STR;
+             next();
+             if (tok == TOK_PPNUM)
+@@ -2469,10 +2471,12 @@ static void asm_parse_directive1(TCCState *s1, int global)
+             } else if (tok >= TOK_IDENT) {
+                 p = get_tok_str(tok, &tokc);
+             } else {
++                parse_flags = flags;
+                 skip_to_eol(0);
+                 break;
+             }
+             tccpp_putfile(p);
++            parse_flags = flags;
+             next();
+         }
+         break;
+diff --git a/tests/tests2/277_asm_file_strings.c b/tests/tests2/277_asm_file_strings.c
+new file mode 100644
+index 0000000..9d46090
+--- /dev/null
++++ b/tests/tests2/277_asm_file_strings.c
+@@ -0,0 +1,22 @@
++/* strings after .file are strings */
++#include <stdio.h>
++
++#ifdef __leading_underscore
++# define _ "_"
++#else
++# define _
++#endif
++
++extern char t277[];
++__asm__(".pushsection .data.t277,\"aw\",@progbits\n"
++        ".file \"277_asm_file_strings.c\"\n"
++        _"t277: .ascii \"a\\tb\"\n"
++        ".file 1 \"277_asm_file_strings.c\"\n"
++        ".string \"c\"\n"
++        ".popsection");
++
++int main(void)
++{
++    printf("%d %d %d %s\n", t277[0], t277[1], t277[2], t277 + 3);
++    return 0;
++}
+diff --git a/tests/tests2/277_asm_file_strings.expect b/tests/tests2/277_asm_file_strings.expect
+new file mode 100644
+index 0000000..85d4f9b
+--- /dev/null
++++ b/tests/tests2/277_asm_file_strings.expect
+@@ -0,0 +1 @@
++97 9 98 c
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index e294d08..396d399 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -45,7 +45,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
+- SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test # x86 asm
++ SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test # x86 asm
+  SKIP += 255_output_asm.test 256_output_asm_text.test # -S on x86 only
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf
+@@ -90,7 +90,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 212_builtin_trap.test # fork
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+  SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
+- SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test # ELF sections
++ SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test # ELF sections
+  SKIP += 257_int128.test # no __int128
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+@@ -106,7 +106,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 266_x86_64_reloc32.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
+- SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test # ELF sections
++ SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test # ELF sections
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+ endif
+ ifeq ($(CONFIG_pie),yes)

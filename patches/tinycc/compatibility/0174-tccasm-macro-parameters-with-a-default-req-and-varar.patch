@@ -1,0 +1,271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 17:37:43 +0200
+Subject: [PATCH] tccasm: macro parameters with a default, :req and :vararg
+
+As GNU as: a parameter "name=default" takes the default when its
+argument is omitted or blank, "name:req" must be given, and the last
+parameter "name:vararg" takes the rest of the arguments as written,
+without the blanks around the commas.
+---
+ tccasm.c                                 | 94 +++++++++++++++++++-----
+ tests/tests2/258_asm_macros.c            |  7 +-
+ tests/tests2/258_asm_macros.expect       |  3 +
+ tests/tests2/259_asm_macro_errors.c      |  9 +++
+ tests/tests2/259_asm_macro_errors.expect | 13 +++-
+ 5 files changed, 104 insertions(+), 22 deletions(-)
+
+diff --git a/tccasm.c b/tccasm.c
+index 89eb354..48b1698 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -697,6 +697,9 @@ typedef struct AsmMacro {
+     struct AsmMacro *next;
+     int name, nb_params;
+     int params[ASM_MAX_PARAMS];
++    char *defaults[ASM_MAX_PARAMS];
++    unsigned char required[ASM_MAX_PARAMS];
++    int vararg; /* 1 + the index of the :vararg parameter, or 0 */
+     char *body;
+ } AsmMacro;
+ 
+@@ -715,7 +718,10 @@ static AsmMacro **asm_macro_find(int name)
+ static void asm_macro_delete(AsmMacro **pm)
+ {
+     AsmMacro *m = *pm;
++    int i;
+     *pm = m->next;
++    for (i = 0; i < m->nb_params; i++)
++        tcc_free(m->defaults[i]);
+     tcc_free(m->body);
+     tcc_free(m);
+ }
+@@ -817,10 +823,11 @@ static void asm_unquote(char *p)
+ 
+ /* Split macro arguments in place, like GNU as: they are separated by
+    commas or blanks, except inside quotes or brackets, and a quoted one
+-   loses its quotes.  Returns their number. */
+-static int asm_split_args(char *p, char **args, int max)
++   loses its quotes.  Returns their number; ofs[i] (if ofs) is where
++   argument i began in the line. */
++static int asm_split_args(char *p, char **args, int *ofs, int max)
+ {
+-    char *q = p;
++    char *q = p, *line = p;
+     int n = 0, depth;
+     for (;;) {
+         while (*p == ' ')
+@@ -829,6 +836,8 @@ static int asm_split_args(char *p, char **args, int max)
+             break;
+         if (n == max)
+             tcc_error("too many macro arguments");
++        if (ofs)
++            ofs[n] = p - line;
+         args[n++] = q;
+         if (*p == '"') {
+             while (*++p && *p != '"') {
+@@ -929,14 +938,17 @@ static void asm_expand(TCCState *s1, CString *cs, int global)
+     asm_macro_level--;
+ }
+ 
+-/* .macro name param...: the definition up to .endm */
++/* .macro name param...: the definition up to .endm; a parameter is
++   name[:req|:vararg][=default] */
+ static void asm_macro_define(void)
+ {
+     char *pnames[ASM_MAX_PARAMS], *p;
+     int params[ASM_MAX_PARAMS];
+-    int name, nb, i, n;
++    unsigned char required[ASM_MAX_PARAMS];
++    char *defaults[ASM_MAX_PARAMS];
++    int name, nb, i, n, vararg = 0;
+     AsmMacro *m;
+-    CString cs;
++    CString cs, body;
+ 
+     next();
+     if (tok < TOK_IDENT)
+@@ -952,38 +964,65 @@ static void asm_macro_define(void)
+         p++;
+     if (*p == ',')
+         p++;
+-    nb = asm_split_args(p, pnames, ASM_MAX_PARAMS);
++    nb = asm_split_args(p, pnames, NULL, ASM_MAX_PARAMS);
+     for (i = 0; i < nb; i++) {
+-        n = asm_name_len(pnames[i]);
+-        if (!n || pnames[i][n])
++        p = pnames[i];
++        n = asm_name_len(p);
++        if (!n || vararg)
++            tcc_error("bad parameter list for macro '%s'", get_tok_str(name, NULL));
++        params[i] = tok_alloc(p, n)->tok;
++        required[i] = 0;
++        for (p += n; *p == ':'; p += n) {
++            n = asm_name_len(++p);
++            if (n == 3 && !memcmp(p, "req", 3))
++                required[i] = 1;
++            else if (n == 6 && !memcmp(p, "vararg", 6))
++                vararg = i + 1;
++            else
++                tcc_error("'%.*s' is not a valid parameter qualifier for '%s' in macro '%s'",
++                          n, p, get_tok_str(params[i], NULL), get_tok_str(name, NULL));
++        }
++        if (*p && *p != '=')
+             tcc_error("bad parameter list for macro '%s'", get_tok_str(name, NULL));
+-        params[i] = tok_alloc(pnames[i], n)->tok;
++        defaults[i] = p;
+     }
+-    cstr_reset(&cs);
+-    asm_block_text(&cs, TOK_ASMDIR_endm);
++    cstr_new(&body);
++    asm_block_text(&body, TOK_ASMDIR_endm);
+     m = tcc_mallocz(sizeof *m);
+     m->name = name;
+     m->nb_params = nb;
++    m->vararg = vararg;
+     memcpy(m->params, params, nb * sizeof *params);
+-    m->body = tcc_strdup(cs.data);
++    memcpy(m->required, required, nb);
++    for (i = 0; i < nb; i++)
++        if (*defaults[i]) {
++            m->defaults[i] = tcc_strdup(defaults[i] + 1);
++            asm_unquote(m->defaults[i]);
++        }
++    m->body = tcc_strdup(body.data);
+     m->next = asm_macros;
+     asm_macros = m;
+     cstr_free(&cs);
++    cstr_free(&body);
+     next();
+ }
+ 
+ /* a macro invocation: the arguments are the rest of the line, by
+-   position or as "name=value" */
++   position or as "name=value"; a :vararg parameter takes the rest of
++   them as written */
+ static void asm_macro_call(TCCState *s1, AsmMacro *m, int global)
+ {
+-    char *args[ASM_MAX_ARGS], *a;
++    char *args[ASM_MAX_ARGS], *a, *p;
+     const char *vals[ASM_MAX_PARAMS];
++    int ofs[ASM_MAX_ARGS];
+     int i, j, k, n, pos = 0;
+-    CString line, ex;
++    CString line, rest, ex;
+ 
+     cstr_new(&line);
+     asm_line_text(&line);
+-    n = asm_split_args(line.data, args, ASM_MAX_ARGS);
++    cstr_new(&rest);
++    cstr_cat(&rest, line.data, line.size);
++    n = asm_split_args(line.data, args, ofs, ASM_MAX_ARGS);
+     memset(vals, 0, sizeof vals);
+     for (i = 0; i < n; i++) {
+         a = args[i];
+@@ -1002,16 +1041,33 @@ static void asm_macro_call(TCCState *s1, AsmMacro *m, int global)
+             if (j >= m->nb_params)
+                 tcc_error("too many arguments to macro '%s'",
+                           get_tok_str(m->name, NULL));
++            if (j == m->vararg - 1) {
++                /* without the blanks around the commas, as GNU as */
++                for (a = p = rest.data + ofs[i], k = 0; *p; p++) {
++                    if (*p == '"')
++                        k = !k;
++                    if (k || *p != ' ' || (a[-1] != ',' && p[1] != ','))
++                        *a++ = *p;
++                }
++                *a = 0;
++                vals[j] = rest.data + ofs[i];
++                break;
++            }
+         }
+         vals[j] = a;
+     }
+     for (i = 0; i < m->nb_params; i++)
+-        if (!vals[i])
+-            vals[i] = "";
++        if (!vals[i] || !*vals[i]) {
++            if (m->required[i])
++                tcc_error("missing value for required parameter '%s' of macro '%s'",
++                          get_tok_str(m->params[i], NULL), get_tok_str(m->name, NULL));
++            vals[i] = m->defaults[i] ? m->defaults[i] : "";
++        }
+     cstr_new(&ex);
+     asm_subst(&ex, m->body, m->nb_params, m->params, vals);
+     asm_macro_count++;
+     cstr_free(&line);
++    cstr_free(&rest);
+     asm_expand(s1, &ex, global);
+     cstr_free(&ex);
+ }
+diff --git a/tests/tests2/258_asm_macros.c b/tests/tests2/258_asm_macros.c
+index e26c0ca..9e6fab8 100644
+--- a/tests/tests2/258_asm_macros.c
++++ b/tests/tests2/258_asm_macros.c
+@@ -42,7 +42,12 @@
+     I(mif, ".macro m_if x\n.if \\x > 1\n.byte 1\n.else\n.byte 0\n.endif\n.endm\n" \
+            "m_if 1\nm_if 5") \
+     I(mrec, ".macro m_rec n\n.byte \\n\n.if \\n\nm_rec (\\n-1)\n.endif\n.endm\nm_rec 3") \
+-    I(msemi, ".macro m_semi\n.byte 1; .byte 2\n.endm\nm_semi; .byte 3")
++    I(msemi, ".macro m_semi\n.byte 1; .byte 2\n.endm\nm_semi; .byte 3") \
++    I(mdefault, ".macro m_dflt a=1, b=2, c=\"3 + 4\"\n.byte \\a, \\b, \\c\n.endm\n" \
++                "m_dflt ,5\nm_dflt 6\nm_dflt b=7\nm_dflt") \
++    I(mreq, ".macro m_req a:req, b=2\n.byte \\a, \\b\n.endm\nm_req 1\nm_req 3, 4") \
++    I(mvararg, ".macro m_va a, r:vararg\n.ascii \"<\\r>\"\n.endm\n" \
++               "m_va 1, 2 3,  4\nm_va 1\nm_va 1 x y , 5")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ ITEMS
+diff --git a/tests/tests2/258_asm_macros.expect b/tests/tests2/258_asm_macros.expect
+index a2b0d08..b5d171c 100644
+--- a/tests/tests2/258_asm_macros.expect
++++ b/tests/tests2/258_asm_macros.expect
+@@ -18,3 +18,6 @@ mdef: 09 0a
+ mif: 00 01
+ mrec: 03 02 01 00
+ msemi: 01 02 03
++mdefault: 01 05 07 06 02 07 01 07 07 01 02 07
++mreq: 01 02 03 04
++mvararg: 3c 32 20 33 2c 34 3e 3c 3e 3c 78 20 79 2c 35 3e
+diff --git a/tests/tests2/259_asm_macro_errors.c b/tests/tests2/259_asm_macro_errors.c
+index 605fcb9..93ccc78 100644
+--- a/tests/tests2/259_asm_macro_errors.c
++++ b/tests/tests2/259_asm_macro_errors.c
+@@ -48,6 +48,15 @@ __asm__(".macro m a\n.endm\nm b=1");
+ #elif defined test_nested_too_deeply
+ __asm__(".macro m\nm\n.endm\nm");
+ 
++#elif defined test_missing_required
++__asm__(".macro m a, b:req\n.endm\nm 1");
++
++#elif defined test_bad_qualifier
++__asm__(".macro m a:foo\n.endm");
++
++#elif defined test_vararg_not_last
++__asm__(".macro m r:vararg, b\n.endm");
++
+ #elif defined test_purgem_undefined
+ __asm__(".purgem m\n.error \"done\"");
+ 
+diff --git a/tests/tests2/259_asm_macro_errors.expect b/tests/tests2/259_asm_macro_errors.expect
+index e817e9f..f75d356 100644
+--- a/tests/tests2/259_asm_macro_errors.expect
++++ b/tests/tests2/259_asm_macro_errors.expect
+@@ -49,6 +49,15 @@ printed
+ [test_nested_too_deeply]
+ 259_asm_macro_errors.c:48: error: macros nested too deeply
+ 
++[test_missing_required]
++259_asm_macro_errors.c:51: error: missing value for required parameter 'b' of macro 'm'
++
++[test_bad_qualifier]
++259_asm_macro_errors.c:54: error: 'foo' is not a valid parameter qualifier for 'a' in macro 'm'
++
++[test_vararg_not_last]
++259_asm_macro_errors.c:57: error: bad parameter list for macro 'm'
++
+ [test_purgem_undefined]
+-259_asm_macro_errors.c:52: warning: macro 'm' is not defined
+-259_asm_macro_errors.c:52: error: done
++259_asm_macro_errors.c:61: warning: macro 'm' is not defined
++259_asm_macro_errors.c:61: error: done

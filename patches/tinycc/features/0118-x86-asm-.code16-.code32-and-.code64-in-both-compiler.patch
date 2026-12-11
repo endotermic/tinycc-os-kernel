@@ -1,0 +1,457 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 11:10:32 +0200
+Subject: [PATCH] x86-asm: .code16, .code32 and .code64 in both compilers
+
+The Linux kernel has 64-bit code in objects of i386-tcc
+(arch/x86/realmode/rm/trampoline_64.S, built with -m16) and 32-bit code
+in objects of the x86_64 compiler (arch/x86/boot/compressed/head_64.S).
+Now the code mode is a state of both assemblers: .code64 in i386-tcc,
+.code16, .code16gcc and .code32 in tcc, and each file starts in the
+mode of the target.  In 32-bit code of an ELF64 object the relocations
+are R_X86_64_32 and R_X86_64_PC32, as with GNU as; in 16-bit code
+R_X86_64_16 and R_X86_64_PC16.
+---
+ i386-asm.c                             | 76 +++++++++++------------
+ libtcc.c                               | 10 +++-
+ tcc.h                                  |  4 +-
+ tccasm.c                               | 15 ++---
+ tcctok.h                               |  5 +-
+ tests/tests2/237_x86_code_modes.c      | 83 ++++++++++++++++++++++++++
+ tests/tests2/237_x86_code_modes.expect | 44 ++++++++++++++
+ tests/tests2/Makefile                  |  2 +-
+ 8 files changed, 181 insertions(+), 58 deletions(-)
+ create mode 100644 tests/tests2/237_x86_code_modes.c
+ create mode 100644 tests/tests2/237_x86_code_modes.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index b5a6a64..321bda8 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -122,17 +122,14 @@ enum {
+ #define OP_IM64  (1 << OPT_IM64)
+ #define OP_EA32  (OP_EA << 1) /* 32-bit address registers */
+ 
+-/* 64-bit code */
+-#define CODE64 (PTR_SIZE == 8)
+-
+-/* 16-bit code (.code16), with 32-bit stack operations (.code16gcc) */
++/* the code that the assembler makes: .code64, .code16, and .code16gcc,
++   which has 32-bit stack operations */
++#define CODE64 (tcc_state->seg_size == 64)
++#define CODE16 (tcc_state->seg_size == 16)
++#define CODE16GCC (CODE16 && tcc_state->code16gcc)
+ #ifdef TCC_TARGET_I386
+-# define CODE16 (tcc_state->seg_size == 16)
+-# define CODE16GCC (CODE16 && tcc_state->code16gcc)
+ # define M16 tcc_state->m16
+ #else
+-# define CODE16 0
+-# define CODE16GCC 0
+ # define M16 0
+ #endif
+ 
+@@ -518,7 +515,8 @@ ST_FUNC void gen_expr32(ExprValue *pe)
+ #ifdef TCC_TARGET_X86_64
+     else if (pe->sym)
+         /* the whole 64-bit addend: $(sym - 0xffffffff80000000) */
+-        greloca(cur_text_section, pe->sym, ind, R_X86_64_32S, pe->v), gen_le32(0);
++        greloca(cur_text_section, pe->sym, ind,
++                CODE64 ? R_X86_64_32S : R_X86_64_32, pe->v), gen_le32(0);
+ #endif
+     else
+ 	gen_addr32(pe->sym ? VT_SYM : 0, pe->sym, pe->v);
+@@ -541,7 +539,8 @@ static void gen_disp32(ExprValue *pe)
+             sym->type.ref = NULL;
+         }
+ #ifdef TCC_TARGET_X86_64
+-        greloca(cur_text_section, sym, ind, R_X86_64_PLT32, pe->v - 4);
++        greloca(cur_text_section, sym, ind,
++                CODE64 ? R_X86_64_PLT32 : R_X86_64_PC32, pe->v - 4);
+         gen_le32(0);
+ #else
+         gen_addrpc32(VT_SYM, sym, pe->v);
+@@ -550,28 +549,35 @@ static void gen_disp32(ExprValue *pe)
+     }
+ }
+ 
+-#ifdef TCC_TARGET_I386
++/* a 16-bit value with a relocation, pc-relative or not */
++static void gen_rel16(Sym *sym, int pcrel, int v)
++{
++    if (sym) {
++#ifdef TCC_TARGET_X86_64
++        greloca(cur_text_section, sym, ind, pcrel ? R_X86_64_PC16 : R_X86_64_16, v);
++        v = 0;
++#else
++        greloc(cur_text_section, sym, ind, pcrel ? R_386_PC16 : R_386_16);
++#endif
++    }
++    gen_le16(v);
++}
++
+ /* a 16-bit value of 16-bit code: an address or a displacement */
+ static void gen_expr16(ExprValue *pe)
+ {
+-    if (pe->sym)
+-        greloc(cur_text_section, pe->sym, ind, pe->pcrel ? R_386_PC16 : R_386_16);
+-    gen_le16(pe->v - (pe->pcrel ? 2 : 0));
++    gen_rel16(pe->sym, pe->pcrel, pe->v - (pe->pcrel ? 2 : 0));
+ }
+ 
+ /* the rel16 of a jmp, call or jcc in 16-bit code */
+ static void gen_disp16(ExprValue *pe)
+ {
+     ElfSym *esym = elfsym(pe->sym);
+-    if (esym && esym->st_shndx == cur_text_section->sh_num) {
++    if (esym && esym->st_shndx == cur_text_section->sh_num)
+         gen_le16(pe->v + esym->st_value - ind - 2);
+-    } else {
+-        if (pe->sym)
+-            greloc(cur_text_section, pe->sym, ind, R_386_PC16);
+-        gen_le16(pe->v - 2);
+-    }
++    else
++        gen_rel16(pe->sym, 1, pe->v - 2);
+ }
+-#endif
+ 
+ /* the lock or rep prefix of the next instruction */
+ static int lock_rep_prefix;
+@@ -623,12 +629,10 @@ static inline int asm_modrm(int reg, Operand *op)
+         if (CODE64) {
+             g(0x04 + (reg << 3));
+             g(0x25);
+-#ifdef TCC_TARGET_I386
+         } else if (CODE16) {
+             g(0x06 + (reg << 3));
+             gen_expr16(&op->e);
+             return 0;
+-#endif
+         } else {
+             g(0x05 + (reg << 3));
+         }
+@@ -643,7 +647,6 @@ static inline int asm_modrm(int reg, Operand *op)
+         }
+         gen_addrpc32(VT_SYM, pe->sym, pe->v);
+         return ind;
+-#ifdef TCC_TARGET_I386
+     } else if (op->ea16) {
+         /* rm 0-3: bx+si, bx+di, bp+si, bp+di, 4-7: si, di, bp, bx; rm 6
+            with mod 0 is a displacement alone, so (%bp) takes a disp8 */
+@@ -663,7 +666,6 @@ static inline int asm_modrm(int reg, Operand *op)
+             g(v);
+         else if (mod == 0x80)
+             gen_expr16(&op->e);
+-#endif
+     } else {
+         sib_reg1 = op->reg;
+         /* fist compute displacement encoding */
+@@ -1113,7 +1115,6 @@ again:
+     /* nor for moves to and from control, debug and test registers */
+     if (alltypes & (OP_CR | OP_DB | OP_TR))
+         opsize = 0;
+-#ifdef TCC_TARGET_I386
+     /* 16-bit code: an operation without size of a 32-bit register
+        (movzwl, bswap) */
+     if (CODE16 && !opsize && !(pa->instr_type & OPC_BWLX)
+@@ -1123,7 +1124,6 @@ again:
+         if (i >= 0 && (ops[i].type & OP_REG32))
+             opsize = 2;
+     }
+-#endif
+     gen_opsize(opsize);
+     if (!opsize) {
+ 	/* accepting mmx+sse in all operands --> needs 0x66 to
+@@ -1310,8 +1310,7 @@ again:
+     }
+ 
+     /* emit constants */
+-#ifdef TCC_TARGET_I386
+-    if (!(pa->instr_type & OPC_0F)
++    if (!(pa->instr_type & OPC_0F) && !CODE64
+ 	&& (pa->opcode == 0x9a || pa->opcode == 0xea)) {
+         /* ljmp or lcall kludge */
+         if (CODE16 ? opsize != 2 : opsize == 1)
+@@ -1323,7 +1322,6 @@ again:
+         gen_le16(ops[0].e.v);
+         return;
+     }
+-#endif
+     for(i = 0;i < nb_ops; i++) {
+         v = op_type[i];
+         if (v & (OP_IM8 | OP_IM16 | OP_IM32 | OP_IM64 | OP_IM8S | OP_ADDR)) {
+@@ -1351,27 +1349,23 @@ again:
+             if (v & (OP_IM8 | OP_IM8S)) {
+                 g(ops[i].e.v);
+             } else if (v & OP_IM16) {
+-#ifdef TCC_TARGET_I386
+                 gen_expr16(&ops[i].e);
+-#else
+-                gen_le16(ops[i].e.v);
+-#endif
+-#ifdef TCC_TARGET_X86_64
+             } else if (v & OP_IM64) {
++#ifdef TCC_TARGET_X86_64
+                 gen_expr64(&ops[i].e);
++#else
++                if (ops[i].e.sym)
++                    tcc_error("cannot relocate");
++                gen_le32(ops[i].e.v), gen_le32(ops[i].e.v >> 32);
+ #endif
+ 	    } else if (pa->op_type[i] == OPT_DISP || pa->op_type[i] == OPT_DISP8) {
+-#ifdef TCC_TARGET_I386
+                 /* rel16 in 16-bit code, unless calll or jmpl */
+-                if (CODE16 ? opsize != 2 : opsize == 1)
++                if (CODE16 ? opsize != 2 : opsize == 1 && !CODE64)
+                     gen_disp16(&ops[i].e);
+                 else
+-#endif
+-                gen_disp32(&ops[i].e);
+-#ifdef TCC_TARGET_I386
++                    gen_disp32(&ops[i].e);
+             } else if (pa->op_type[i] == OPT_ADDR && CODE16) {
+                 gen_expr16(&ops[i].e); /* moffs16 */
+-#endif
+             } else {
+                 gen_expr32(&ops[i].e);
+             }
+diff --git a/libtcc.c b/libtcc.c
+index 7ef6acb..0559039 100644
+--- a/libtcc.c
++++ b/libtcc.c
+@@ -828,10 +828,14 @@ static int tcc_compile(TCCState *s1, int filetype, const char *str, int fd)
+             tcc_preprocess(s1);
+         } else {
+             tccelf_begin_file(s1);
+-#ifdef TCC_TARGET_I386
+-            /* each file starts in 32-bit code, C with -m16 in .code16gcc */
++#if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
++            /* each file starts in the code of the target, C with -m16 in
++               .code16gcc */
++            s1->code16gcc = 0;
++# ifdef TCC_TARGET_I386
+             s1->code16gcc = s1->m16 && !(filetype & (AFF_TYPE_ASM | AFF_TYPE_ASMPP));
+-            s1->seg_size = s1->code16gcc ? 16 : 32;
++# endif
++            s1->seg_size = s1->code16gcc ? 16 : PTR_SIZE * 8;
+ #endif
+             if (filetype & (AFF_TYPE_ASM | AFF_TYPE_ASMPP)) {
+                 tcc_assemble(s1, !!(filetype & AFF_TYPE_ASMPP));
+diff --git a/tcc.h b/tcc.h
+index 489962d..3505c87 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -820,8 +820,8 @@ struct TCCState {
+     unsigned char has_text_addr;
+     addr_t text_addr; /* address of text section */
+     unsigned section_align; /* section alignment */
+-#ifdef TCC_TARGET_I386
+-    int seg_size; /* 32. Can be 16 with i386 assembler (.code16) */
++#if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
++    int seg_size; /* code of the assembler: 16, 32 or 64 (.code16 ..) */
+     unsigned char code16gcc; /* .code16gcc: 32-bit call, ret, push, pop */
+ #endif
+ 
+diff --git a/tccasm.c b/tccasm.c
+index e303e86..15e1562 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -1060,20 +1060,17 @@ static void asm_parse_directive(TCCState *s1, int global)
+ 	next();
+ 	pop_section(s1);
+ 	break;
+-#ifdef TCC_TARGET_I386
++#if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
+     case TOK_ASMDIR_code16:
+     case TOK_ASMDIR_code16gcc:
+-        s1->seg_size = 16;
+-        s1->code16gcc = tok == TOK_ASMDIR_code16gcc;
+-        next();
+-        break;
+     case TOK_ASMDIR_code32:
+-        s1->seg_size = 32;
+-        s1->code16gcc = 0;
++    case TOK_ASMDIR_code64:
++        s1->seg_size = tok == TOK_ASMDIR_code64 ? 64
++                     : tok == TOK_ASMDIR_code32 ? 32 : 16;
++        s1->code16gcc = tok == TOK_ASMDIR_code16gcc;
+         next();
+         break;
+-#endif
+-#if PTR_SIZE == 8
++#elif PTR_SIZE == 8
+     /* added for compatibility with GAS */
+     case TOK_ASMDIR_code64:
+         next();
+diff --git a/tcctok.h b/tcctok.h
+index b01dc85..444927c 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -437,11 +437,12 @@
+  DEF_ASMDIR(org)
+  DEF_ASMDIR(quad)
+  DEF_ASMDIR(octa)
+-#if PTR_SIZE == 4
++#if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
+  DEF_ASMDIR(code16)
+  DEF_ASMDIR(code16gcc)
+  DEF_ASMDIR(code32)
+-#else
++ DEF_ASMDIR(code64)
++#elif PTR_SIZE == 8
+  DEF_ASMDIR(code64)
+ #endif
+ #if defined(TCC_TARGET_RISCV64)
+diff --git a/tests/tests2/237_x86_code_modes.c b/tests/tests2/237_x86_code_modes.c
+new file mode 100644
+index 0000000..8229ed7
+--- /dev/null
++++ b/tests/tests2/237_x86_code_modes.c
+@@ -0,0 +1,83 @@
++/* .code16, .code32 and .code64 in both x86 compilers, compared with GNU as */
++
++#include <stdio.h>
++
++#define INSNS16 \
++    I(a0, "mov %eax,%ebx") \
++    I(a1, "mov %ax,%bx") \
++    I(a2, "push %eax") \
++    I(a3, "push $0x1234") \
++    I(a4, "inc %ax") \
++    I(a5, "mov (%bx,%si),%ax") \
++    I(a6, "mov 4(%eax),%ecx") \
++    I(a7, "lgdtl (%eax)") \
++    I(a8, "ljmpl $0x10,$0x1000") \
++    I(a9, "retl") \
++    I(a10, "iret")
++
++#define INSNS32 \
++    I(b0, "mov %eax,%ebx") \
++    I(b1, "mov %ax,%bx") \
++    I(b2, "push %eax") \
++    I(b3, "push $0x1234") \
++    I(b4, "inc %eax") \
++    I(b5, "dec %cx") \
++    I(b6, "mov 4(%eax),%ecx") \
++    I(b7, "mov 4(%bp,%di),%ax") \
++    I(b8, "mov %eax,%cr0") \
++    I(b9, "ljmp $0x10,$0x1000") \
++    I(b10, "pushfl") \
++    I(b11, "pusha") \
++    I(b12, "jecxz .") \
++    I(b13, "movl 0x1234,%eax") \
++    I(b14, "push %ds")
++
++#define INSNS64 \
++    I(c0, "mov %rax,%rbx") \
++    I(c1, "mov %eax,%ebx") \
++    I(c2, "mov %r8d,%r15d") \
++    I(c3, "push %rax") \
++    I(c4, "push %r12") \
++    I(c5, "push $0x1234") \
++    I(c6, "inc %eax") \
++    I(c7, "mov 4(%eax),%ecx") \
++    I(c8, "mov 4(%rax,%r9,8),%rcx") \
++    I(c9, "lea 8(%rip),%rax") \
++    I(c10, "mov %rax,%cr3") \
++    I(c11, "movabs $0x123456789,%rax") \
++    I(c12, "pushfq") \
++    I(c13, "iretq") \
++    I(c14, "lgdt (%rax)") \
++    I(c15, "jecxz .") \
++    I(c16, "movl 0x1234,%eax") \
++    I(c17, "cqto")
++
++#define INSNS INSNS16 INSNS32 INSNS64
++
++#define I(n, s) extern unsigned char n[], n##_end[];
++INSNS
++#undef I
++#define I(n, s) #n ":" s "\n" #n "_end:\n"
++#ifdef __x86_64__
++# define CODE ".code64\n"
++#else
++# define CODE ".code32\n"
++#endif
++__asm__(".data\n.code16\n" INSNS16 ".code32\n" INSNS32 ".code64\n" INSNS64
++        CODE ".text\n");
++#undef I
++
++static void dump(const char *s, unsigned char *p, unsigned char *e)
++{
++    printf("%s:", s);
++    while (p < e)
++        printf(" %02x", *p++);
++    printf("\n");
++}
++
++int main(void)
++{
++#define I(n, s) dump(s, n, n##_end);
++    INSNS
++    return 0;
++}
+diff --git a/tests/tests2/237_x86_code_modes.expect b/tests/tests2/237_x86_code_modes.expect
+new file mode 100644
+index 0000000..b9e33c3
+--- /dev/null
++++ b/tests/tests2/237_x86_code_modes.expect
+@@ -0,0 +1,44 @@
++mov %eax,%ebx: 66 89 c3
++mov %ax,%bx: 89 c3
++push %eax: 66 50
++push $0x1234: 68 34 12
++inc %ax: 40
++mov (%bx,%si),%ax: 8b 00
++mov 4(%eax),%ecx: 67 66 8b 48 04
++lgdtl (%eax): 67 66 0f 01 10
++ljmpl $0x10,$0x1000: 66 ea 00 10 00 00 10 00
++retl: 66 c3
++iret: cf
++mov %eax,%ebx: 89 c3
++mov %ax,%bx: 66 89 c3
++push %eax: 50
++push $0x1234: 68 34 12 00 00
++inc %eax: 40
++dec %cx: 66 49
++mov 4(%eax),%ecx: 8b 48 04
++mov 4(%bp,%di),%ax: 67 66 8b 43 04
++mov %eax,%cr0: 0f 22 c0
++ljmp $0x10,$0x1000: ea 00 10 00 00 10 00
++pushfl: 9c
++pusha: 60
++jecxz .: e3 fe
++movl 0x1234,%eax: a1 34 12 00 00
++push %ds: 1e
++mov %rax,%rbx: 48 89 c3
++mov %eax,%ebx: 89 c3
++mov %r8d,%r15d: 45 89 c7
++push %rax: 50
++push %r12: 41 54
++push $0x1234: 68 34 12 00 00
++inc %eax: ff c0
++mov 4(%eax),%ecx: 67 8b 48 04
++mov 4(%rax,%r9,8),%rcx: 4a 8b 4c c8 04
++lea 8(%rip),%rax: 48 8d 05 08 00 00 00
++mov %rax,%cr3: 0f 22 d8
++movabs $0x123456789,%rax: 48 b8 89 67 45 23 01 00 00 00
++pushfq: 9c
++iretq: 48 cf
++lgdt (%rax): 0f 01 10
++jecxz .: 67 e3 fd
++movl 0x1234,%eax: 8b 04 25 34 12 00 00
++cqto: 48 99
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 0367e89..dcafe28 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -38,7 +38,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
+- SKIP += 234_asm_word_sym.test # x86 asm
++ SKIP += 234_asm_word_sym.test 237_x86_code_modes.test # x86 asm
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf
+  SKIP += 225_asm_flag_output.test # x86 asm

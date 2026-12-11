@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 17:26:16 +0200
+Subject: [PATCH] x86_64-asm: pinsrd, pextrd, movntdqa, pblendvb, blendvps,
+ blendvpd
+
+SSE4.1 instructions of busybox and of the Linux kernel's crypto and
+DRM code.  The blends take their mask in %xmm0, which GNU as also
+accepts written as the first of three operands.
+---
+ i386-asm.c                         |  8 ++++++++
+ tests/tests2/159_x86_64_asm.c      | 12 +++++++++++-
+ tests/tests2/159_x86_64_asm.expect | 10 ++++++++++
+ x86_64-asm.h                       |  8 ++++++++
+ 4 files changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index e0c7bc9..740936a 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -772,6 +772,14 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+         next();
+     }
+ #ifdef TCC_TARGET_X86_64
++    /* the implicit %xmm0 operand may be written */
++    if ((opcode == TOK_ASM_pblendvb || opcode == TOK_ASM_blendvps
++         || opcode == TOK_ASM_blendvpd) && nb_ops == 3) {
++        if (!(ops[0].type & OP_SSE) || ops[0].reg != 0)
++            tcc_error("the first operand of '%s' must be %%xmm0",
++                      get_tok_str(opcode, NULL));
++        ops[0] = ops[1], ops[1] = ops[2], nb_ops = 2;
++    }
+     /* movabs: the 64-bit immediate form, whatever the value */
+     if ((opcode == TOK_ASM_movabs || opcode == TOK_ASM_movabsq)
+         && nb_ops == 2 && (ops[0].type & (OP_IM8 | OP_IM8S | OP_IM16 | OP_IM32 | OP_IM64)))
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index b61d9a2..62c4874 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -101,7 +101,17 @@
+     I(pshufb2, "pshufb %xmm15,%xmm3") \
+     I(pshufb3, "pshufb (%rax),%xmm3") \
+     I(palignr1, "palignr $4,%xmm3,%xmm7") \
+-    I(palignr2, "palignr $8,%xmm10,%xmm1")
++    I(palignr2, "palignr $8,%xmm10,%xmm1") \
++    I(pinsrd1, "pinsrd $3,96(%rdi),%xmm1") \
++    I(pinsrd2, "pinsrd $1,%eax,%xmm9") \
++    I(pextrd1, "pextrd $3,%xmm1,96(%rdi)") \
++    I(pextrd2, "pextrd $2,%xmm9,%ecx") \
++    I(movntdqa, "movntdqa (%rsi),%xmm10") \
++    I(pblendvb1, "pblendvb %xmm6,%xmm1") \
++    I(pblendvb2, "pblendvb %xmm0,%xmm6,%xmm9") \
++    I(pblendvb3, "pblendvb 16(%rax),%xmm2") \
++    I(blendvps, "blendvps %xmm3,%xmm4") \
++    I(blendvpd, "blendvpd %xmm0,8(%rsi),%xmm5")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 33916e1..163394b 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -91,3 +91,13 @@ pshufb %xmm15,%xmm3: 66 41 0f 38 00 df
+ pshufb (%rax),%xmm3: 66 0f 38 00 18
+ palignr $4,%xmm3,%xmm7: 66 0f 3a 0f fb 04
+ palignr $8,%xmm10,%xmm1: 66 41 0f 3a 0f ca 08
++pinsrd $3,96(%rdi),%xmm1: 66 0f 3a 22 4f 60 03
++pinsrd $1,%eax,%xmm9: 66 44 0f 3a 22 c8 01
++pextrd $3,%xmm1,96(%rdi): 66 0f 3a 16 4f 60 03
++pextrd $2,%xmm9,%ecx: 66 44 0f 3a 16 c9 02
++movntdqa (%rsi),%xmm10: 66 44 0f 38 2a 16
++pblendvb %xmm6,%xmm1: 66 0f 38 10 ce
++pblendvb %xmm0,%xmm6,%xmm9: 66 44 0f 38 10 ce
++pblendvb 16(%rax),%xmm2: 66 0f 38 10 50 10
++blendvps %xmm3,%xmm4: 66 0f 38 14 e3
++blendvpd %xmm0,8(%rsi),%xmm5: 66 0f 38 15 6e 08
+diff --git a/x86_64-asm.h b/x86_64-asm.h
+index f464701..6a4559a 100644
+--- a/x86_64-asm.h
++++ b/x86_64-asm.h
+@@ -585,6 +585,14 @@ ALT(DEF_ASM_OP2(cvtsd2si, 0xf20f2d, 0, OPC_MODRM | OPC_48, OPT_EA | OPT_SSE, OPT
+     DEF_ASM_OP2(pshufb, 0x6600, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP3(palignr, 0x660f, 0, OPC_MODRM | OPC_0F3A, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+ 
++    /* sse4.1; the blends also as "op %xmm0,src,dst" (asm_opcode()) */
++    DEF_ASM_OP3(pinsrd, 0x6622, 0, OPC_MODRM | OPC_0F3A, OPT_IM8, OPT_EA | OPT_REG32, OPT_SSE)
++    DEF_ASM_OP3(pextrd, 0x6616, 0, OPC_MODRM | OPC_0F3A, OPT_IM8, OPT_SSE, OPT_EA | OPT_REG32)
++    DEF_ASM_OP2(movntdqa, 0x662a, 0, OPC_MODRM | OPC_0F38, OPT_EA, OPT_SSE)
++    DEF_ASM_OP2(pblendvb, 0x6610, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(blendvps, 0x6614, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(blendvpd, 0x6615, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++
+     /* movnti should only accept REG32 and REG64, we accept more */
+     DEF_ASM_OP2(movnti, 0x0fc3, 0, OPC_MODRM, OPT_REG, OPT_EA)
+     DEF_ASM_OP2(movntil, 0x0fc3, 0, OPC_MODRM, OPT_REG32, OPT_EA)

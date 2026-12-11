@@ -1,0 +1,332 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 11:47:47 +0200
+Subject: [PATCH] x86-asm: the AVX and AVX2 instructions without an SSE form
+
+vzeroupper, vzeroall, the broadcasts, vpermd/ps/q/pd, vperm2f128,
+vperm2i128, vinsertf128, vinserti128, vextractf128, vextracti128, the
+variable shifts and vpblendd, as table entries with OPC_VEX; their
+operands, as in the VEX forms, leave out VEX.vvvv (OPC_NDS).  OPT_VEC
+is an xmm or a ymm register, OPT_YMM a ymm one, OPC_VEXW sets VEX.W.
+The operand types now have the seven bits below OPT_EA.
+---
+ i386-asm.c                             | 30 ++++++++++----
+ i386-asm.h                             | 28 +++++++++++++
+ tests/tests2/239_x86_vex.c             | 54 ++++++++++++++++++++++++--
+ tests/tests2/239_x86_vex.expect        | 47 ++++++++++++++++++++++
+ tests/tests2/240_x86_asm_errors.c      | 12 ++++++
+ tests/tests2/240_x86_asm_errors.expect |  6 +++
+ 6 files changed, 167 insertions(+), 10 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 76eafac..523091d 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -62,6 +62,8 @@
+ #define OPC_AVX128 0x100000 /* the VEX form only with xmm registers */
+ #define OPC_XMMRM  0x200000 /* the r/m operand is xmm also with ymm ones */
+ #define OPC_AVXN    (OPC_AVX | OPC_NDS)
++#define OPC_VEX    0x400000 /* an instruction of AVX only, with OPC_NDS too */
++#define OPC_VEXW   0x800000 /* VEX.W, also in 32-bit code */
+ 
+ /* in order to compress the operand type, we use specific operands and
+    we or only with EA  */
+@@ -100,6 +102,7 @@ enum {
+     OPT_MMXSSE, /* MMX | SSE */
+     OPT_DISP,   /* Like OPT_ADDR, but emitted as displacement (for jumps) */
+     OPT_DISP8,  /* Like OPT_ADDR, but only 8bit (short jumps) */
++    OPT_VEC,    /* SSE | YMM */
+     /* can be ored with any OPT_xxx */
+     OPT_EA = 0x80
+ };
+@@ -974,7 +977,7 @@ again:
+         /* VEX.vvvv: the operand before the destination, or the
+            destination of a group (a shift by an immediate) */
+         vi = -1;
+-        if (vex && (pa->instr_type & OPC_NDS))
++        if ((vex || (pa->instr_type & OPC_VEX)) && (pa->instr_type & OPC_NDS))
+             vi = pa->instr_type >> OPC_GROUP_SHIFT & 7 ? nb_ops - 1 : nb_ops - 2;
+         if (pa->nb_ops != nb_ops - (vi >= 0))
+             continue;
+@@ -992,7 +995,7 @@ again:
+             int op1, op2;
+             j = i + (vi >= 0 && i >= vi);
+             op1 = pa->op_type[i];
+-            op2 = op1 & 0x1f;
++            op2 = op1 & ~OPT_EA;
+             switch(op2) {
+             case OPT_IM:
+                 v = OP_IM8 | OP_IM16 | OP_IM32;
+@@ -1009,6 +1012,9 @@ again:
+ 	    case OPT_MMXSSE:
+ 		v = OP_MMX | OP_SSE;
+ 		break;
++            case OPT_VEC:
++                v = OP_SSE | OP_YMM;
++                break;
+ 	    case OPT_DISP:
+ 	    case OPT_DISP8:
+ 		v = OP_ADDR;
+@@ -1074,6 +1080,15 @@ again:
+         }
+     }
+     l = vreg = vy = 0;
++    if (pa->instr_type & OPC_VEX) {
++        vex = opcode;
++        for (i = 0; i < nb_ops; i++)
++            if (ops[i].type & OP_YMM)
++                ops[i].type = OP_SSE, ymm |= 1 << i;
++        for (i = 0; i < pa->nb_ops; i++)
++            if (op_type[i] & OP_YMM)
++                op_type[i] |= OP_SSE;
++    }
+     if (vex) {
+         if (alltypes & OP_MMX)
+             tcc_error("bad operand with opcode '%s'", get_tok_str(vex, NULL));
+@@ -1087,7 +1102,7 @@ again:
+             ymm = (ymm & ((1 << vi) - 1)) | (ymm >> (vi + 1) << vi);
+             nb_ops--;
+         }
+-        l = vy || ymm;
++        l = vy || ymm || opcode == TOK_ASM_vzeroall;
+         /* a register to register move: the form with the r/m register
+            below 8, which fits the 2-byte prefix, as GNU as */
+         if (nb_ops == 2 && (ops[0].type & ops[1].type & OP_SSE)
+@@ -1351,12 +1366,13 @@ again:
+             tcc_error("bad operand with opcode '%s'", get_tok_str(vex, NULL));
+         if (modreg_index >= 0 && ops[modreg_index].reg >= 8)
+             r = 1, ops[modreg_index].reg -= 8;
+-        if (ops[modrm_index].reg >= 8)
++        if (modrm_index >= 0 && ops[modrm_index].reg >= 8)
+             b = 1, ops[modrm_index].reg -= 8;
+-        if ((ops[modrm_index].type & OP_EA) && ops[modrm_index].reg2 >= 8)
++        if (modrm_index >= 0 && (ops[modrm_index].type & OP_EA)
++            && ops[modrm_index].reg2 >= 8)
+             x = 1, ops[modrm_index].reg2 -= 8;
+         asm_vex(pa->instr_type & OPC_0F38 ? 2 : pa->instr_type & OPC_0F3A ? 3 : 1,
+-                p, rex64, l, r, x, b, vreg);
++                p, rex64 || (pa->instr_type & OPC_VEXW), l, r, x, b, vreg);
+     } else
+         asm_rex (rex64, ops, nb_ops, op_type, modreg_index, modrm_index);
+ 
+@@ -1463,7 +1479,7 @@ again:
+                     v = OP_IM64;
+             }
+             /* the immediate of a 16-bit operation (pushw $imm) */
+-            if (v == OP_IM32 && (pa->op_type[i] & 0x1f) == OPT_IM32
++            if (v == OP_IM32 && (pa->op_type[i] & ~OPT_EA) == OPT_IM32
+                 && (pa->instr_type & OPC_WLX) && s == 1)
+                 v = OP_IM16;
+ 
+diff --git a/i386-asm.h b/i386-asm.h
+index 3e001e0..894fc58 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -769,6 +769,34 @@ ALT(DEF_ASM_OP2(movupd, 0x660f11, 0, OPC_MODRM | OPC_AVX, OPT_SSE, OPT_EA))
+     DEF_ASM_OP1(clwb, 0x660fae, 6, OPC_MODRM, OPT_EA)
+     DEF_ASM_OP2(invpcid, 0x6682, 0, OPC_MODRM | OPC_0F38, OPT_EA, OPT_REG64)
+ 
++    /* avx and avx2 without an sse form */
++    DEF_ASM_OP0L(vzeroupper, 0x0f77, 0, OPC_VEX)
++    DEF_ASM_OP0L(vzeroall, 0x0f77, 0, OPC_VEX)
++    DEF_ASM_OP2(vbroadcastss, 0x6618, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_VEC)
++    DEF_ASM_OP2(vbroadcastsd, 0x6619, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_YMM)
++    DEF_ASM_OP2(vbroadcastf128, 0x661a, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA, OPT_YMM)
++    DEF_ASM_OP2(vbroadcasti128, 0x665a, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA, OPT_YMM)
++    DEF_ASM_OP2(vpbroadcastb, 0x6678, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_VEC)
++    DEF_ASM_OP2(vpbroadcastw, 0x6679, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_VEC)
++    DEF_ASM_OP2(vpbroadcastd, 0x6658, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_VEC)
++    DEF_ASM_OP2(vpbroadcastq, 0x6659, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM, OPT_EA | OPT_SSE, OPT_VEC)
++    DEF_ASM_OP2(vpermd, 0x6636, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS, OPT_EA | OPT_YMM, OPT_YMM)
++    DEF_ASM_OP2(vpermps, 0x6616, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS, OPT_EA | OPT_YMM, OPT_YMM)
++    DEF_ASM_OP3(vpermq, 0x6600, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_VEXW, OPT_IM8, OPT_EA | OPT_YMM, OPT_YMM)
++    DEF_ASM_OP3(vpermpd, 0x6601, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_VEXW, OPT_IM8, OPT_EA | OPT_YMM, OPT_YMM)
++    DEF_ASM_OP3(vperm2f128, 0x6606, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_NDS, OPT_IM8, OPT_EA | OPT_YMM, OPT_YMM)
++    DEF_ASM_OP3(vperm2i128, 0x6646, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_NDS, OPT_IM8, OPT_EA | OPT_YMM, OPT_YMM)
++    DEF_ASM_OP3(vinsertf128, 0x6618, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_NDS | OPC_XMMRM, OPT_IM8, OPT_EA | OPT_SSE, OPT_YMM)
++    DEF_ASM_OP3(vinserti128, 0x6638, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_NDS | OPC_XMMRM, OPT_IM8, OPT_EA | OPT_SSE, OPT_YMM)
++    DEF_ASM_OP3(vextractf128, 0x6619, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_XMMRM, OPT_IM8, OPT_YMM, OPT_EA | OPT_SSE)
++    DEF_ASM_OP3(vextracti128, 0x6639, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_XMMRM, OPT_IM8, OPT_YMM, OPT_EA | OPT_SSE)
++    DEF_ASM_OP2(vpsrlvd, 0x6645, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vpsrlvq, 0x6645, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_VEXW, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vpsravd, 0x6646, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vpsllvd, 0x6647, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP2(vpsllvq, 0x6647, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_VEXW, OPT_EA | OPT_VEC, OPT_VEC)
++    DEF_ASM_OP3(vpblendd, 0x6602, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_NDS, OPT_IM8, OPT_EA | OPT_VEC, OPT_VEC)
++
+     /* Control-Flow Enforcement; endbr64 must be last (TOK_ASM_alllast) */
+     DEF_ASM_OP0L(endbr32, 0xf30f1e, 7, OPC_MODRM | OPC_NO64)
+     DEF_ASM_OP0L(endbr64, 0xf30f1e, 7, OPC_MODRM)
+diff --git a/tests/tests2/239_x86_vex.c b/tests/tests2/239_x86_vex.c
+index cc8d1ea..5c8807a 100644
+--- a/tests/tests2/239_x86_vex.c
++++ b/tests/tests2/239_x86_vex.c
+@@ -1,4 +1,5 @@
+-/* the VEX forms of SSE instructions, compared with GNU as */
++/* AVX: the VEX forms of SSE instructions and the instructions of AVX
++   only, compared with GNU as */
+ 
+ #include <stdio.h>
+ 
+@@ -193,7 +194,44 @@
+     I(a187, "vpminsb %ymm1,%ymm7,%ymm2") \
+     I(a188, "vpmaxsb %ymm1,%ymm7,%ymm2") \
+     I(a189, "vpmulld %ymm1,%ymm7,%ymm2") \
+-    I(a190, "vaesdec %ymm1,%ymm7,%ymm2")
++    I(a190, "vaesdec %ymm1,%ymm7,%ymm2") \
++    I(a191, "vzeroupper") \
++    I(a192, "vzeroall") \
++    I(a193, "vbroadcastss (%eax),%xmm1") \
++    I(a194, "vbroadcastss (%eax),%ymm1") \
++    I(a195, "vbroadcastss %xmm2,%xmm1") \
++    I(a196, "vbroadcastss %xmm2,%ymm1") \
++    I(a197, "vbroadcastsd (%eax),%ymm1") \
++    I(a198, "vbroadcastsd %xmm2,%ymm1") \
++    I(a199, "vbroadcastf128 (%eax),%ymm1") \
++    I(a200, "vbroadcasti128 8(%eax),%ymm1") \
++    I(a201, "vpbroadcastb %xmm1,%xmm2") \
++    I(a202, "vpbroadcastb (%eax),%ymm2") \
++    I(a203, "vpbroadcastw %xmm1,%ymm2") \
++    I(a204, "vpbroadcastd %xmm1,%ymm2") \
++    I(a205, "vpbroadcastd 4(%eax),%xmm2") \
++    I(a206, "vpbroadcastq %xmm1,%ymm2") \
++    I(a207, "vpermd %ymm1,%ymm2,%ymm3") \
++    I(a208, "vpermd (%eax),%ymm2,%ymm3") \
++    I(a209, "vpermps %ymm1,%ymm2,%ymm3") \
++    I(a210, "vpermq $0x1b,%ymm1,%ymm2") \
++    I(a211, "vpermq $0x1b,(%eax),%ymm2") \
++    I(a212, "vpermpd $0x1b,%ymm1,%ymm2") \
++    I(a213, "vperm2f128 $0x20,%ymm1,%ymm2,%ymm3") \
++    I(a214, "vperm2i128 $0x31,(%eax),%ymm2,%ymm3") \
++    I(a215, "vinsertf128 $1,%xmm1,%ymm2,%ymm3") \
++    I(a216, "vinserti128 $1,(%eax),%ymm2,%ymm3") \
++    I(a217, "vextractf128 $1,%ymm1,%xmm2") \
++    I(a218, "vextracti128 $1,%ymm1,(%eax)") \
++    I(a219, "vpsrlvd %xmm1,%xmm2,%xmm3") \
++    I(a220, "vpsrlvd %ymm1,%ymm2,%ymm3") \
++    I(a221, "vpsrlvq %ymm1,%ymm2,%ymm3") \
++    I(a222, "vpsrlvq (%eax),%xmm2,%xmm3") \
++    I(a223, "vpsravd %ymm1,%ymm2,%ymm3") \
++    I(a224, "vpsllvd (%eax),%ymm2,%ymm3") \
++    I(a225, "vpsllvq %xmm1,%xmm2,%xmm3") \
++    I(a226, "vpblendd $0x55,%xmm1,%xmm2,%xmm3") \
++    I(a227, "vpblendd $0x55,(%eax),%ymm2,%ymm3")
+ 
+ #define INSNS64 \
+     I(b0, "vmovd %r11d,%xmm9") \
+@@ -229,7 +267,17 @@
+     I(b30, "vmovq %xmm8,%xmm1") \
+     I(b31, "vmovq %xmm1,%xmm8") \
+     I(b32, "vmovq %rax,%xmm1") \
+-    I(b33, "vpextrq $1,%xmm1,%rax")
++    I(b33, "vpextrq $1,%xmm1,%rax") \
++    I(b34, "vbroadcastss (%r9),%ymm10") \
++    I(b35, "vbroadcastsd %xmm12,%ymm9") \
++    I(b36, "vpbroadcastq %xmm9,%xmm10") \
++    I(b37, "vpermd %ymm9,%ymm10,%ymm11") \
++    I(b38, "vpermq $1,%ymm12,%ymm1") \
++    I(b39, "vperm2i128 $1,%ymm9,%ymm10,%ymm11") \
++    I(b40, "vinserti128 $1,%xmm9,%ymm10,%ymm11") \
++    I(b41, "vextracti128 $1,%ymm9,%xmm10") \
++    I(b42, "vpsllvq %ymm8,%ymm9,%ymm15") \
++    I(b43, "vpblendd $1,(%r12,%r13,4),%ymm14,%ymm15")
+ 
+ #define INSNS INSNS32 INSNS64
+ 
+diff --git a/tests/tests2/239_x86_vex.expect b/tests/tests2/239_x86_vex.expect
+index d88dc95..5719853 100644
+--- a/tests/tests2/239_x86_vex.expect
++++ b/tests/tests2/239_x86_vex.expect
+@@ -189,6 +189,43 @@ vpminsb %ymm1,%ymm7,%ymm2: c4 e2 45 38 d1
+ vpmaxsb %ymm1,%ymm7,%ymm2: c4 e2 45 3c d1
+ vpmulld %ymm1,%ymm7,%ymm2: c4 e2 45 40 d1
+ vaesdec %ymm1,%ymm7,%ymm2: c4 e2 45 de d1
++vzeroupper: c5 f8 77
++vzeroall: c5 fc 77
++vbroadcastss (%eax),%xmm1: c4 e2 79 18 08
++vbroadcastss (%eax),%ymm1: c4 e2 7d 18 08
++vbroadcastss %xmm2,%xmm1: c4 e2 79 18 ca
++vbroadcastss %xmm2,%ymm1: c4 e2 7d 18 ca
++vbroadcastsd (%eax),%ymm1: c4 e2 7d 19 08
++vbroadcastsd %xmm2,%ymm1: c4 e2 7d 19 ca
++vbroadcastf128 (%eax),%ymm1: c4 e2 7d 1a 08
++vbroadcasti128 8(%eax),%ymm1: c4 e2 7d 5a 48 08
++vpbroadcastb %xmm1,%xmm2: c4 e2 79 78 d1
++vpbroadcastb (%eax),%ymm2: c4 e2 7d 78 10
++vpbroadcastw %xmm1,%ymm2: c4 e2 7d 79 d1
++vpbroadcastd %xmm1,%ymm2: c4 e2 7d 58 d1
++vpbroadcastd 4(%eax),%xmm2: c4 e2 79 58 50 04
++vpbroadcastq %xmm1,%ymm2: c4 e2 7d 59 d1
++vpermd %ymm1,%ymm2,%ymm3: c4 e2 6d 36 d9
++vpermd (%eax),%ymm2,%ymm3: c4 e2 6d 36 18
++vpermps %ymm1,%ymm2,%ymm3: c4 e2 6d 16 d9
++vpermq $0x1b,%ymm1,%ymm2: c4 e3 fd 00 d1 1b
++vpermq $0x1b,(%eax),%ymm2: c4 e3 fd 00 10 1b
++vpermpd $0x1b,%ymm1,%ymm2: c4 e3 fd 01 d1 1b
++vperm2f128 $0x20,%ymm1,%ymm2,%ymm3: c4 e3 6d 06 d9 20
++vperm2i128 $0x31,(%eax),%ymm2,%ymm3: c4 e3 6d 46 18 31
++vinsertf128 $1,%xmm1,%ymm2,%ymm3: c4 e3 6d 18 d9 01
++vinserti128 $1,(%eax),%ymm2,%ymm3: c4 e3 6d 38 18 01
++vextractf128 $1,%ymm1,%xmm2: c4 e3 7d 19 ca 01
++vextracti128 $1,%ymm1,(%eax): c4 e3 7d 39 08 01
++vpsrlvd %xmm1,%xmm2,%xmm3: c4 e2 69 45 d9
++vpsrlvd %ymm1,%ymm2,%ymm3: c4 e2 6d 45 d9
++vpsrlvq %ymm1,%ymm2,%ymm3: c4 e2 ed 45 d9
++vpsrlvq (%eax),%xmm2,%xmm3: c4 e2 e9 45 18
++vpsravd %ymm1,%ymm2,%ymm3: c4 e2 6d 46 d9
++vpsllvd (%eax),%ymm2,%ymm3: c4 e2 6d 47 18
++vpsllvq %xmm1,%xmm2,%xmm3: c4 e2 e9 47 d9
++vpblendd $0x55,%xmm1,%xmm2,%xmm3: c4 e3 69 02 d9 55
++vpblendd $0x55,(%eax),%ymm2,%ymm3: c4 e3 6d 02 18 55
+ vmovd %r11d,%xmm9: c4 41 79 6e cb
+ vpaddw %xmm9,%xmm11,%xmm12: c4 41 21 fd e1
+ vpaddusw %xmm9,%xmm11,%xmm12: c4 41 21 dd e1
+@@ -223,3 +260,13 @@ vmovq %xmm8,%xmm1: c5 79 d6 c1
+ vmovq %xmm1,%xmm8: c5 7a 7e c1
+ vmovq %rax,%xmm1: c4 e1 f9 6e c8
+ vpextrq $1,%xmm1,%rax: c4 e3 f9 16 c8 01
++vbroadcastss (%r9),%ymm10: c4 42 7d 18 11
++vbroadcastsd %xmm12,%ymm9: c4 42 7d 19 cc
++vpbroadcastq %xmm9,%xmm10: c4 42 79 59 d1
++vpermd %ymm9,%ymm10,%ymm11: c4 42 2d 36 d9
++vpermq $1,%ymm12,%ymm1: c4 c3 fd 00 cc 01
++vperm2i128 $1,%ymm9,%ymm10,%ymm11: c4 43 2d 46 d9 01
++vinserti128 $1,%xmm9,%ymm10,%ymm11: c4 43 2d 38 d9 01
++vextracti128 $1,%ymm9,%xmm10: c4 43 7d 39 ca 01
++vpsllvq %ymm8,%ymm9,%ymm15: c4 42 b5 47 f8
++vpblendd $1,(%r12,%r13,4),%ymm14,%ymm15: c4 03 0d 02 3c ac 01
+diff --git a/tests/tests2/240_x86_asm_errors.c b/tests/tests2/240_x86_asm_errors.c
+index 3616288..72026a8 100644
+--- a/tests/tests2/240_x86_asm_errors.c
++++ b/tests/tests2/240_x86_asm_errors.c
+@@ -41,4 +41,16 @@ void f(void)
+ {
+     __asm__("vsha1msg1 %xmm1,%xmm2");
+ }
++
++#elif defined test_avx_ymm_only
++void f(void)
++{
++    __asm__("vpermd %xmm1,%xmm2,%xmm3");
++}
++
++#elif defined test_avx_vvvv_width
++void f(void)
++{
++    __asm__("vinserti128 $1,%xmm1,%xmm2,%ymm3");
++}
+ #endif
+diff --git a/tests/tests2/240_x86_asm_errors.expect b/tests/tests2/240_x86_asm_errors.expect
+index 50fe041..dacc8ca 100644
+--- a/tests/tests2/240_x86_asm_errors.expect
++++ b/tests/tests2/240_x86_asm_errors.expect
+@@ -18,3 +18,9 @@
+ 
+ [test_vex_no_vex_form]
+ 240_x86_asm_errors.c:41: error: unknown opcode 'vsha1msg1'
++
++[test_avx_ymm_only]
++240_x86_asm_errors.c:47: error: bad operand with opcode 'vpermd'
++
++[test_avx_vvvv_width]
++240_x86_asm_errors.c:53: error: bad operand with opcode 'vinserti128'

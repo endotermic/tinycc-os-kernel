@@ -1,0 +1,318 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 16:36:27 +0200
+Subject: [PATCH] x86_64-asm: the constraint "x" and xmm clobbers
+
+"x" puts a float or double operand in one of xmm0-7, printed as
+%xmmN.  NB_ASM_REGS now counts them; NB_ASM_GREGS is the number of
+general registers.  A clobbered xmm0-7 is not used for an operand;
+the other xmm registers hold nothing of tcc across an asm, so their
+clobbers are accepted and ignored, on i386 too.
+
+A floating constant input is put in the data segment first, as gv()
+does it (now vfloat_const_to_mem()): the loads of the asm do not
+take float constants.
+---
+ i386-asm.c                      | 42 ++++++++++++++++++++---
+ tcc.h                           |  1 +
+ tccasm.c                        |  2 ++
+ tccgen.c                        | 39 ++++++++++++---------
+ tests/tests2/226_asm_xmm.c      | 60 +++++++++++++++++++++++++++++++++
+ tests/tests2/226_asm_xmm.expect |  2 ++
+ tests/tests2/Makefile           |  1 +
+ x86_64-gen.c                    |  3 +-
+ 8 files changed, 129 insertions(+), 21 deletions(-)
+ create mode 100644 tests/tests2/226_asm_xmm.c
+ create mode 100644 tests/tests2/226_asm_xmm.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index d684a8b..a728938 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1252,6 +1252,9 @@ static inline int constraint_priority(const char *str)
+         case 'r':
+ 	case 'R':
+ 	case 'p':
++#ifdef TCC_TARGET_X86_64
++        case 'x':
++#endif
+             pr = 3;
+             break;
+         case 'N':
+@@ -1324,6 +1327,10 @@ ST_FUNC int asm_parse_regvar (int t)
+ #define REG_OUT_MASK 0x01
+ #define REG_IN_MASK  0x02
+ 
++#ifndef NB_ASM_GREGS
++#define NB_ASM_GREGS NB_ASM_REGS /* the general registers */
++#endif
++
+ #define is_reg_allocated(reg) (regs_allocated[reg] & reg_mask)
+ 
+ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
+@@ -1502,11 +1509,23 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
+             /* any general register */
+             if ((reg = op->reg) >= 0)
+                 goto reg_found;
+-            else for(reg = 0; reg < NB_ASM_REGS; reg++) {
++            else for(reg = 0; reg < NB_ASM_GREGS; reg++) {
++                if (!is_reg_allocated(reg))
++                    goto reg_found;
++            }
++            goto try_next;
++#ifdef TCC_TARGET_X86_64
++        case 'x':
++            /* xmm0-7, for float and double */
++            if (!is_float(op->vt->type.t)
++                || (op->vt->type.t & VT_BTYPE) == VT_LDOUBLE)
++                tcc_error("asm constraint 'x' needs a float or double operand");
++            for(reg = TREG_XMM0; reg <= TREG_XMM7; reg++) {
+                 if (!is_reg_allocated(reg))
+                     goto reg_found;
+             }
+             goto try_next;
++#endif
+         case '@':
+             /* "=@cc<cond>": no register in the asm, see asm_gen_code() */
+             if (j >= nb_outputs || str[0] != 'c' || str[1] != 'c')
+@@ -1546,7 +1565,7 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
+             if (j < nb_outputs || c == 'm') {
+                 if ((op->vt->r & VT_VALMASK) == VT_LLOCAL) {
+                     /* any general register */
+-                    for(reg = 0; reg < NB_ASM_REGS; reg++) {
++                    for(reg = 0; reg < NB_ASM_GREGS; reg++) {
+                         if (!(regs_allocated[reg] & REG_IN_MASK))
+                             goto reg_found1;
+                     }
+@@ -1580,12 +1599,12 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
+         if ((op->reg >= 0 || op->flag_cc >= 0) &&
+             (op->vt->r & VT_VALMASK) == VT_LLOCAL  &&
+             !op->is_memory) {
+-            for(reg = 0; reg < NB_ASM_REGS; reg++) {
++            for(reg = 0; reg < NB_ASM_GREGS; reg++) {
+                 if (!(regs_allocated[reg] & REG_OUT_MASK))
+                     goto reg_found2;
+             }
+             /* else a clobbered or input-only register, dead after the asm */
+-            for(reg = 0; reg < NB_ASM_REGS; reg++) {
++            for(reg = 0; reg < NB_ASM_GREGS; reg++) {
+                 if (reg == 4 || reg == 5)
+                     continue;
+                 for(j = 0; j < nb_outputs; j++)
+@@ -1678,6 +1697,12 @@ ST_FUNC void subst_asm_operand(CString *add_str,
+         reg = r & VT_VALMASK;
+         if (reg >= VT_CONST)
+             tcc_internal_error("");
++#ifdef TCC_TARGET_X86_64
++        if (reg >= TREG_XMM0 && reg <= TREG_XMM7) {
++            cstr_printf(add_str, "%%xmm%d", reg - TREG_XMM0);
++            return;
++        }
++#endif
+ 
+         /* choose register operand size */
+         if ((sv->type.t & VT_BTYPE) == VT_BYTE ||
+@@ -1869,6 +1894,15 @@ ST_FUNC void asm_clobber(uint8_t *clobber_regs, const char *str)
+         !strcmp(str, "cc") ||
+ 	!strcmp(str, "flags"))
+         return;
++    if (!strncmp(str, "xmm", 3)) {
++        /* xmm0-7 are the "x" registers; tcc keeps no value in the
++           others */
++#ifdef TCC_TARGET_X86_64
++        if (str[3] >= '0' && str[3] <= '7' && !str[4])
++            clobber_regs[TREG_XMM0 + str[3] - '0'] = 1;
++#endif
++        return;
++    }
+     reg = tok_alloc_const(str);
+     if (reg >= TOK_ASM_eax && reg <= TOK_ASM_edi) {
+         reg -= TOK_ASM_eax;
+diff --git a/tcc.h b/tcc.h
+index c02e804..9b4c580 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -1519,6 +1519,7 @@ ST_FUNC void save_reg_upstack(int r, int n);
+ ST_FUNC int get_reg(int rc);
+ ST_FUNC void save_regs(int n);
+ ST_FUNC void gaddrof(void);
++ST_FUNC void vfloat_const_to_mem(void);
+ ST_FUNC int gv(int rc);
+ ST_FUNC void gv2(int rc1, int rc2);
+ ST_FUNC void gen_op(int op);
+diff --git a/tccasm.c b/tccasm.c
+index 754efcf..cbbafaf 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -1341,6 +1341,8 @@ static void parse_asm_operands(ASMOperand *operands, int *nb_operands_ptr,
+                 if (!(vtop->type.t & VT_ARRAY))
+                     test_lvalue();
+             } else {
++                /* a float constant is in memory, as for gv() */
++                vfloat_const_to_mem();
+                 /* we want to avoid LLOCAL case, except when the 'm'
+                    constraint is used. Note that it may come from
+                    register storage, so we need to convert (reg)
+diff --git a/tccgen.c b/tccgen.c
+index 95caded..a687442 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -1871,13 +1871,34 @@ static int adjust_bf(SValue *sv, int bit_pos, int bit_size)
+     return t;
+ }
+ 
++/* CPUs usually cannot use float constants, so we store them
++   generically in data segment */
++ST_FUNC void vfloat_const_to_mem(void)
++{
++    init_params p = { rodata_section };
++    unsigned long offset;
++    int size, align;
++
++    if (!is_float(vtop->type.t)
++        || (vtop->r & (VT_VALMASK | VT_LVAL)) != VT_CONST)
++        return;
++    size = type_size(&vtop->type, &align);
++    if (NODATA_WANTED)
++        size = 0, align = 1;
++    offset = section_add(p.sec, size, align);
++    vpush_ref(&vtop->type, p.sec, offset, size);
++    vswap();
++    init_putv(&p, &vtop->type, offset);
++    vtop->r |= VT_LVAL;
++}
++
+ /* store vtop a register belonging to class 'rc'. lvalues are
+    converted to values. Cannot be used if cannot be converted to
+    register value (such as structures). */
+ ST_FUNC int gv(int rc)
+ {
+     int r, r2, r_ok, r2_ok, rc2, bt;
+-    int bit_pos, bit_size, size, align;
++    int bit_pos, bit_size;
+ 
+     /* NOTE: get_reg can modify vstack[] */
+     if (vtop->type.t & VT_BITFIELD) {
+@@ -1915,21 +1936,7 @@ ST_FUNC int gv(int rc)
+         }
+         r = gv(rc);
+     } else {
+-        if (is_float(vtop->type.t) && 
+-            (vtop->r & (VT_VALMASK | VT_LVAL)) == VT_CONST) {
+-            /* CPUs usually cannot use float constants, so we store them
+-               generically in data segment */
+-            init_params p = { rodata_section };
+-            unsigned long offset;
+-            size = type_size(&vtop->type, &align);
+-            if (NODATA_WANTED)
+-                size = 0, align = 1;
+-            offset = section_add(p.sec, size, align);
+-            vpush_ref(&vtop->type, p.sec, offset, size);
+-	    vswap();
+-	    init_putv(&p, &vtop->type, offset);
+-	    vtop->r |= VT_LVAL;
+-        }
++        vfloat_const_to_mem();
+ #ifdef CONFIG_TCC_BCHECK
+         if (vtop->r & VT_MUSTBOUND) 
+             gbound();
+diff --git a/tests/tests2/226_asm_xmm.c b/tests/tests2/226_asm_xmm.c
+new file mode 100644
+index 0000000..93c85b8
+--- /dev/null
++++ b/tests/tests2/226_asm_xmm.c
+@@ -0,0 +1,60 @@
++/* the x86-64 constraint "x" (an xmm register) and xmm clobbers */
++#include <stdio.h>
++#include <string.h>
++
++static double root(double a)
++{
++    double r;
++    __asm__("sqrtsd %1,%0" : "=x"(r) : "x"(a));
++    return r;
++}
++
++static float add(float a, float b)
++{
++    __asm__("addps %1,%0" : "+x"(a) : "x"(b));
++    return a;
++}
++
++static float mul(float a, float b, float c)
++{
++    float r;
++    __asm__("movaps %1,%0\n\tmulps %2,%0\n\tmulps %3,%0"
++            : "=&x"(r) : "x"(a), "x"(b), "x"(c));
++    return r;
++}
++
++static double from_bits(long i)
++{
++    double d;
++    __asm__("movq %1,%0" : "=x"(d) : "r"(i));
++    return d;
++}
++
++/* the clobbered register is not used for an operand */
++static long not_xmm0(double d)
++{
++    long r;
++    __asm__("sqrtsd %1,%%xmm0\n\tcvtsd2si %1,%0"
++            : "=r"(r) : "x"(d) : "xmm0");
++    return r;
++}
++
++/* a constant input is read from memory */
++static double root_of_2_25(void)
++{
++    double r;
++    __asm__("sqrtsd %1,%0" : "=x"(r) : "x"(2.25));
++    return r;
++}
++
++int main(void)
++{
++    double d = -2.5;
++    long l;
++
++    memcpy(&l, &d, sizeof l);
++    printf("%g %g %g %g %ld\n", root(2.25), add(1.5f, 2.25f),
++           mul(3, 0.5f, 4), from_bits(l), not_xmm0(49));
++    printf("%g\n", root_of_2_25());
++    return 0;
++}
+diff --git a/tests/tests2/226_asm_xmm.expect b/tests/tests2/226_asm_xmm.expect
+new file mode 100644
+index 0000000..c474a43
+--- /dev/null
++++ b/tests/tests2/226_asm_xmm.expect
+@@ -0,0 +1,2 @@
++1.5 3.75 6 -2.5 49
++1.5
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 8ccab15..914523f 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -23,6 +23,7 @@ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 180_asm_imm_addend.test # x86_64 asm
+  SKIP += 176_x86_64_reloc8.test # x86_64 ELF objects
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test # x86_64 ELF objects
++ SKIP += 226_asm_xmm.test # x86_64 asm
+ endif
+ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 85_asm-outside-function.test # x86 asm
+diff --git a/x86_64-gen.c b/x86_64-gen.c
+index 33ead2f..b85fcd9 100644
+--- a/x86_64-gen.c
++++ b/x86_64-gen.c
+@@ -24,7 +24,8 @@
+ 
+ /* number of available registers */
+ #define NB_REGS         25
+-#define NB_ASM_REGS     16
++#define NB_ASM_REGS     24 /* general and xmm0-7 */
++#define NB_ASM_GREGS    16
+ #define CONFIG_TCC_ASM
+ 
+ /* a register can belong to several classes. The classes must be

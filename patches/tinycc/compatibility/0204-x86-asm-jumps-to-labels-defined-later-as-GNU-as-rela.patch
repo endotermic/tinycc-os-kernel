@@ -1,0 +1,509 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 20:02:10 +0200
+Subject: [PATCH] x86 asm: jumps to labels defined later as GNU as relaxes them
+
+        jmp 1f
+        nop
+1:
+
+was "e9 00 00 00 00" with a relocation to the label; GNU as writes
+"eb 01".  A jmp, jcc, loop or jcxz to a label defined later now makes
+the passes of the assembler (see asm_pass) go on, and
+asm_pass_jump() gives its form: the short one when the label is in
+reach, else the long one, whose displacement needs no relocation
+when the label is of the same section (local or global, not weak,
+as GNU as without -mshared).  The first pass of a jump takes the
+short form, the next ones the long one for good if it did not reach,
+so that a jump only grows and the passes end.  The distance is that
+of the pass before; as in GNU as's relax_segment(), the label moved
+as much as the jump, unless an alignment is between them.  The passes
+go on while a jump changes its form or its place, also when an
+alignment keeps the labels where they were.
+
+An error that the jumps before may take away waits for the last
+pass (asm_pass_defer()): a .org backwards, a loop or jcxz out of
+reach while forward jumps before it are long.
+
+Compared with GNU as on 1000 random files of jumps, alignments and
+labels in 64, 32 and 16-bit code.
+---
+ i386-asm.c                             |  34 ++++--
+ tcc.h                                  |   2 +
+ tccasm.c                               | 155 ++++++++++++++++++++++---
+ tests/tests2/273_asm_jump_relax.c      |  60 ++++++++++
+ tests/tests2/273_asm_jump_relax.expect |  12 ++
+ tests/tests2/Makefile                  |   6 +-
+ 6 files changed, 239 insertions(+), 30 deletions(-)
+ create mode 100644 tests/tests2/273_asm_jump_relax.c
+ create mode 100644 tests/tests2/273_asm_jump_relax.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 2b776f3..7aed3ab 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1114,7 +1114,7 @@ static void asm_opcode1(TCCState *s1, int opcode)
+     int op_type[MAX_OPERANDS]; /* decoded op type */
+     int alltypes;   /* OR of all operand types */
+     int autosize;
+-    int opsize, p66, rel8 = 0, addr_prefix = 0;
++    int opsize, p66, rel8 = 0, addr_prefix = 0, jump_target = -1;
+     int segs[MAX_OPERANDS]; /* the segment override of each operand */
+     int rex64, sext;
+     /* the VEX form: the v mnemonic, the index, register and width of the
+@@ -1823,15 +1823,24 @@ again:
+         v += s >= 1;
+     if (nb_ops == 1 && pa->op_type[0] == OPT_DISP8) {
+ 	ElfSym *esym;
+-        int jmp_disp;
++        int jmp_disp, end = ind + 2 + (v >= 0xff);
+ 
+         /* see if we can really generate the jump with a byte offset */
+ 	esym = elfsym(ops[0].e.sym);
+-        if (!esym || esym->st_shndx != cur_text_section->sh_num)
+-            goto no_short_jump;
+-        jmp_disp = ops[0].e.v + esym->st_value - ind - 2 - (v >= 0xff);
++        if (esym && esym->st_shndx == cur_text_section->sh_num) {
++            jmp_disp = ops[0].e.v + esym->st_value - end;
++        } else {
++            /* a label defined later */
++            i = asm_pass_jump(ops[0].e.sym, ops[0].e.v, end, &jmp_disp);
++            if (i != 1) {
++                if (i == 2)
++                    jump_target = jmp_disp;
++                goto no_short_jump;
++            }
++        }
+         if (jmp_disp == (int8_t)jmp_disp) {
+             /* OK to generate jump */
++        short_jump:
+ 	    ops[0].e.sym = 0;
+             ops[0].e.v = jmp_disp;
+ 	    op_type[0] = OP_IM8S;
+@@ -1843,9 +1852,14 @@ again:
+ 	        v = 0xe9;
+ 	    else if (v == 0x70) /* jcc */
+ 	        v += 0x0f10;
+-	    else if (!esym || esym->st_shndx != cur_text_section->sh_num)
++	    else if (jump_target < 0
++                     && (!esym || esym->st_shndx != cur_text_section->sh_num))
+ 	        rel8 = 1; /* loop or jecxz: no long form */
+-	    else
++	    else if (asm_pass_defer()) {
++                /* out of reach while the labels move yet */
++                jump_target = -1, jmp_disp = 0;
++                goto short_jump;
++            } else
+ 	        tcc_error("invalid displacement");
+         }
+     }
+@@ -1942,9 +1956,13 @@ again:
+ #endif
+ 	    } else if (pa->op_type[i] == OPT_DISP || pa->op_type[i] == OPT_DISP8) {
+                 /* rel16 in 16-bit code, unless calll or jmpl */
++                int disp16 = CODE16 ? opsize != 2 : opsize == 1 && !CODE64;
+                 if (rel8)
+                     gen_rel8(ops[i].e.sym, ops[i].e.v);
+-                else if (CODE16 ? opsize != 2 : opsize == 1 && !CODE64)
++                else if (jump_target >= 0) /* a label of the section */
++                    disp16 ? gen_le16(jump_target - ind - 2)
++                           : gen_le32(jump_target - ind - 4);
++                else if (disp16)
+                     gen_disp16(&ops[i].e);
+                 else
+                     gen_disp32(&ops[i].e);
+diff --git a/tcc.h b/tcc.h
+index a66f6e8..123ede9 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -1810,6 +1810,8 @@ ST_FUNC void gen_expr64(ExprValue *pe);
+ /* ------------ i386-asm.c ------------ */
+ ST_FUNC void gen_expr32(ExprValue *pe);
+ ST_FUNC void asm_gen_nops(int n, int after_data);
++ST_FUNC int asm_pass_jump(Sym *sym, int addend, int end, int *disp);
++ST_FUNC int asm_pass_defer(void);
+ ST_FUNC void asm_opcode(TCCState *s1, int opcode);
+ ST_FUNC int asm_parse_regvar(int t);
+ ST_FUNC void asm_compute_constraints(ASMOperand *operands, int nb_operands, int nb_outputs, const uint8_t *clobber_regs, int *pout_reg);
+diff --git a/tccasm.c b/tccasm.c
+index d6557c6..3e3fdbc 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -32,7 +32,7 @@ static Sym* asm_new_label1(TCCState *s1, int label, int is_local, int sh_num, in
+ static int asm_is_local_label(int v);
+ static void asm_pass_predict(Sym *sym, int label);
+ static int asm_pass_resolve(ExprValue *pe, ExprValue *e2);
+-static int asm_pass_lookup(Sym *sym, int *sh_num, int *value);
++static int asm_pass_lookup(Sym *sym, int *sh_num, int *value, int *region);
+ static void asm_pass_label(Sym *sym, int label, int sh_num, int value,
+                            int restore, ElfSym *old, int old_type);
+ static Sym *asm_pass_label_push(int label);
+@@ -406,7 +406,7 @@ static inline void asm_expr_sum(TCCState *s1, ExprValue *pe)
+ 		    pe->sym = NULL;
+ 		} else if (asm_pass_resolve(pe, &e2)) {
+ 		    /* labels of one section, one defined later */
+-		} else if (asm_pass_lookup(e2.sym, &sh2, &v2)
++		} else if (asm_pass_lookup(e2.sym, &sh2, &v2, NULL)
+ 		           && sh2 == cur_text_section->sh_num) {
+ 		    /* When subtracting a defined symbol in current section
+ 		       this actually makes the value PC-relative.  */
+@@ -988,7 +988,7 @@ ST_FUNC void asm_finish(void)
+ 
+ typedef struct AsmPassLabel {
+     Sym *sym;
+-    int label, sh_num, value;
++    int label, sh_num, value, region;
+     int restore, old_sh_num, old_value, old_type; /* the symbol before */
+ } AsmPassLabel;
+ 
+@@ -1005,6 +1005,13 @@ static struct {
+     int nb_pushed;
+     Sym **old_pushed;   /* those of the pass before, made again */
+     int nb_old_pushed;
++    unsigned char *jumps; /* the forms of the jumps to labels defined later */
++    int *jump_ends;     /* where they ended in the pass before */
++    int nb_jumps, jump_n;
++    int jump_changed;   /* a jump got another form or moved */
++    int *regions, nb_regions; /* the alignments so far, per section */
++    int deferred;       /* an error waits for the last pass */
++    int strict;         /* this pass reports it */
+     AsmMacro *macros;   /* the macros before */
+     char *str;          /* an input file in memory, as at the start */
+     /* the state at the start, for the next pass */
+@@ -1025,6 +1032,22 @@ static int asm_is_local_label(int v)
+     return p[0] == 'L' && p[1] == '.' && p[2] == '.' && isnum(p[3]);
+ }
+ 
++/* the alignments of section 'sh' so far in this pass, which GNU as calls
++   regions; 'add' counts one more */
++static int asm_pass_region(int sh, int add)
++{
++    if (!asm_pass.pass)
++        return 0;
++    if (sh >= asm_pass.nb_regions) {
++        int nb = sh + 16;
++        asm_pass.regions = tcc_realloc(asm_pass.regions, nb * sizeof (int));
++        memset(asm_pass.regions + asm_pass.nb_regions, 0,
++               (nb - asm_pass.nb_regions) * sizeof (int));
++        asm_pass.nb_regions = nb;
++    }
++    return asm_pass.regions[sh] += add;
++}
++
+ /* a new label that hides the one before: a numeric local one, or a
+    symbol given a value again ("x = x + 1").  A pass done again makes
+    the same ones as the pass before, which keeps their ELF symbols. */
+@@ -1076,36 +1099,115 @@ static void asm_pass_predict(Sym *sym, int label)
+ 
+ /* section and value of a label: defined, predicted, or a named label
+    the pass before has defined later */
+-static int asm_pass_lookup(Sym *sym, int *sh_num, int *value)
++static int asm_pass_lookup(Sym *sym, int *sh_num, int *value, int *region)
+ {
+     ElfSym *esym = elfsym(sym);
++    AsmPassLabel *d = NULL;
+     int i;
+     if (esym && esym->st_shndx != SHN_UNDEF) {
+         *sh_num = esym->st_shndx, *value = esym->st_value;
++        if (region)
++            *region = asm_pass_region(*sh_num, 0);
+         return 1;
+     }
+     for (i = 0; i < asm_pass.nb_pred; i++)
+-        if (asm_pass.pred[i]->sym == sym) {
+-            *sh_num = asm_pass.pred[i]->sh_num, *value = asm_pass.pred[i]->value;
+-            return 1;
+-        }
++        if (asm_pass.pred[i]->sym == sym)
++            d = asm_pass.pred[i];
+     if (asm_pass.pass >= 2)
+-        for (i = 0; i < asm_pass.nb_defs; i++)
+-            if (asm_pass.defs[i]->sym == sym && !asm_is_local_label(asm_pass.defs[i]->label)) {
+-                *sh_num = asm_pass.defs[i]->sh_num, *value = asm_pass.defs[i]->value;
+-                return 1;
+-            }
+-    return 0;
++        for (i = 0; !d && i < asm_pass.nb_defs; i++)
++            if (asm_pass.defs[i]->sym == sym && !asm_is_local_label(asm_pass.defs[i]->label))
++                d = asm_pass.defs[i];
++    if (!d)
++        return 0;
++    *sh_num = d->sh_num, *value = d->value;
++    if (region)
++        *region = d->region;
++    return 1;
+ }
+ 
+ /* 'pe->sym - e2->sym' with a label not defined yet: a constant if both
+    are in one section; the first pass takes 0 and asks for another */
++#if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
++/* A jmp, jcc, loop or jcxz to a label defined later: as with GNU as, the
++   short form when the label is in reach, else the long one, with its
++   displacement when the label is of this section.  The first pass of a
++   jump takes the short form and the next ones the long one for good if
++   it did not reach: a jump only grows, so the passes end.  The distance
++   is that of the pass before, whose label values these are (the jumps
++   before may have grown since).  The passes go on while a jump changes
++   its form or moves, also when an alignment keeps the labels where they
++   were: the last pass knows them all.  'sym' + 'addend' is the target,
++   'end' the end of the short form.  Returns 1 with the displacement of the
++   short form in *disp, 2 with the offset of the label in the section in
++   *disp, and 0 for a long form with a relocation: a weak label, one of
++   another section or not known yet. */
++ST_FUNC int asm_pass_jump(Sym *sym, int addend, int end, int *disp)
++{
++    int n, sh, val, d, region;
++
++    if (!asm_pass.pass || !sym || sym->a.weak)
++        return 0;
++    if (asm_pass.pass == 1) {
++        asm_pass.again = 1;
++        return 0;
++    }
++    n = asm_pass.jump_n++;
++    if (n >= asm_pass.nb_jumps) {
++        int nb = n < 32 ? 64 : 2 * n;
++        asm_pass.jumps = tcc_realloc(asm_pass.jumps, nb);
++        memset(asm_pass.jumps + asm_pass.nb_jumps, 0, nb - asm_pass.nb_jumps);
++        asm_pass.jump_ends = tcc_realloc(asm_pass.jump_ends, nb * sizeof (int));
++        asm_pass.nb_jumps = nb;
++    }
++    /* 0: not seen yet, 1: short, 2: long for good, 3: no label of this
++       section */
++    if (asm_pass.jumps[n] == 3)
++        return 0;
++    if (!asm_pass_lookup(sym, &sh, &val, &region) || sh != cur_text_section->sh_num) {
++        asm_pass.jumps[n] = 3;
++        return 0;
++    }
++    /* as GNU as: the label moved as much as the jump, unless an alignment
++       is between them; then it is where it was, and a jump that would
++       go backwards keeps its form */
++    if (asm_pass.jumps[n] && region == asm_pass_region(sh, 0))
++        d = val + addend - asm_pass.jump_ends[n];
++    else if ((d = val + addend - end) < 0)
++        d = 0;
++    if (!asm_pass.jumps[n] || asm_pass.jump_ends[n] != end)
++        asm_pass.jump_changed = 1;
++    asm_pass.jump_ends[n] = end;
++    if (asm_pass.jumps[n] == 2 || (asm_pass.jumps[n] == 1 && d != (int8_t)d)) {
++        if (asm_pass.jumps[n] == 1)
++            asm_pass.jump_changed = 1;
++        asm_pass.jumps[n] = 2;
++        *disp = val + addend;
++        return 2;
++    }
++    asm_pass.jumps[n] = 1;
++    *disp = (int8_t)(val + addend - end);
++    return 1;
++}
++#endif
++
++/* An error that labels defined later may cause and the next passes
++   take away (a .org backwards, a loop out of reach while the forward
++   jumps before are long): 1 while it can wait.  Then the passes go on,
++   and the last one reports it. */
++ST_FUNC int asm_pass_defer(void)
++{
++    if (!asm_pass.pass || asm_pass.strict)
++        return 0;
++    asm_pass.deferred = 1;
++    return 1;
++}
++
+ static int asm_pass_resolve(ExprValue *pe, ExprValue *e2)
+ {
+     int s1, v1, s2, v2;
+     if (!asm_pass.pass)
+         return 0;
+-    if (asm_pass_lookup(pe->sym, &s1, &v1) && asm_pass_lookup(e2->sym, &s2, &v2)
++    if (asm_pass_lookup(pe->sym, &s1, &v1, NULL) && asm_pass_lookup(e2->sym, &s2, &v2, NULL)
+         && s1 == s2) {
+         pe->v += v1 - v2;
+         pe->sym = NULL;
+@@ -1131,6 +1233,7 @@ static void asm_pass_label(Sym *sym, int label, int sh_num, int value,
+         restore = 0;
+     d = tcc_malloc(sizeof *d);
+     d->sym = sym, d->label = label, d->sh_num = sh_num, d->value = value;
++    d->region = asm_pass_region(sh_num, 0);
+     d->restore = restore, d->old_type = old_type;
+     d->old_sh_num = old ? old->st_shndx : SHN_UNDEF;
+     d->old_value = old ? old->st_value : 0;
+@@ -1196,6 +1299,9 @@ static void asm_pass_rollback(TCCState *s1)
+     tcc_free(asm_pass.old_pushed);
+     asm_pass.old_pushed = asm_pass.pushed, asm_pass.nb_old_pushed = asm_pass.nb_pushed;
+     asm_pass.pushed = NULL, asm_pass.nb_pushed = 0;
++    asm_pass.jump_n = asm_pass.jump_changed = asm_pass.deferred = 0;
++    if (asm_pass.regions)
++        memset(asm_pass.regions, 0, asm_pass.nb_regions * sizeof (int));
+     /* also the macros it has defined */
+     while (asm_macros && asm_macros != asm_pass.macros)
+         asm_macro_delete(&asm_macros);
+@@ -1218,14 +1324,17 @@ static int asm_pass_next(TCCState *s1)
+     if (asm_pass.pass == 1) {
+         again = asm_pass.again;
+     } else {
+-        /* done when the labels got the values of the pass before */
+-        again = asm_pass.nb_cur != asm_pass.nb_defs;
++        /* done when the labels got the values of the pass before, and
++           the jumps their form and place */
++        again = asm_pass.nb_cur != asm_pass.nb_defs || asm_pass.jump_changed;
+         for (i = 0; !again && i < asm_pass.nb_cur; i++)
+             again = asm_pass.cur[i]->sh_num != asm_pass.defs[i]->sh_num
+                  || asm_pass.cur[i]->value != asm_pass.defs[i]->value;
+         if (again && asm_pass.pass >= ASM_PASS_MAX)
+             tcc_error("cannot resolve the differences of labels defined later");
+     }
++    if (!again && asm_pass.deferred)
++        again = asm_pass.strict = 1;
+     dynarray_reset(&asm_pass.defs, &asm_pass.nb_defs);
+     dynarray_reset(&asm_pass.pred, &asm_pass.nb_pred);
+     if (again) {
+@@ -1248,6 +1357,9 @@ static void asm_pass_free(void)
+     tcc_free(asm_pass.old_pushed);
+     tcc_free(asm_pass.offsets);
+     tcc_free(asm_pass.str);
++    tcc_free(asm_pass.jumps);
++    tcc_free(asm_pass.jump_ends);
++    tcc_free(asm_pass.regions);
+     memset(&asm_pass, 0, sizeof asm_pass);
+ }
+ /* ------------------------------------------------------------------ */
+@@ -1634,6 +1746,8 @@ static void asm_parse_directive(TCCState *s1, int global)
+                         || t == TOK_ASMDIR_p2align || t == TOK_ASMDIR_org;
+ 
+     asm_parse_directive1(s1, global);
++    if (keeps && t != TOK_ASMDIR_org)
++        asm_pass_region(sec->sh_num, 1);
+     if (cur_text_section != sec || ind == ind0)
+         return;
+     if (!keeps || sec->asm_data_end == ind0 + 1)
+@@ -2112,8 +2226,11 @@ static void asm_parse_directive1(TCCState *s1, int global)
+ 		  expect("constant or same-section symbol");
+ 		n += esym->st_value;
+ 	    }
+-            if (n < ind)
+-                tcc_error("attempt to .org backwards");
++            if (n < ind) {
++                if (!asm_pass_defer())
++                    tcc_error("attempt to .org backwards");
++                n = ind;
++            }
+             v = c = 0;
+             size = n - ind;
+             goto zero_pad;
+diff --git a/tests/tests2/273_asm_jump_relax.c b/tests/tests2/273_asm_jump_relax.c
+new file mode 100644
+index 0000000..8849e26
+--- /dev/null
++++ b/tests/tests2/273_asm_jump_relax.c
+@@ -0,0 +1,60 @@
++/* jumps to labels defined later: the short form when it reaches, else
++   the long one without relocation, as with GNU as */
++#include <stdio.h>
++
++#ifdef __leading_underscore
++# define _ "_"
++#else
++# define _
++#endif
++#ifdef __x86_64__
++# define CODE ".code64\n"
++#else
++# define CODE ".code32\n"
++#endif
++
++#define ITEMS \
++    I(near, "jmp 1f\nnop\n1: ret") \
++    I(far, "jmp 1f\n.skip 200, 0xcc\n1: ret") \
++    I(jcc, "jz 1f\n.skip 127, 0xcc\n1: jz 2f\n.skip 128, 0xcc\n2: ret") \
++    I(named, "jmp .Lnamed273\n.skip 3, 0xcc\n.Lnamed273: ret") \
++    I(global, "jmp " _"t273_g\nnop\n.globl " _"t273_g\n" _"t273_g: ret") \
++    I(loop, "loop 1f\n.skip 100, 0xcc\n1: ret") \
++    I(chain, "jz 3f\njz 3f\n.skip 122, 0xcc\n2: .skip 1, 0xcc\n3: ret") \
++    I(align, "jz 1f\n.p2align 5, 0xcc\n.skip 100, 0xcc\n1: ret") \
++    I(region, "jz 1f\njz 1f\njmp 1f\n.skip 117, 0xcc\n.p2align 4, 0xcc\n" \
++              "jz 1f\n1: ret") \
++    I(org, "jmp 1f\n.skip 120, 0xcc\n.org 125\n1: ret") \
++    I(back, "1: ret\njmp 2f\n.skip 100, 0xcc\n2: .skip 21, 0xcc\nloop 1b") \
++    I(code16, ".code16\njmp 1f\njz 1f\n.skip 200, 0xcc\n1: ret\n" CODE)
++
++#define I(n, s) extern unsigned char n[], n##_end[];
++ITEMS
++#undef I
++#define I(n, s) ".section .text.t273_" #n ",\"ax\",@progbits\n" \
++                _#n ":\n" s "\n" _#n "_end:\n"
++__asm__(ITEMS ".text\n");
++#undef I
++
++/* the bytes, a run of 3 or more of one as a count */
++static void dump(const char *s, unsigned char *p, unsigned char *e)
++{
++    unsigned char *q;
++    printf("%s:", s);
++    for (; p < e; p = q) {
++        for (q = p; q < e && *q == *p; q++)
++            ;
++        if (q - p >= 3)
++            printf(" %02x*%d", *p, (int)(q - p));
++        else
++            q = p + 1, printf(" %02x", *p);
++    }
++    printf("\n");
++}
++
++int main(void)
++{
++#define I(n, s) dump(#n, n, n##_end);
++    ITEMS
++    return 0;
++}
+diff --git a/tests/tests2/273_asm_jump_relax.expect b/tests/tests2/273_asm_jump_relax.expect
+new file mode 100644
+index 0000000..ea129c9
+--- /dev/null
++++ b/tests/tests2/273_asm_jump_relax.expect
+@@ -0,0 +1,12 @@
++near: eb 01 90 c3
++far: e9 c8 00*3 cc*200 c3
++jcc: 74 7f cc*127 0f 84 80 00*3 cc*128 c3
++named: eb 03 cc*3 c3
++global: eb 01 90 c3
++loop: e2 64 cc*100 c3
++chain: 74 7d 74 7b cc*123 c3
++align: 0f 84 7e 00*3 cc*126 c3
++region: 0f 84 7c 00*3 74 7a eb 78 cc*118 74 00 c3
++org: eb 7b cc*120 00*3 c3
++back: c3 eb 64 cc*121 e2 82
++code16: e9 cc 00 0f 84 c8 00 cc*200 c3
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 1c8ac13..fd017e8 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -45,7 +45,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
+- SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 271_asm_later_labels.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test # x86 asm
++ SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 271_asm_later_labels.test 273_asm_jump_relax.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test # x86 asm
+  SKIP += 255_output_asm.test 256_output_asm_text.test # -S on x86 only
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf
+@@ -90,7 +90,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 212_builtin_trap.test # fork
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+  SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
+- SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test # ELF sections
++ SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test # ELF sections
+  SKIP += 257_int128.test # no __int128
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+@@ -106,7 +106,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 266_x86_64_reloc32.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
+- SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test # ELF sections
++ SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test # ELF sections
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+ endif
+ ifeq ($(CONFIG_pie),yes)

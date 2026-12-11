@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 12:00:37 +0200
+Subject: [PATCH] x86-asm: register forms of movaps and movups
+
+The source of the load forms was OPT_EA | OPT_REG32 instead of
+OPT_EA | OPT_SSE, so "movaps %xmm1, %xmm2" was "bad operand", and
+"movaps %eax, %xmm1" was accepted and assembled as movaps %xmm0, %xmm1.
+The store forms had the same OPT_REG32 in their destination.
+---
+ i386-asm.h                         | 8 ++++----
+ tests/asmtest.S                    | 7 +++++++
+ tests/tests2/159_x86_64_asm.c      | 4 +++-
+ tests/tests2/159_x86_64_asm.expect | 2 ++
+ x86_64-asm.h                       | 8 ++++----
+ 5 files changed, 20 insertions(+), 9 deletions(-)
+
+diff --git a/i386-asm.h b/i386-asm.h
+index 107fd3d..5381ae1 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -457,10 +457,10 @@ ALT(DEF_ASM_OP2(psrlq, 0x0f73, 2, OPC_MODRM, OPT_IM8, OPT_MMXSSE ))
+     /* sse */
+     DEF_ASM_OP1(ldmxcsr, 0x0fae, 2, OPC_MODRM, OPT_EA)
+     DEF_ASM_OP1(stmxcsr, 0x0fae, 3, OPC_MODRM, OPT_EA)
+-    DEF_ASM_OP2(movups, 0x0f10, 0, OPC_MODRM, OPT_EA | OPT_REG32, OPT_SSE )
+-ALT(DEF_ASM_OP2(movups, 0x0f11, 0, OPC_MODRM, OPT_SSE, OPT_EA | OPT_REG32 ))
+-    DEF_ASM_OP2(movaps, 0x0f28, 0, OPC_MODRM, OPT_EA | OPT_REG32, OPT_SSE )
+-ALT(DEF_ASM_OP2(movaps, 0x0f29, 0, OPC_MODRM, OPT_SSE, OPT_EA | OPT_REG32 ))
++    DEF_ASM_OP2(movups, 0x0f10, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )
++ALT(DEF_ASM_OP2(movups, 0x0f11, 0, OPC_MODRM, OPT_SSE, OPT_EA ))
++    DEF_ASM_OP2(movaps, 0x0f28, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )
++ALT(DEF_ASM_OP2(movaps, 0x0f29, 0, OPC_MODRM, OPT_SSE, OPT_EA ))
+     DEF_ASM_OP2(movhps, 0x0f16, 0, OPC_MODRM, OPT_EA | OPT_REG32, OPT_SSE )
+ ALT(DEF_ASM_OP2(movhps, 0x0f17, 0, OPC_MODRM, OPT_SSE, OPT_EA | OPT_REG32 ))
+     DEF_ASM_OP2(addps, 0x0f58, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )
+diff --git a/tests/asmtest.S b/tests/asmtest.S
+index 7f31ce5..6068897 100644
+--- a/tests/asmtest.S
++++ b/tests/asmtest.S
+@@ -955,6 +955,13 @@ overrideme:
+     movq %xmm4, (%rsi)
+ #endif
+ 
++    movaps %xmm1, %xmm2
++    movaps (%eax), %xmm3
++    movaps %xmm4, (%ebx)
++    movups %xmm5, %xmm6
++    movups (%ecx), %xmm7
++    movups %xmm0, (%edx)
++
+ #define TEST_MMX_SSE(insn) \
+     insn %mm1, %mm2; \
+     insn %xmm2, %xmm3; \
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 79d2f8d..227ca50 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -9,7 +9,9 @@
+ #endif
+ 
+ #define INSNS \
+-    I(swapgs, "swapgs")
++    I(swapgs, "swapgs") \
++    I(movaps, "movaps %xmm1,%xmm2") \
++    I(movups, "movups %xmm3,%xmm4")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 4c16099..4bcb049 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -1 +1,3 @@
+ swapgs: 0f 01 f8
++movaps %xmm1,%xmm2: 0f 28 d1
++movups %xmm3,%xmm4: 0f 10 e3
+diff --git a/x86_64-asm.h b/x86_64-asm.h
+index d671243..7c4a488 100644
+--- a/x86_64-asm.h
++++ b/x86_64-asm.h
+@@ -500,10 +500,10 @@ ALT(DEF_ASM_OP2(psrlq, 0x0f73, 2, OPC_MODRM, OPT_IM8, OPT_MMXSSE ))
+     /* sse */
+     DEF_ASM_OP1(ldmxcsr, 0x0fae, 2, OPC_MODRM, OPT_EA)
+     DEF_ASM_OP1(stmxcsr, 0x0fae, 3, OPC_MODRM, OPT_EA)
+-    DEF_ASM_OP2(movups, 0x0f10, 0, OPC_MODRM, OPT_EA | OPT_REG32, OPT_SSE )
+-ALT(DEF_ASM_OP2(movups, 0x0f11, 0, OPC_MODRM, OPT_SSE, OPT_EA | OPT_REG32 ))
+-    DEF_ASM_OP2(movaps, 0x0f28, 0, OPC_MODRM, OPT_EA | OPT_REG32, OPT_SSE )
+-ALT(DEF_ASM_OP2(movaps, 0x0f29, 0, OPC_MODRM, OPT_SSE, OPT_EA | OPT_REG32 ))
++    DEF_ASM_OP2(movups, 0x0f10, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )
++ALT(DEF_ASM_OP2(movups, 0x0f11, 0, OPC_MODRM, OPT_SSE, OPT_EA ))
++    DEF_ASM_OP2(movaps, 0x0f28, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )
++ALT(DEF_ASM_OP2(movaps, 0x0f29, 0, OPC_MODRM, OPT_SSE, OPT_EA ))
+     DEF_ASM_OP2(movhps, 0x0f16, 0, OPC_MODRM, OPT_EA | OPT_REG32, OPT_SSE )
+ ALT(DEF_ASM_OP2(movhps, 0x0f17, 0, OPC_MODRM, OPT_SSE, OPT_EA | OPT_REG32 ))
+     DEF_ASM_OP2(addps, 0x0f58, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )

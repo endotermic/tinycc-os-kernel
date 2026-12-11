@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 11:39:42 +0200
+Subject: [PATCH] tccgen: a local may be known to hold the address of a global
+
+    int *p = &counter;
+    asm("incl %a0" : : "i"(p));
+
+failed with "asm constraint 0 ('i') could not be satisfied", and "if
+(!p)" kept its branch.  A local whose last store was the address of
+a symbol of file scope (plus a constant) now holds it as a known
+value, like a number: a test of it folds (the address is not null),
+and it satisfies an "i" asm operand.  Not for the address of a static
+local or of a string literal, whose symbol is popped with its block,
+and only in a variable of the size of an address.
+---
+ tccgen.c                              | 25 ++++++++++++-----
+ tests/tests2/302_known_address.c      | 39 +++++++++++++++++++++++++++
+ tests/tests2/302_known_address.expect |  1 +
+ 3 files changed, 59 insertions(+), 6 deletions(-)
+ create mode 100644 tests/tests2/302_known_address.c
+ create mode 100644 tests/tests2/302_known_address.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 1a57e2f..134539f 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -4238,7 +4238,7 @@ static void gen_assign_cast(CType *dt)
+ #define KNOWN_MAX 16
+ struct known {
+     int n;
+-    struct { Sym *s; int64_t v; } e[KNOWN_MAX];
++    struct { Sym *s; int64_t v; Sym *sym; } e[KNOWN_MAX]; /* sym + v */
+ };
+ static struct known known; /* at the current point */
+ 
+@@ -4287,7 +4287,8 @@ static void known_and(struct known *a, struct known *b)
+ {
+     int i, j, n = 0;
+     for (i = 0; i < a->n; i++)
+-        if ((j = known_find(b, a->e[i].s)) >= 0 && b->e[j].v == a->e[i].v)
++        if ((j = known_find(b, a->e[i].s)) >= 0 && b->e[j].v == a->e[i].v
++            && b->e[j].sym == a->e[i].sym)
+             a->e[n++] = a->e[i];
+     a->n = n;
+ }
+@@ -4347,7 +4348,9 @@ ST_FUNC void kval(SValue *sv)
+         sv->r = VT_CONST | VT_NONCONST;
+         sv->r2 = VT_CONST;
+         sv->c.i = known.e[i].v;
+-        sv->sym = NULL;
++        sv->sym = known.e[i].sym;
++        if (sv->sym)
++            sv->r |= VT_SYM;
+     }
+ }
+ 
+@@ -4362,7 +4365,7 @@ ST_FUNC void kinval(SValue *sv)
+ /* the store of vtop to vtop[-1] */
+ static void known_store(void)
+ {
+-    Sym *s = klocal(vtop - 1);
++    Sym *s = klocal(vtop - 1), *sym;
+     int t, i;
+     int64_t v;
+ 
+@@ -4370,9 +4373,19 @@ static void known_store(void)
+         return;
+     known_forget(s);
+     t = vtop->type.t & VT_BTYPE;
+-    if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) != VT_CONST
++    if (t == VT_FUNC)
++        t = VT_PTR; /* a function's address */
++    if ((vtop->r & (VT_VALMASK | VT_LVAL)) != VT_CONST
+         || !(is_integer_btype(t) || t == VT_PTR) || known.n == KNOWN_MAX)
+         return;
++    /* or the address of a symbol of file scope, which any variable
++       holding it outlives (not a static local's or a string's), in a
++       variable of the size of an address */
++    sym = vtop->r & VT_SYM ? vtop->sym : NULL;
++    if (sym && (sym->v >= SYM_FIRST_ANOM || !(sym->r & VT_SYM)
++                || sym->sym_scope || btype_size(t) != PTR_SIZE
++                || btype_size(s->type.t & VT_BTYPE) != PTR_SIZE))
++        return;
+     /* the value as the variable holds it */
+     v = vtop->c.i, t = s->type.t;
+     switch (t & VT_BTYPE) {
+@@ -4385,7 +4398,7 @@ static void known_store(void)
+     case VT_INT: v = t & VT_UNSIGNED ? (int64_t)(uint32_t)v : (int64_t)(int32_t)v; break;
+     }
+     i = known.n++;
+-    known.e[i].s = s, known.e[i].v = v;
++    known.e[i].s = s, known.e[i].v = v, known.e[i].sym = sym;
+ }
+ 
+ ST_FUNC void vstore(void)
+diff --git a/tests/tests2/302_known_address.c b/tests/tests2/302_known_address.c
+new file mode 100644
+index 0000000..f16981e
+--- /dev/null
++++ b/tests/tests2/302_known_address.c
+@@ -0,0 +1,39 @@
++/* a local that holds the address of a symbol of file scope is that
++   address where it is read */
++#include <stdio.h>
++
++extern int undefined_fn(void);
++int g, arr[4], n = 1;
++static void cb(void) {}
++
++int main(void)
++{
++    int *p = &g, *q;
++    void (*fn)(void) = cb;
++    const char *s = "s";
++    long a = (long)&arr[1];
++
++    if (!p || !fn || !a)
++        undefined_fn();
++    if (n)
++        q = &arr[2];
++    else
++        q = &arr[2];
++    if (q == 0)
++        undefined_fn();
++#if defined __x86_64__
++    __asm__("lea %a1, %0" : "=r"(a) : "i"(q));
++#elif defined __i386__
++    __asm__("mov %1, %0" : "=r"(a) : "i"(q));
++#else
++    a = (long)q;
++#endif
++    printf("%d %d", a == (long)&arr[2], q == &arr[2]);
++    q = n ? &g : arr;
++    {
++        static int sl;
++        p = &sl;
++    }
++    printf(" %d %d %d\n", q == &g, p != 0, s != 0);
++    return 0;
++}
+diff --git a/tests/tests2/302_known_address.expect b/tests/tests2/302_known_address.expect
+new file mode 100644
+index 0000000..ac7d099
+--- /dev/null
++++ b/tests/tests2/302_known_address.expect
+@@ -0,0 +1 @@
++1 1 1 1 1

@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 14:50:07 +0200
+Subject: [PATCH] x86-asm: "m" inputs without a register for their address
+
+An "m" input reached through a pointer kept on the stack needs a
+register for the address; when none was left the constraint could not
+be satisfied (busybox's i386 comba multiply: three outputs, two
+clobbers and two such inputs).  The value is now copied to the stack
+before the asm and the copy is the operand.
+---
+ i386-asm.c                                 | 28 ++++++++++
+ tests/tests2/244_asm_mem_input_copy.c      | 62 ++++++++++++++++++++++
+ tests/tests2/244_asm_mem_input_copy.expect |  2 +
+ tests/tests2/Makefile                      |  2 +-
+ 4 files changed, 93 insertions(+), 1 deletion(-)
+ create mode 100644 tests/tests2/244_asm_mem_input_copy.c
+ create mode 100644 tests/tests2/244_asm_mem_input_copy.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 2a2f659..1946c1d 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -2196,6 +2196,12 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
+                         if (!(regs_allocated[reg] & REG_IN_MASK))
+                             goto reg_found1;
+                     }
++                    /* none left: an input is copied to the stack below */
++                    if (j >= nb_outputs && !op->is_rw
++                        && (op->vt->type.t & VT_BTYPE) != VT_STRUCT) {
++                        op->is_memory = 2;
++                        break;
++                    }
+                     goto try_next;
+                 reg_found1:
+                     /* now we can reload in the register */
+@@ -2218,6 +2224,28 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
+         }
+     }
+ 
++    /* the "m" inputs without a register for their address: the value is
++       copied to the stack, which is the operand.  All registers are free
++       (save_regs(0) before the asm). */
++    for(i = nb_outputs; i < nb_operands; i++) {
++        CType type;
++        int size, align;
++        op = &operands[i];
++        if (op->is_memory != 2)
++            continue;
++        type = op->vt->type;
++        type.t &= ~VT_CONSTANT;
++        size = type_size(&type, &align);
++        loc = (loc - size) & -align;
++        vset(&type, VT_LOCAL | VT_LVAL, loc);
++        vpushv(op->vt);
++        vstore();
++        vpop();
++        op->vt->r = VT_LOCAL | VT_LVAL;
++        op->vt->c.i = loc;
++        op->is_memory = 0;
++    }
++
+     /* compute out_reg. It is used to store outputs registers to memory
+        locations references by pointers (VT_LLOCAL case) */
+     *pout_reg = -1;
+diff --git a/tests/tests2/244_asm_mem_input_copy.c b/tests/tests2/244_asm_mem_input_copy.c
+new file mode 100644
+index 0000000..7cd0cb5
+--- /dev/null
++++ b/tests/tests2/244_asm_mem_input_copy.c
+@@ -0,0 +1,62 @@
++/* "m" inputs reached through pointers when no register is left for
++   their address: the values are copied to the stack (busybox's comba
++   multiply on i386) */
++#include <stdio.h>
++#include <string.h>
++
++#ifdef __x86_64__
++typedef unsigned long u;
++#define CLOBBERS "rax", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", \
++                 "r12", "r13", "r14"
++#define MULADD "movq %6,%%rax; mulq %7; addq %%rax,%0; adcq %%rdx,%1; adcq $0,%2"
++#define COPY "movq %6,%0; movl %7,%1; movq %8,%2"
++#else
++typedef unsigned u;
++#define CLOBBERS "eax", "edx"
++#define MULADD "movl %6,%%eax; mull %7; addl %%eax,%0; adcl %%edx,%1; adcl $0,%2"
++#define COPY "movl %6,%0; movl %7,%1; movl %8,%2"
++#endif
++
++/* c2:c1:c0 = the sum of x[k] * y[n-1-k] */
++void muladd(u *r, const u *x, const u *y, int n)
++{
++    u c0 = 0, c1 = 0, c2 = 0;
++    const u *tmpx = x, *tmpy = y + n - 1;
++    int k;
++    for (k = 0; k < n; k++)
++        __asm__(MULADD : "=r"(c0), "=r"(c1), "=r"(c2)
++                : "0"(c0), "1"(c1), "2"(c2), "m"(*tmpx++), "m"(*tmpy--)
++                : CLOBBERS);
++    r[0] = c0, r[1] = c1, r[2] = c2;
++}
++
++/* a long long, a float and a double (their low words on i386) */
++void copy(u *r, const long long *p, const float *f, const double *d, int n)
++{
++    u a = 0, c = 0;
++    unsigned b = 0;
++    int k;
++    for (k = 0; k < n; k++)
++        __asm__(COPY : "=r"(a), "=r"(b), "=r"(c)
++                : "0"(a), "1"(b), "2"(c), "m"(*p++), "m"(*f++), "m"(*d++)
++                : CLOBBERS);
++    r[0] = a, r[1] = b, r[2] = c;
++}
++
++int main(void)
++{
++    u x[3] = { -1, -1, -1 }, y[3] = { -1, -1, -1 }, r[3];
++    long long ll[2] = { 1, 0x123456789abcdefLL };
++    float f[2] = { 1, 2.5f };
++    double d[2] = { 1, 0.1 };
++    unsigned fb;
++    u db;
++
++    muladd(r, x, y, 3);
++    /* 3 * (2^w - 1)^2 = 2 * 2^2w + (2^w - 6) * 2^w + 3 */
++    printf("%d %d %d\n", (int)r[2], (int)-r[1], (int)r[0]);
++    copy(r, ll, f, d, 2);
++    memcpy(&fb, &f[1], 4), memcpy(&db, &d[1], sizeof db);
++    printf("%d %d %d\n", r[0] == (u)ll[1], r[1] == fb, r[2] == db);
++    return 0;
++}
+diff --git a/tests/tests2/244_asm_mem_input_copy.expect b/tests/tests2/244_asm_mem_input_copy.expect
+new file mode 100644
+index 0000000..0bce921
+--- /dev/null
++++ b/tests/tests2/244_asm_mem_input_copy.expect
+@@ -0,0 +1,2 @@
++2 6 3
++1 1 1
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index f2bbbe5..d22f22e 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -38,7 +38,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
+- SKIP += 234_asm_word_sym.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test # x86 asm
++ SKIP += 234_asm_word_sym.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test # x86 asm
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf
+  SKIP += 225_asm_flag_output.test # x86 asm

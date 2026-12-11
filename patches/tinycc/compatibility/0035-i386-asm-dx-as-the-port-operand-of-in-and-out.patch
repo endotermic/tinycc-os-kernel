@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 14:02:35 +0200
+Subject: [PATCH] i386-asm: "(%dx)" as the port operand of in and out
+
+    inl (%dx), %eax
+
+was "register expected".  GNU as takes "(%dx)" for "%dx" in the
+instructions with a port operand.
+---
+ i386-asm.c                       | 12 ++++++++++++
+ tests/tests2/189_asm_data.c      |  4 +++-
+ tests/tests2/189_asm_data.expect |  2 ++
+ 3 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 2c16624..83530e1 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -462,6 +462,18 @@ static void parse_operand(TCCState *s1, Operand *op)
+         if (tok == '(') {
+ 	    unsigned int type = 0;
+             next();
++            if (tok == '%' && !op->e.v && !op->e.sym) {
++                next();
++                if (tok == TOK_ASM_dx) {
++                    /* "inl (%dx), %eax": the port, as %dx */
++                    next();
++                    skip(')');
++                    op->type = OP_DX | indir;
++                    op->reg = TREG_XDX;
++                    return;
++                }
++                unget_tok('%');
++            }
+             if (tok != ',') {
+                 op->reg = asm_parse_reg(&type);
+             }
+diff --git a/tests/tests2/189_asm_data.c b/tests/tests2/189_asm_data.c
+index 738bcca..434802f 100644
+--- a/tests/tests2/189_asm_data.c
++++ b/tests/tests2/189_asm_data.c
+@@ -17,7 +17,9 @@
+     I(merge, ".pushsection .rodata.m,\"aMS\",@progbits,1\n.popsection\n.byte 1") \
+     I(seg1, "ds\nnop") \
+     I(seg2, "ds nop") \
+-    I(seg3, "fs lodsb")
++    I(seg3, "fs lodsb") \
++    I(port1, "inl (%dx), %eax") \
++    I(port2, "outb %al, (%dx)")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ ITEMS
+diff --git a/tests/tests2/189_asm_data.expect b/tests/tests2/189_asm_data.expect
+index 7e2f949..ebb9c93 100644
+--- a/tests/tests2/189_asm_data.expect
++++ b/tests/tests2/189_asm_data.expect
+@@ -9,3 +9,5 @@ ds
+ nop: 3e 90
+ ds nop: 3e 90
+ fs lodsb: 64 ac
++inl (%dx), %eax: ed
++outb %al, (%dx): ee

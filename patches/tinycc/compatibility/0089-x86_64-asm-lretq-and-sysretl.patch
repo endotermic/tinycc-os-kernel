@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 17:10:13 +0200
+Subject: [PATCH] x86_64-asm: lretq and sysretl
+
+The far return with a 64-bit operand size (REX.W CB, CA iw) and the
+explicit name of the 32-bit sysret.
+---
+ tests/tests2/159_x86_64_asm.c      | 5 ++++-
+ tests/tests2/159_x86_64_asm.expect | 3 +++
+ x86_64-asm.h                       | 3 +++
+ 3 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 50c1a3a..9a2f922 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -71,7 +71,10 @@
+     I(rdgsbase, "rdgsbase %rcx") \
+     I(wrfsbase, "wrfsbase %r15") \
+     I(wrgsbase1, "wrgsbase %edx") \
+-    I(wrgsbase2, "wrgsbase %rdx")
++    I(wrgsbase2, "wrgsbase %rdx") \
++    I(lretq1, "lretq") \
++    I(lretq2, "lretq $8") \
++    I(sysretl, "sysretl")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 70d30ee..68a07ae 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -61,3 +61,6 @@ rdgsbase %rcx: f3 48 0f ae c9
+ wrfsbase %r15: f3 49 0f ae d7
+ wrgsbase %edx: f3 0f ae da
+ wrgsbase %rdx: f3 48 0f ae da
++lretq: 48 cb
++lretq $8: 48 ca 08 00
++sysretl: 0f 07
+diff --git a/x86_64-asm.h b/x86_64-asm.h
+index f13d0b1..4a976d7 100644
+--- a/x86_64-asm.h
++++ b/x86_64-asm.h
+@@ -122,6 +122,7 @@ ALT(DEF_ASM_OP2(lzcntw, 0xf30fbd, 0, OPC_MODRM | OPC_WLX, OPT_REGW | OPT_EA, OPT
+ 
+      DEF_ASM_OP0(syscall, 0x0f05)
+      DEF_ASM_OP0(sysret, 0x0f07)
++     DEF_ASM_OP0(sysretl, 0x0f07)
+      DEF_ASM_OP0L(sysretq, 0x480f07, 0, 0)
+      DEF_ASM_OP0(ud2, 0x0f0b)
+ 
+@@ -264,6 +265,8 @@ ALT(DEF_ASM_OP1(retq, 0xc2, 0, 0, OPT_IM16))
+ ALT(DEF_ASM_OP1(ret, 0xc2, 0, 0, OPT_IM16))
+     DEF_ASM_OP0(lret, 0xcb)
+ ALT(DEF_ASM_OP1(lret, 0xca, 0, 0, OPT_IM16))
++    DEF_ASM_OP0(lretq, 0x48cb)
++ALT(DEF_ASM_OP1(lretq, 0x48ca, 0, 0, OPT_IM16))
+ 
+ ALT(DEF_ASM_OP1(jo, 0x70, 0, OPC_TEST, OPT_DISP8))
+     DEF_ASM_OP1(loopne, 0xe0, 0, 0, OPT_DISP8)

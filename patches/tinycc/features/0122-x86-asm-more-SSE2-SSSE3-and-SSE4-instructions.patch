@@ -1,0 +1,403 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 11:28:47 +0200
+Subject: [PATCH] x86-asm: more SSE2, SSSE3 and SSE4 instructions
+
+movdqa, movdqu, movapd, movupd, movntdq, movlhps, the double precision
+arithmetic and logic, andnps, orps, the unpacks, shufpd, paddq, psubq,
+pmulhuw, pmuludq, psadbw, pinsrw, pextrw, punpck[lh]qdq, pshufd/hw/lw,
+pslldq, psrldq, the SSSE3 horizontal adds, pmaddubsw, psign* and pabs*,
+and SSE4.1 pinsrb/q, pextrb/q, ptest, pmovsx*, pmovzx*, pmuldq,
+pcmpeqq, packusdw, the min and max forms, pmulld and pblendw, and
+SSE4.2 pcmpgtq.  The Linux kernel has them, and their VEX forms, in
+lib/crypto/x86.
+---
+ i386-asm.h                      |  81 ++++++++++++++++++-
+ tests/tests2/238_x86_sse.c      | 133 ++++++++++++++++++++++++++++++++
+ tests/tests2/238_x86_sse.expect |  97 +++++++++++++++++++++++
+ tests/tests2/Makefile           |   2 +-
+ 4 files changed, 311 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/238_x86_sse.c
+ create mode 100644 tests/tests2/238_x86_sse.expect
+
+diff --git a/i386-asm.h b/i386-asm.h
+index cf78356..dbe7577 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -555,6 +555,7 @@ ALT(DEF_ASM_OP2(movq, 0x0f7e, 0, OPC_MODRM, OPT_MMXSSE, OPT_EA | OPT_REG64 ))
+     DEF_ASM_OP2(paddb, 0x0ffc, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(paddw, 0x0ffd, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(paddd, 0x0ffe, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(paddq, 0x0fd4, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(paddsb, 0x0fec, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(paddsw, 0x0fed, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(paddusb, 0x0fdc, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+@@ -570,6 +571,12 @@ ALT(DEF_ASM_OP2(movq, 0x0f7e, 0, OPC_MODRM, OPT_MMXSSE, OPT_EA | OPT_REG64 ))
+     DEF_ASM_OP2(pmaddwd, 0x0ff5, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(pmulhw, 0x0fe5, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(pmullw, 0x0fd5, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(pmulhuw, 0x0fe4, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(pmuludq, 0x0ff4, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(psadbw, 0x0ff6, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP3(pinsrw, 0x0fc4, 0, OPC_MODRM, OPT_IM8, OPT_EA | OPT_REG32, OPT_MMXSSE )
++    DEF_ASM_OP3(pextrw, 0x0fc5, 0, OPC_MODRM, OPT_IM8, OPT_MMXSSE, OPT_REG32 )
++ALT(DEF_ASM_OP3(pextrw, 0x6615, 0, OPC_MODRM | OPC_0F3A, OPT_IM8, OPT_SSE, OPT_EA ))
+     DEF_ASM_OP2(por, 0x0feb, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(psllw, 0x0ff1, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+ ALT(DEF_ASM_OP2(psllw, 0x0f71, 6, OPC_MODRM, OPT_IM8, OPT_MMXSSE ))
+@@ -590,6 +597,7 @@ ALT(DEF_ASM_OP2(psrlq, 0x0f73, 2, OPC_MODRM, OPT_IM8, OPT_MMXSSE ))
+     DEF_ASM_OP2(psubb, 0x0ff8, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(psubw, 0x0ff9, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(psubd, 0x0ffa, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
++    DEF_ASM_OP2(psubq, 0x0ffb, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(psubsb, 0x0fe8, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(psubsw, 0x0fe9, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+     DEF_ASM_OP2(psubusb, 0x0fd8, 0, OPC_MODRM, OPT_EA | OPT_MMXSSE, OPT_MMXSSE )
+@@ -637,20 +645,91 @@ ALT(DEF_ASM_OP2(cvtsd2si, 0xf20f2d, 0, OPC_MODRM | OPC_48, OPT_EA | OPT_SSE, OPT
+     DEF_ASM_OP2(subps, 0x0f5c, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE )
+     DEF_ASM_OP2(xorps, 0x0f57, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(movhlps, 0x0f12, 0, OPC_MODRM, OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(movlhps, 0x0f16, 0, OPC_MODRM, OPT_SSE, OPT_SSE)
+     DEF_ASM_OP3(shufps, 0x0fc6, 0, OPC_MODRM, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(andnps, 0x0f55, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(orps, 0x0f56, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(unpcklps, 0x0f14, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(unpckhps, 0x0f15, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
+ 
+     /* sse2 */
++    DEF_ASM_OP2(movdqa, 0x660f6f, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++ALT(DEF_ASM_OP2(movdqa, 0x660f7f, 0, OPC_MODRM, OPT_SSE, OPT_EA))
++    DEF_ASM_OP2(movdqu, 0xf30f6f, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++ALT(DEF_ASM_OP2(movdqu, 0xf30f7f, 0, OPC_MODRM, OPT_SSE, OPT_EA))
++    DEF_ASM_OP2(movapd, 0x660f28, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++ALT(DEF_ASM_OP2(movapd, 0x660f29, 0, OPC_MODRM, OPT_SSE, OPT_EA))
++    DEF_ASM_OP2(movupd, 0x660f10, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++ALT(DEF_ASM_OP2(movupd, 0x660f11, 0, OPC_MODRM, OPT_SSE, OPT_EA))
++    DEF_ASM_OP2(movntdq, 0x660fe7, 0, OPC_MODRM, OPT_SSE, OPT_EA)
+     DEF_ASM_OP2(andpd, 0x660f54, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(andnpd, 0x660f55, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(orpd, 0x660f56, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(xorpd, 0x660f57, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(addpd, 0x660f58, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(mulpd, 0x660f59, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(subpd, 0x660f5c, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(divpd, 0x660f5e, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(unpcklpd, 0x660f14, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(unpckhpd, 0x660f15, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP3(shufpd, 0x660fc6, 0, OPC_MODRM, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(sqrtsd, 0xf20f51, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(punpcklqdq, 0x660f6c, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(punpckhqdq, 0x660f6d, 0, OPC_MODRM, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP3(pshufd, 0x660f70, 0, OPC_MODRM, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP3(pshufhw, 0xf30f70, 0, OPC_MODRM, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP3(pshuflw, 0xf20f70, 0, OPC_MODRM, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pslldq, 0x660f73, 7, OPC_MODRM, OPT_IM8, OPT_SSE)
++    DEF_ASM_OP2(psrldq, 0x660f73, 3, OPC_MODRM, OPT_IM8, OPT_SSE)
+ 
+     /* ssse3 */
+     DEF_ASM_OP2(pshufb, 0x6600, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(phaddw, 0x6601, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(phaddd, 0x6602, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmaddubsw, 0x6604, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(psignb, 0x6608, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(psignw, 0x6609, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(psignd, 0x660a, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pabsb, 0x661c, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pabsw, 0x661d, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pabsd, 0x661e, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP3(palignr, 0x660f, 0, OPC_MODRM | OPC_0F3A, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+ 
+-    /* sse4.1; the blends also as "op %xmm0,src,dst" (asm_opcode()) */
++    /* sse4.1 (pcmpgtq: sse4.2); the blends also as "op %xmm0,src,dst" (asm_opcode()) */
++    DEF_ASM_OP3(pinsrb, 0x6620, 0, OPC_MODRM | OPC_0F3A, OPT_IM8, OPT_EA | OPT_REG32, OPT_SSE)
+     DEF_ASM_OP3(pinsrd, 0x6622, 0, OPC_MODRM | OPC_0F3A, OPT_IM8, OPT_EA | OPT_REG32, OPT_SSE)
++    DEF_ASM_OP3(pinsrq, 0x6622, 0, OPC_MODRM | OPC_0F3A | OPC_48, OPT_IM8, OPT_EA | OPT_REG64, OPT_SSE)
++    DEF_ASM_OP3(pextrb, 0x6614, 0, OPC_MODRM | OPC_0F3A, OPT_IM8, OPT_SSE, OPT_EA | OPT_REG32)
+     DEF_ASM_OP3(pextrd, 0x6616, 0, OPC_MODRM | OPC_0F3A, OPT_IM8, OPT_SSE, OPT_EA | OPT_REG32)
++    DEF_ASM_OP3(pextrq, 0x6616, 0, OPC_MODRM | OPC_0F3A | OPC_48, OPT_IM8, OPT_SSE, OPT_EA | OPT_REG64)
+     DEF_ASM_OP2(movntdqa, 0x662a, 0, OPC_MODRM | OPC_0F38, OPT_EA, OPT_SSE)
++    DEF_ASM_OP2(ptest, 0x6617, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovsxbw, 0x6620, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovsxbd, 0x6621, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovsxbq, 0x6622, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovsxwd, 0x6623, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovsxwq, 0x6624, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovsxdq, 0x6625, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmuldq, 0x6628, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pcmpeqq, 0x6629, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(packusdw, 0x662b, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovzxbw, 0x6630, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovzxbd, 0x6631, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovzxbq, 0x6632, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovzxwd, 0x6633, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovzxwq, 0x6634, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmovzxdq, 0x6635, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pcmpgtq, 0x6637, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pminsb, 0x6638, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pminsd, 0x6639, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pminuw, 0x663a, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pminud, 0x663b, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmaxsb, 0x663c, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmaxsd, 0x663d, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmaxuw, 0x663e, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmaxud, 0x663f, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(pmulld, 0x6640, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP3(pblendw, 0x660e, 0, OPC_MODRM | OPC_0F3A, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(pblendvb, 0x6610, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(blendvps, 0x6614, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(blendvpd, 0x6615, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
+diff --git a/tests/tests2/238_x86_sse.c b/tests/tests2/238_x86_sse.c
+new file mode 100644
+index 0000000..3c8c8d9
+--- /dev/null
++++ b/tests/tests2/238_x86_sse.c
+@@ -0,0 +1,133 @@
++/* SSE2, SSSE3 and SSE4 instructions, compared with GNU as */
++
++#include <stdio.h>
++
++#define INSNS32 \
++    I(a0, "paddq %mm1,%mm2") \
++    I(a1, "paddq %xmm1,%xmm2") \
++    I(a2, "paddq 4(%eax),%xmm2") \
++    I(a3, "psubq %xmm1,%xmm2") \
++    I(a4, "psubq %mm1,%mm2") \
++    I(a5, "pmulhuw %xmm1,%xmm2") \
++    I(a6, "pmuludq %xmm1,%xmm2") \
++    I(a7, "pmuludq %mm1,%mm2") \
++    I(a8, "psadbw 4(%eax),%xmm2") \
++    I(a9, "pinsrw $1,%eax,%xmm2") \
++    I(a10, "pinsrw $1,4(%eax),%mm2") \
++    I(a11, "pextrw $1,%xmm1,%eax") \
++    I(a12, "pextrw $1,%mm1,%eax") \
++    I(a13, "pextrw $1,%xmm1,4(%eax)") \
++    I(a14, "movlhps %xmm1,%xmm2") \
++    I(a15, "andnps %xmm1,%xmm2") \
++    I(a16, "orps 4(%eax),%xmm2") \
++    I(a17, "unpcklps %xmm1,%xmm2") \
++    I(a18, "unpckhps %xmm1,%xmm2") \
++    I(a19, "movdqa %xmm1,%xmm2") \
++    I(a20, "movdqa 4(%eax),%xmm2") \
++    I(a21, "movdqa %xmm1,4(%eax)") \
++    I(a22, "movdqu 4(%eax),%xmm2") \
++    I(a23, "movdqu %xmm1,4(%eax)") \
++    I(a24, "movapd %xmm1,%xmm2") \
++    I(a25, "movapd %xmm1,4(%eax)") \
++    I(a26, "movupd 4(%eax),%xmm2") \
++    I(a27, "movupd %xmm1,4(%eax)") \
++    I(a28, "movntdq %xmm1,4(%eax)") \
++    I(a29, "andnpd %xmm1,%xmm2") \
++    I(a30, "orpd %xmm1,%xmm2") \
++    I(a31, "xorpd %xmm1,%xmm2") \
++    I(a32, "addpd %xmm1,%xmm2") \
++    I(a33, "mulpd %xmm1,%xmm2") \
++    I(a34, "subpd %xmm1,%xmm2") \
++    I(a35, "divpd 4(%eax),%xmm2") \
++    I(a36, "unpcklpd %xmm1,%xmm2") \
++    I(a37, "unpckhpd %xmm1,%xmm2") \
++    I(a38, "shufpd $3,%xmm1,%xmm2") \
++    I(a39, "punpcklqdq %xmm1,%xmm2") \
++    I(a40, "punpckhqdq 4(%eax),%xmm2") \
++    I(a41, "pshufd $0x1b,%xmm1,%xmm2") \
++    I(a42, "pshufhw $0x1b,4(%eax),%xmm2") \
++    I(a43, "pshuflw $0x1b,%xmm1,%xmm2") \
++    I(a44, "pslldq $4,%xmm2") \
++    I(a45, "psrldq $4,%xmm2") \
++    I(a46, "phaddw %xmm1,%xmm2") \
++    I(a47, "phaddd %xmm1,%xmm2") \
++    I(a48, "pmaddubsw %xmm1,%xmm2") \
++    I(a49, "psignb %xmm1,%xmm2") \
++    I(a50, "psignw %xmm1,%xmm2") \
++    I(a51, "psignd 4(%eax),%xmm2") \
++    I(a52, "pabsb %xmm1,%xmm2") \
++    I(a53, "pabsw %xmm1,%xmm2") \
++    I(a54, "pabsd %xmm1,%xmm2") \
++    I(a55, "pinsrb $1,%eax,%xmm2") \
++    I(a56, "pinsrb $1,4(%eax),%xmm2") \
++    I(a57, "pextrb $1,%xmm1,%eax") \
++    I(a58, "pextrb $1,%xmm1,4(%eax)") \
++    I(a59, "ptest %xmm1,%xmm2") \
++    I(a60, "pmovsxbw %xmm1,%xmm2") \
++    I(a61, "pmovsxbd 4(%eax),%xmm2") \
++    I(a62, "pmovsxbq %xmm1,%xmm2") \
++    I(a63, "pmovsxwd %xmm1,%xmm2") \
++    I(a64, "pmovsxwq %xmm1,%xmm2") \
++    I(a65, "pmovsxdq %xmm1,%xmm2") \
++    I(a66, "pmuldq %xmm1,%xmm2") \
++    I(a67, "pcmpeqq %xmm1,%xmm2") \
++    I(a68, "packusdw %xmm1,%xmm2") \
++    I(a69, "pmovzxbw %xmm1,%xmm2") \
++    I(a70, "pmovzxbd %xmm1,%xmm2") \
++    I(a71, "pmovzxbq %xmm1,%xmm2") \
++    I(a72, "pmovzxwd %xmm1,%xmm2") \
++    I(a73, "pmovzxwq %xmm1,%xmm2") \
++    I(a74, "pmovzxdq 4(%eax),%xmm2") \
++    I(a75, "pcmpgtq %xmm1,%xmm2") \
++    I(a76, "pminsb %xmm1,%xmm2") \
++    I(a77, "pminsd %xmm1,%xmm2") \
++    I(a78, "pminuw %xmm1,%xmm2") \
++    I(a79, "pminud %xmm1,%xmm2") \
++    I(a80, "pmaxsb %xmm1,%xmm2") \
++    I(a81, "pmaxsd %xmm1,%xmm2") \
++    I(a82, "pmaxuw %xmm1,%xmm2") \
++    I(a83, "pmaxud %xmm1,%xmm2") \
++    I(a84, "pmulld %xmm1,%xmm2") \
++    I(a85, "pblendw $0x55,%xmm1,%xmm2")
++
++#define INSNS64 \
++    I(b0, "pinsrq $1,%rax,%xmm2") \
++    I(b1, "pinsrq $1,(%rax),%xmm10") \
++    I(b2, "pextrq $1,%xmm1,%rax") \
++    I(b3, "pextrq $1,%xmm9,(%r8)") \
++    I(b4, "pextrw $1,%xmm9,%r10d") \
++    I(b5, "pinsrw $2,%r9d,%xmm11") \
++    I(b6, "movdqa %xmm8,%xmm15") \
++    I(b7, "pmovzxbw (%r12),%xmm13") \
++    I(b8, "pshufd $1,%xmm14,%xmm1") \
++    I(b9, "pslldq $4,%xmm12") \
++    I(b10, "pextrb $1,%xmm9,%r10d")
++
++#define INSNS INSNS32 INSNS64
++
++#define I(n, s) extern unsigned char n[], n##_end[];
++INSNS
++#undef I
++#define I(n, s) #n ":" s "\n" #n "_end:\n"
++#ifdef __x86_64__
++# define CODE ".code64\n"
++#else
++# define CODE ".code32\n"
++#endif
++__asm__(".data\n.code32\n" INSNS32 ".code64\n" INSNS64 CODE ".text\n");
++#undef I
++
++static void dump(const char *s, unsigned char *p, unsigned char *e)
++{
++    printf("%s:", s);
++    while (p < e)
++        printf(" %02x", *p++);
++    printf("\n");
++}
++
++int main(void)
++{
++#define I(n, s) dump(s, n, n##_end);
++    INSNS
++    return 0;
++}
+diff --git a/tests/tests2/238_x86_sse.expect b/tests/tests2/238_x86_sse.expect
+new file mode 100644
+index 0000000..873929a
+--- /dev/null
++++ b/tests/tests2/238_x86_sse.expect
+@@ -0,0 +1,97 @@
++paddq %mm1,%mm2: 0f d4 d1
++paddq %xmm1,%xmm2: 66 0f d4 d1
++paddq 4(%eax),%xmm2: 66 0f d4 50 04
++psubq %xmm1,%xmm2: 66 0f fb d1
++psubq %mm1,%mm2: 0f fb d1
++pmulhuw %xmm1,%xmm2: 66 0f e4 d1
++pmuludq %xmm1,%xmm2: 66 0f f4 d1
++pmuludq %mm1,%mm2: 0f f4 d1
++psadbw 4(%eax),%xmm2: 66 0f f6 50 04
++pinsrw $1,%eax,%xmm2: 66 0f c4 d0 01
++pinsrw $1,4(%eax),%mm2: 0f c4 50 04 01
++pextrw $1,%xmm1,%eax: 66 0f c5 c1 01
++pextrw $1,%mm1,%eax: 0f c5 c1 01
++pextrw $1,%xmm1,4(%eax): 66 0f 3a 15 48 04 01
++movlhps %xmm1,%xmm2: 0f 16 d1
++andnps %xmm1,%xmm2: 0f 55 d1
++orps 4(%eax),%xmm2: 0f 56 50 04
++unpcklps %xmm1,%xmm2: 0f 14 d1
++unpckhps %xmm1,%xmm2: 0f 15 d1
++movdqa %xmm1,%xmm2: 66 0f 6f d1
++movdqa 4(%eax),%xmm2: 66 0f 6f 50 04
++movdqa %xmm1,4(%eax): 66 0f 7f 48 04
++movdqu 4(%eax),%xmm2: f3 0f 6f 50 04
++movdqu %xmm1,4(%eax): f3 0f 7f 48 04
++movapd %xmm1,%xmm2: 66 0f 28 d1
++movapd %xmm1,4(%eax): 66 0f 29 48 04
++movupd 4(%eax),%xmm2: 66 0f 10 50 04
++movupd %xmm1,4(%eax): 66 0f 11 48 04
++movntdq %xmm1,4(%eax): 66 0f e7 48 04
++andnpd %xmm1,%xmm2: 66 0f 55 d1
++orpd %xmm1,%xmm2: 66 0f 56 d1
++xorpd %xmm1,%xmm2: 66 0f 57 d1
++addpd %xmm1,%xmm2: 66 0f 58 d1
++mulpd %xmm1,%xmm2: 66 0f 59 d1
++subpd %xmm1,%xmm2: 66 0f 5c d1
++divpd 4(%eax),%xmm2: 66 0f 5e 50 04
++unpcklpd %xmm1,%xmm2: 66 0f 14 d1
++unpckhpd %xmm1,%xmm2: 66 0f 15 d1
++shufpd $3,%xmm1,%xmm2: 66 0f c6 d1 03
++punpcklqdq %xmm1,%xmm2: 66 0f 6c d1
++punpckhqdq 4(%eax),%xmm2: 66 0f 6d 50 04
++pshufd $0x1b,%xmm1,%xmm2: 66 0f 70 d1 1b
++pshufhw $0x1b,4(%eax),%xmm2: f3 0f 70 50 04 1b
++pshuflw $0x1b,%xmm1,%xmm2: f2 0f 70 d1 1b
++pslldq $4,%xmm2: 66 0f 73 fa 04
++psrldq $4,%xmm2: 66 0f 73 da 04
++phaddw %xmm1,%xmm2: 66 0f 38 01 d1
++phaddd %xmm1,%xmm2: 66 0f 38 02 d1
++pmaddubsw %xmm1,%xmm2: 66 0f 38 04 d1
++psignb %xmm1,%xmm2: 66 0f 38 08 d1
++psignw %xmm1,%xmm2: 66 0f 38 09 d1
++psignd 4(%eax),%xmm2: 66 0f 38 0a 50 04
++pabsb %xmm1,%xmm2: 66 0f 38 1c d1
++pabsw %xmm1,%xmm2: 66 0f 38 1d d1
++pabsd %xmm1,%xmm2: 66 0f 38 1e d1
++pinsrb $1,%eax,%xmm2: 66 0f 3a 20 d0 01
++pinsrb $1,4(%eax),%xmm2: 66 0f 3a 20 50 04 01
++pextrb $1,%xmm1,%eax: 66 0f 3a 14 c8 01
++pextrb $1,%xmm1,4(%eax): 66 0f 3a 14 48 04 01
++ptest %xmm1,%xmm2: 66 0f 38 17 d1
++pmovsxbw %xmm1,%xmm2: 66 0f 38 20 d1
++pmovsxbd 4(%eax),%xmm2: 66 0f 38 21 50 04
++pmovsxbq %xmm1,%xmm2: 66 0f 38 22 d1
++pmovsxwd %xmm1,%xmm2: 66 0f 38 23 d1
++pmovsxwq %xmm1,%xmm2: 66 0f 38 24 d1
++pmovsxdq %xmm1,%xmm2: 66 0f 38 25 d1
++pmuldq %xmm1,%xmm2: 66 0f 38 28 d1
++pcmpeqq %xmm1,%xmm2: 66 0f 38 29 d1
++packusdw %xmm1,%xmm2: 66 0f 38 2b d1
++pmovzxbw %xmm1,%xmm2: 66 0f 38 30 d1
++pmovzxbd %xmm1,%xmm2: 66 0f 38 31 d1
++pmovzxbq %xmm1,%xmm2: 66 0f 38 32 d1
++pmovzxwd %xmm1,%xmm2: 66 0f 38 33 d1
++pmovzxwq %xmm1,%xmm2: 66 0f 38 34 d1
++pmovzxdq 4(%eax),%xmm2: 66 0f 38 35 50 04
++pcmpgtq %xmm1,%xmm2: 66 0f 38 37 d1
++pminsb %xmm1,%xmm2: 66 0f 38 38 d1
++pminsd %xmm1,%xmm2: 66 0f 38 39 d1
++pminuw %xmm1,%xmm2: 66 0f 38 3a d1
++pminud %xmm1,%xmm2: 66 0f 38 3b d1
++pmaxsb %xmm1,%xmm2: 66 0f 38 3c d1
++pmaxsd %xmm1,%xmm2: 66 0f 38 3d d1
++pmaxuw %xmm1,%xmm2: 66 0f 38 3e d1
++pmaxud %xmm1,%xmm2: 66 0f 38 3f d1
++pmulld %xmm1,%xmm2: 66 0f 38 40 d1
++pblendw $0x55,%xmm1,%xmm2: 66 0f 3a 0e d1 55
++pinsrq $1,%rax,%xmm2: 66 48 0f 3a 22 d0 01
++pinsrq $1,(%rax),%xmm10: 66 4c 0f 3a 22 10 01
++pextrq $1,%xmm1,%rax: 66 48 0f 3a 16 c8 01
++pextrq $1,%xmm9,(%r8): 66 4d 0f 3a 16 08 01
++pextrw $1,%xmm9,%r10d: 66 45 0f c5 d1 01
++pinsrw $2,%r9d,%xmm11: 66 45 0f c4 d9 02
++movdqa %xmm8,%xmm15: 66 45 0f 6f f8
++pmovzxbw (%r12),%xmm13: 66 45 0f 38 30 2c 24
++pshufd $1,%xmm14,%xmm1: 66 41 0f 70 ce 01
++pslldq $4,%xmm12: 66 41 0f 73 fc 04
++pextrb $1,%xmm9,%r10d: 66 45 0f 3a 14 ca 01
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index dcafe28..a0a2bd7 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -38,7 +38,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
+- SKIP += 234_asm_word_sym.test 237_x86_code_modes.test # x86 asm
++ SKIP += 234_asm_word_sym.test 237_x86_code_modes.test 238_x86_sse.test # x86 asm
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf
+  SKIP += 225_asm_flag_output.test # x86 asm

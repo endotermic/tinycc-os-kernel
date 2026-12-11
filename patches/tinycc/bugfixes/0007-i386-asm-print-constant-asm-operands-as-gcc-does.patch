@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 12:47:08 +0200
+Subject: [PATCH] i386-asm: print constant asm operands as gcc does
+
+A constant operand was printed with "%d" of an int, so a 64-bit
+constant was truncated: "mov %1, %0" with "i"(0x0123456789abcdefULL)
+loaded 0xffffffff89abcdef.  Print the value in the width of its type,
+sign-extended, as gcc does: "i"((unsigned char)200) is $-56 and
+"i"(0xffffffffULL) is $4294967295.
+---
+ i386-asm.c                                | 11 +++++++--
+ tests/tests2/169_asm_const_operand.c      | 28 +++++++++++++++++++++++
+ tests/tests2/169_asm_const_operand.expect |  7 ++++++
+ tests/tests2/Makefile                     |  1 +
+ 4 files changed, 45 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/169_asm_const_operand.c
+ create mode 100644 tests/tests2/169_asm_const_operand.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index db45089..54df8fa 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1514,7 +1514,8 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
+ ST_FUNC void subst_asm_operand(CString *add_str,
+                               SValue *sv, int modifier)
+ {
+-    int r, reg, size, val;
++    int r, reg, size, align;
++    int64_t val;
+ 
+     r = sv->r;
+     if ((r & VT_VALMASK) == VT_CONST) {
+@@ -1538,10 +1539,16 @@ ST_FUNC void subst_asm_operand(CString *add_str,
+                 goto no_offset;
+ 	    cstr_ccat(add_str, '+');
+         }
++        /* as gcc: in the width of its type, sign-extended */
+         val = sv->c.i;
++        switch (type_size(&sv->type, &align)) {
++        case 1: val = (int8_t)val; break;
++        case 2: val = (int16_t)val; break;
++        case 4: val = (int32_t)val; break;
++        }
+         if (modifier == 'n')
+             val = -val;
+-        cstr_printf(add_str, "%d", val);
++        cstr_printf(add_str, "%lld", (long long)val);
+     no_offset:;
+ #ifdef TCC_TARGET_X86_64
+         if (r & VT_LVAL)
+diff --git a/tests/tests2/169_asm_const_operand.c b/tests/tests2/169_asm_const_operand.c
+new file mode 100644
+index 0000000..c1ec6fd
+--- /dev/null
++++ b/tests/tests2/169_asm_const_operand.c
+@@ -0,0 +1,28 @@
++/* constant asm operands are printed as gcc prints them: in the width
++   of their type, sign-extended */
++
++#include <stdio.h>
++
++extern long long vals[];
++
++void f(void)
++{
++    __asm__(".pushsection .data\n"
++#ifdef __leading_underscore
++            "_"
++#endif
++            "vals: .quad %P0, %P1, %P2, %P3, %P4, %P5, %P6\n"
++            ".popsection"
++            :: "i"(0x0123456789abcdefULL), "i"(0x80000000u),
++               "i"((unsigned char)200), "i"((unsigned short)65535),
++               "i"((_Bool)5), "i"(-1), "i"(0xffffffffULL));
++}
++
++int main(void)
++{
++    int i;
++
++    for (i = 0; i < 7; i++)
++        printf("%lld\n", vals[i]);
++    return 0;
++}
+diff --git a/tests/tests2/169_asm_const_operand.expect b/tests/tests2/169_asm_const_operand.expect
+new file mode 100644
+index 0000000..466e178
+--- /dev/null
++++ b/tests/tests2/169_asm_const_operand.expect
+@@ -0,0 +1,7 @@
++81985529216486895
++-2147483648
++-56
++-1
++1
++-1
++4294967295
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index efdd075..2841658 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -17,6 +17,7 @@ ifeq (,$(filter i386,$(ARCH)))
+ endif
+ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 159_x86_64_asm.test # x86_64 asm
++ SKIP += 169_asm_const_operand.test # x86_64 asm
+ endif
+ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 85_asm-outside-function.test # x86 asm

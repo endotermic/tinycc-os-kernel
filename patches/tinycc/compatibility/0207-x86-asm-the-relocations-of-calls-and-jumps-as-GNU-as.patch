@@ -1,0 +1,380 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 20:11:40 +0200
+Subject: [PATCH] x86 asm: the relocations of calls and jumps as GNU as
+
+GNU as (ELF, without -mshared) resolves a call or a jump to a symbol
+of its section only when the linker cannot take the symbol from
+elsewhere: a call to a local symbol, a jmp or jcc to a local or a
+global one, never one to a weak symbol.  tcc resolved every branch to
+a symbol defined before, and no call to a label defined later:
+
+        call 1f                 e8 01 00 00 00   (tcc: a relocation)
+        nop
+1:      ret
+        .globl g
+g:      ret
+        call g                  e8 + R_X86_64_PLT32 g   (tcc: none)
+        .weak w
+w:      ret
+        jmp w                   e9 + R_X86_64_PLT32 w   (tcc: eb f8)
+
+A call to a local label defined later takes its value from the passes
+(asm_pass_call()), which ask for another one; at the end of a pass a
+label records whether it is still local.  The passes are not asked
+for a C symbol, which they cannot define (also for jumps).
+
+The kernel's entry_32.S has "call 1f" in alternative replacements
+and head_32.S "call verify_cpu", a local function.
+---
+ i386-asm.c                               | 44 ++++++++++----
+ tcc.h                                    |  1 +
+ tccasm.c                                 | 52 ++++++++++++----
+ tests/tests2/276_asm_branch_reloc.c      | 75 ++++++++++++++++++++++++
+ tests/tests2/276_asm_branch_reloc.expect |  8 +++
+ tests/tests2/Makefile                    |  8 ++-
+ 6 files changed, 163 insertions(+), 25 deletions(-)
+ create mode 100644 tests/tests2/276_asm_branch_reloc.c
+ create mode 100644 tests/tests2/276_asm_branch_reloc.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index a5d49d9..1c71c1b 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -628,17 +628,35 @@ ST_FUNC void gen_expr32(ExprValue *pe)
+     gen_expr32_ext(pe, 0);
+ }
+ 
++/* The symbol of a call or jump that is resolved here, without a
++   relocation, as GNU as does without -mshared: a defined one of this
++   section that is local or, for a jmp or jcc, global.  A call keeps the
++   relocation of a global symbol and every branch that of a weak one,
++   which the linker may take from elsewhere. */
++static ElfSym *asm_branch_sym(Sym *sym, int jump)
++{
++    ElfSym *esym = elfsym(sym);
++    int bind;
++    if (!esym || esym->st_shndx != cur_text_section->sh_num)
++        return NULL;
++    bind = ELFW(ST_BIND)(esym->st_info);
++    return bind == STB_LOCAL || (jump && bind == STB_GLOBAL) ? esym : NULL;
++}
++
+ /* XXX: unify with C code output ? */
+-static void gen_disp32(ExprValue *pe)
++static void gen_disp32(ExprValue *pe, int jump)
+ {
+     Sym *sym = pe->sym;
+-    ElfSym *esym = elfsym(sym);
+-    if (esym && esym->st_shndx == cur_text_section->sh_num) {
++    ElfSym *esym = asm_branch_sym(sym, jump);
++    int value;
++    if (esym) {
+         /* same section: we can output an absolute value. Note
+            that the TCC compiler behaves differently here because
+            it always outputs a relocation to ease (future) code
+            elimination in the linker */
+         gen_le32(pe->v + esym->st_value - ind - 4);
++    } else if (!jump && asm_pass_call(sym, &value)) {
++        gen_le32(pe->v + value - ind - 4); /* a local label defined later */
+     } else {
+         if (sym && sym->type.t == VT_VOID) {
+             sym->type.t = VT_FUNC;
+@@ -692,11 +710,14 @@ static void gen_expr16(ExprValue *pe)
+ }
+ 
+ /* the rel16 of a jmp, call or jcc in 16-bit code */
+-static void gen_disp16(ExprValue *pe)
++static void gen_disp16(ExprValue *pe, int jump)
+ {
+-    ElfSym *esym = elfsym(pe->sym);
+-    if (esym && esym->st_shndx == cur_text_section->sh_num)
++    ElfSym *esym = asm_branch_sym(pe->sym, jump);
++    int value;
++    if (esym)
+         gen_le16(pe->v + esym->st_value - ind - 2);
++    else if (!jump && asm_pass_call(pe->sym, &value))
++        gen_le16(pe->v + value - ind - 2);
+     else
+         gen_rel16(pe->sym, 1, pe->v - 2);
+ }
+@@ -1834,8 +1855,8 @@ again:
+         if ((v < 0xe0 || v > 0xe3) && ops[0].e.sym)
+             asm_frag_mark(cur_text_section);
+         /* see if we can really generate the jump with a byte offset */
+-	esym = elfsym(ops[0].e.sym);
+-        if (esym && esym->st_shndx == cur_text_section->sh_num) {
++	esym = asm_branch_sym(ops[0].e.sym, 1);
++        if (esym) {
+             jmp_disp = ops[0].e.v + esym->st_value - end;
+         } else {
+             /* a label defined later */
+@@ -1860,8 +1881,7 @@ again:
+ 	        v = 0xe9;
+ 	    else if (v == 0x70) /* jcc */
+ 	        v += 0x0f10;
+-	    else if (jump_target < 0
+-                     && (!esym || esym->st_shndx != cur_text_section->sh_num))
++	    else if (jump_target < 0 && !esym)
+ 	        rel8 = 1; /* loop or jecxz: no long form */
+ 	    else if (asm_pass_defer()) {
+                 /* out of reach while the labels move yet */
+@@ -1971,9 +1991,9 @@ again:
+                     disp16 ? gen_le16(jump_target - ind - 2)
+                            : gen_le32(jump_target - ind - 4);
+                 else if (disp16)
+-                    gen_disp16(&ops[i].e);
++                    gen_disp16(&ops[i].e, pa->op_type[i] == OPT_DISP8);
+                 else
+-                    gen_disp32(&ops[i].e);
++                    gen_disp32(&ops[i].e, pa->op_type[i] == OPT_DISP8);
+             } else if (pa->op_type[i] == OPT_ADDR && CODE16) {
+                 gen_expr16(&ops[i].e); /* moffs16 */
+             } else {
+diff --git a/tcc.h b/tcc.h
+index 50a5094..4192512 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -1814,6 +1814,7 @@ ST_FUNC void gen_expr32(ExprValue *pe);
+ ST_FUNC void asm_gen_nops(int n, int after_data);
+ ST_FUNC int asm_pass_jump(Sym *sym, int addend, int end, int *disp);
+ ST_FUNC int asm_pass_defer(void);
++ST_FUNC int asm_pass_call(Sym *sym, int *value);
+ ST_FUNC void asm_frag_mark(Section *sec);
+ ST_FUNC void asm_opcode(TCCState *s1, int opcode);
+ ST_FUNC int asm_parse_regvar(int t);
+diff --git a/tccasm.c b/tccasm.c
+index bb4ab99..aaa20e4 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -1050,6 +1050,7 @@ ST_FUNC void asm_finish(void)
+ typedef struct AsmPassLabel {
+     Sym *sym;
+     int label, sh_num, value, region;
++    int local;          /* not global nor weak at the end of the pass */
+     int restore, old_sh_num, old_value, old_type; /* the symbol before */
+ } AsmPassLabel;
+ 
+@@ -1160,24 +1161,31 @@ static void asm_pass_predict(Sym *sym, int label)
+ 
+ /* section and value of a label: defined, predicted, or a named label
+    the pass before has defined later */
++/* the definition in the pass before of a label not defined yet */
++static AsmPassLabel *asm_pass_find(Sym *sym)
++{
++    int i;
++    for (i = 0; i < asm_pass.nb_pred; i++)
++        if (asm_pass.pred[i]->sym == sym)
++            return asm_pass.pred[i];
++    if (asm_pass.pass >= 2)
++        for (i = 0; i < asm_pass.nb_defs; i++)
++            if (asm_pass.defs[i]->sym == sym && !asm_is_local_label(asm_pass.defs[i]->label))
++                return asm_pass.defs[i];
++    return NULL;
++}
++
+ static int asm_pass_lookup(Sym *sym, int *sh_num, int *value, int *region)
+ {
+     ElfSym *esym = elfsym(sym);
+-    AsmPassLabel *d = NULL;
+-    int i;
++    AsmPassLabel *d;
+     if (esym && esym->st_shndx != SHN_UNDEF) {
+         *sh_num = esym->st_shndx, *value = esym->st_value;
+         if (region)
+             *region = asm_pass_region(*sh_num, 0);
+         return 1;
+     }
+-    for (i = 0; i < asm_pass.nb_pred; i++)
+-        if (asm_pass.pred[i]->sym == sym)
+-            d = asm_pass.pred[i];
+-    if (asm_pass.pass >= 2)
+-        for (i = 0; !d && i < asm_pass.nb_defs; i++)
+-            if (asm_pass.defs[i]->sym == sym && !asm_is_local_label(asm_pass.defs[i]->label))
+-                d = asm_pass.defs[i];
++    d = asm_pass_find(sym);
+     if (!d)
+         return 0;
+     *sh_num = d->sh_num, *value = d->value;
+@@ -1206,7 +1214,8 @@ ST_FUNC int asm_pass_jump(Sym *sym, int addend, int end, int *disp)
+ {
+     int n, sh, val, d, region;
+ 
+-    if (!asm_pass.pass || !sym || sym->a.weak)
++    /* a label of the assembler; a C symbol is not defined in the passes */
++    if (!asm_pass.pass || !sym || !IS_ASM_SYM(sym) || sym->a.weak)
+         return 0;
+     if (asm_pass.pass == 1) {
+         asm_pass.again = 1;
+@@ -1251,6 +1260,25 @@ ST_FUNC int asm_pass_jump(Sym *sym, int addend, int end, int *disp)
+ }
+ #endif
+ 
++/* A call to a label defined later: as with GNU as, no relocation when
++   it is a local label of this section, whose offset is then *value. */
++ST_FUNC int asm_pass_call(Sym *sym, int *value)
++{
++    AsmPassLabel *d;
++    if (!asm_pass.pass || !sym || !IS_ASM_SYM(sym)
++        || !(sym->type.t & VT_STATIC) || sym->a.weak)
++        return 0;
++    if (asm_pass.pass == 1) {
++        asm_pass.again = 1;
++        return 0;
++    }
++    d = asm_pass_find(sym);
++    if (!d || !d->local || d->sh_num != cur_text_section->sh_num)
++        return 0;
++    *value = d->value;
++    return 1;
++}
++
+ /* An error that labels defined later may cause and the next passes
+    take away (a .org backwards, a loop out of reach while the forward
+    jumps before are long): 1 while it can wait.  Then the passes go on,
+@@ -1401,6 +1429,10 @@ static int asm_pass_next(TCCState *s1)
+         again = asm_pass.strict = 1;
+     dynarray_reset(&asm_pass.defs, &asm_pass.nb_defs);
+     dynarray_reset(&asm_pass.pred, &asm_pass.nb_pred);
++    for (i = 0; i < asm_pass.nb_cur; i++) {
++        Sym *s = asm_pass.cur[i]->sym;
++        asm_pass.cur[i]->local = (s->type.t & VT_STATIC) && !s->a.weak;
++    }
+     if (again) {
+         asm_pass_rollback(s1);
+         asm_pass.defs = asm_pass.cur, asm_pass.nb_defs = asm_pass.nb_cur;
+diff --git a/tests/tests2/276_asm_branch_reloc.c b/tests/tests2/276_asm_branch_reloc.c
+new file mode 100644
+index 0000000..2a9fa7d
+--- /dev/null
++++ b/tests/tests2/276_asm_branch_reloc.c
+@@ -0,0 +1,75 @@
++#ifdef READER
++/* the relocations of calls and jumps to labels of their section, as with
++   GNU as: none to a local label, also later; a call keeps that of a
++   global symbol, and a branch that of a weak one */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <elf.h>
++
++#ifdef __x86_64__
++typedef Elf64_Ehdr Ehdr; typedef Elf64_Shdr Shdr; typedef Elf64_Sym Sym;
++typedef Elf64_Rela Rel;
++# define R_SYM ELF64_R_SYM
++#else
++typedef Elf32_Ehdr Ehdr; typedef Elf32_Shdr Shdr; typedef Elf32_Sym Sym;
++typedef Elf32_Rel Rel;
++# define R_SYM ELF32_R_SYM
++#endif
++
++int main(int argc, char **argv)
++{
++    FILE *f = fopen(argv[1], "rb");
++    Ehdr *eh;
++    Shdr *sh;
++    Sym *sym = 0;
++    char *buf, *shstr, *str = 0;
++    long size;
++    int i, j, k;
++
++    fseek(f, 0, SEEK_END), size = ftell(f), rewind(f);
++    buf = malloc(size), fread(buf, 1, size, f), fclose(f);
++    eh = (Ehdr *)buf;
++    sh = (Shdr *)(buf + eh->e_shoff);
++    shstr = buf + sh[eh->e_shstrndx].sh_offset;
++    for (i = 0; i < eh->e_shnum; i++)
++        if (sh[i].sh_type == SHT_SYMTAB) {
++            sym = (Sym *)(buf + sh[i].sh_offset);
++            str = buf + sh[sh[i].sh_link].sh_offset;
++        }
++    for (k = 0; k < eh->e_shnum; k++) {
++        const char *name = shstr + sh[k].sh_name;
++        if (strncmp(name, ".text.t276_", 11))
++            continue;
++        printf("%s:", name + 11);
++        for (i = 0; i < eh->e_shnum; i++) {
++            Rel *r = (Rel *)(buf + sh[i].sh_offset);
++            if ((sh[i].sh_type != SHT_REL && sh[i].sh_type != SHT_RELA)
++                || sh[i].sh_info != k)
++                continue;
++            for (j = 0; j < sh[i].sh_size / sizeof *r; j++)
++                printf(" %s", str + sym[R_SYM(r[j].r_info)].st_name);
++        }
++        printf("\n");
++    }
++    return 0;
++}
++#else
++#define ITEMS \
++    I(call_later, "call 1f\nnop\n1: ret") \
++    I(call_before, "1: ret\ncall 1b") \
++    I(call_named, "call t276l\nnop\nt276l: ret") \
++    I(call_global, "call t276g\nnop\n.globl t276g\nt276g: ret") \
++    I(call_global_before, ".globl t276h\nt276h: ret\ncall t276h") \
++    I(call_global_after, "call t276k\nt276k: ret\n.globl t276k") \
++    I(jmp_global_before, ".globl t276j\nt276j: ret\njmp t276j") \
++    I(jmp_weak_before, ".weak t276w\nt276w: ret\njmp t276w")
++
++#define I(n, s) ".section .text.t276_" #n ",\"ax\",@progbits\n" s "\n"
++__asm__(ITEMS ".text\n");
++
++int main(void)
++{
++    return 0;
++}
++#endif
+diff --git a/tests/tests2/276_asm_branch_reloc.expect b/tests/tests2/276_asm_branch_reloc.expect
+new file mode 100644
+index 0000000..e9a32c6
+--- /dev/null
++++ b/tests/tests2/276_asm_branch_reloc.expect
+@@ -0,0 +1,8 @@
++call_later:
++call_before:
++call_named:
++call_global: t276g
++call_global_before: t276h
++call_global_after: t276k
++jmp_global_before:
++jmp_weak_before: t276w
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 1fd730d..e294d08 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -45,7 +45,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
+- SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test # x86 asm
++ SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test # x86 asm
+  SKIP += 255_output_asm.test 256_output_asm_text.test # -S on x86 only
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf
+@@ -90,7 +90,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 212_builtin_trap.test # fork
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+  SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
+- SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test # ELF sections
++ SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test # ELF sections
+  SKIP += 257_int128.test # no __int128
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+@@ -106,7 +106,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 266_x86_64_reloc32.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
+- SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test # ELF sections
++ SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test # ELF sections
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+ endif
+ ifeq ($(CONFIG_pie),yes)
+@@ -237,6 +237,8 @@ GEN-ALWAYS =
+ 247_asm_local_label_reloc.test: T1 = ( \
+     $(TCC) -c $1 -o $*.o && $(TCC) -DREADER -run $1 $*.o && \
+     $(TCC) $*.o -o $*.exe && ./$*.exe && rm -f $*.o )
++276_asm_branch_reloc.test: T1 = ( \
++    $(TCC) -c $1 -o $*.o && $(TCC) -DREADER -run $1 $*.o && rm -f $*.o )
+ 246_global_regvar.test: T1 = ( \
+     $(TCC) -DOTHER -c $1 -o $*.o && $(TCC) $*.o -run $1 && rm -f $*.o )
+ 

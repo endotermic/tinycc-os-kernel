@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 12:25:00 +0200
+Subject: [PATCH] x86_64-asm: a number before (%rip) is the displacement
+
+"lea 0(%rip), %rax" was assembled as "lea -4(%rip), %rax": a plain
+number went through gen_addrpc32() like a symbol, which subtracts the
+size of the field, and the size of a following immediate was
+subtracted too ("movl $1, 16(%rip)" became 8(%rip)).  GNU as takes
+the number as the displacement itself.
+---
+ i386-asm.c                         | 7 ++++++-
+ tests/tests2/159_x86_64_asm.c      | 5 ++++-
+ tests/tests2/159_x86_64_asm.expect | 3 +++
+ 3 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index f82e197..db45089 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -542,7 +542,12 @@ static inline int asm_modrm(int reg, Operand *op)
+     } else if (op->reg == -2) {
+         ExprValue *pe = &op->e;
+         g(0x05 + (reg << 3));
+-        gen_addrpc32(pe->sym ? VT_SYM : 0, pe->sym, pe->v);
++        if (!pe->sym) {
++            /* a number is the displacement itself, as with GNU as */
++            gen_le32(pe->v);
++            return 0;
++        }
++        gen_addrpc32(VT_SYM, pe->sym, pe->v);
+         return ind;
+ #endif
+     } else {
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index e062c16..619944d 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -16,7 +16,10 @@
+     I(mov2, "movq $0xffffffff,%rax") \
+     I(mov3, "mov $0x7fffffff,%rdi") \
+     I(mov4, "mov $-1,%rdi") \
+-    I(mov5, "movl $0x80000000,%edi")
++    I(mov5, "movl $0x80000000,%edi") \
++    I(rip1, "lea 0(%rip),%rax") \
++    I(rip2, "lea 8(%rip),%rax") \
++    I(rip3, "movl $1,16(%rip)")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 1cf483f..fac4c05 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -6,3 +6,6 @@ movq $0xffffffff,%rax: 48 b8 ff ff ff ff 00 00 00 00
+ mov $0x7fffffff,%rdi: 48 c7 c7 ff ff ff 7f
+ mov $-1,%rdi: 48 c7 c7 ff ff ff ff
+ movl $0x80000000,%edi: bf 00 00 00 80
++lea 0(%rip),%rax: 48 8d 05 00 00 00 00
++lea 8(%rip),%rax: 48 8d 05 08 00 00 00
++movl $1,16(%rip): c7 05 10 00 00 00 01 00 00 00

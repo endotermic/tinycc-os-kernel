@@ -1,0 +1,342 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 17:56:04 +0200
+Subject: [PATCH] i386: -mregparm=N
+
+As with gcc, a function without a calling convention of its own
+passes its first arguments in registers as with regparm(N), unless it
+is variadic.  The backend applies the default (func_conv()), so that
+an attribute after the declarator still sets the convention.
+
+regparm(0), the asmlinkage of the Linux kernel, now sets
+func_noregparm: the arguments stay on the stack.  Under -mregparm it
+is a convention of its own for the type compatibility, as gcc has it.
+The helpers that tcc calls (memmove, __divdi3...) keep the stack.
+---
+ i386-gen.c                            | 37 +++++++++------
+ libtcc.c                              |  9 ++++
+ tcc-doc.texi                          |  6 +++
+ tcc.c                                 |  3 ++
+ tcc.h                                 |  6 ++-
+ tccgen.c                              | 12 ++++-
+ tests/tests2/230_i386_mregparm.c      | 68 +++++++++++++++++++++++++++
+ tests/tests2/230_i386_mregparm.expect |  6 +++
+ tests/tests2/Makefile                 |  3 +-
+ 9 files changed, 133 insertions(+), 17 deletions(-)
+ create mode 100644 tests/tests2/230_i386_mregparm.c
+ create mode 100644 tests/tests2/230_i386_mregparm.expect
+
+diff --git a/i386-gen.c b/i386-gen.c
+index 3add1cb..827ef1a 100644
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -576,6 +576,23 @@ static int regparm_words(int nregs, CType *type)
+     return w <= nregs ? w : -1;
+ }
+ 
++/* the calling convention of a function: regparm(n) also by -mregparm,
++   none for a variadic function; whether the callee pops its stack
++   arguments */
++static int func_conv(Sym *s, int *pops)
++{
++    int fc = s->f.func_call;
++    *pops = fc == FUNC_STDCALL || fc == FUNC_FASTCALLW
++        || fc == FUNC_THISCALL || s->f.func_stdcall;
++    if ((fc == FUNC_CDECL || fc == FUNC_STDCALL)
++        && tcc_state->regparm && !s->f.func_noregparm)
++        fc = FUNC_FASTCALL1 + tcc_state->regparm - 1;
++    if (fc >= FUNC_FASTCALL1 && fc <= FUNC_FASTCALL3
++        && s->f.func_type == FUNC_ELLIPSIS)
++        fc = FUNC_CDECL, *pops = 0; /* as gcc: all on the stack */
++    return fc;
++}
++
+ /* Return the number of registers needed to return the struct, or 0 if
+    returning via struct pointer. */
+ ST_FUNC int gfunc_sret(CType *vt, int variadic, CType *ret, int *ret_align, int *regsize)
+@@ -609,7 +626,7 @@ ST_FUNC int gfunc_sret(CType *vt, int variadic, CType *ret, int *ret_align, int
+    parameters and the function address. */
+ ST_FUNC void gfunc_call(int nb_args)
+ {
+-    int size, align, r, args_size, i, func_call, regparm_nb;
++    int size, align, r, args_size, i, func_call, regparm_nb, pops;
+     Sym *func_sym;
+ 
+ #ifdef CONFIG_TCC_BCHECK
+@@ -620,10 +637,7 @@ ST_FUNC void gfunc_call(int nb_args)
+     save_regs(nb_args + 1);
+ 
+     func_sym = vtop[-nb_args].type.ref;
+-    func_call = func_sym->f.func_call;
+-    if (func_call >= FUNC_FASTCALL1 && func_call <= FUNC_FASTCALL3
+-        && func_sym->f.func_type == FUNC_ELLIPSIS)
+-        func_call = FUNC_CDECL; /* as gcc: all on the stack */
++    func_call = func_conv(func_sym, &pops);
+     regparm_nb = 0;
+     if (func_call >= FUNC_FASTCALL1 && func_call <= FUNC_FASTCALL3) {
+         /* the register arguments are pushed last, so that they can be
+@@ -738,8 +752,7 @@ ST_FUNC void gfunc_call(int nb_args)
+ 
+     gcall_or_jmp(0);
+ 
+-    if (args_size && func_call != FUNC_STDCALL && func_call != FUNC_THISCALL && func_call != FUNC_FASTCALLW
+-        && !(func_sym->f.func_stdcall && func_call != FUNC_CDECL))
++    if (args_size && !pops)
+         gadd_sp(args_size);
+     vtop--;
+ }
+@@ -755,16 +768,13 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
+ {
+     CType *func_type = &func_sym->type;
+     int addr, align, size, func_call, fastcall_nb_regs;
+-    int param_index, param_addr, nregs, regi = 0, w, k;
++    int param_index, param_addr, nregs, regi = 0, w, k, pops;
+     const uint8_t *fastcall_regs_ptr;
+     Sym *sym;
+     CType *type;
+ 
+     sym = func_type->ref;
+-    func_call = sym->f.func_call;
+-    if (func_call >= FUNC_FASTCALL1 && func_call <= FUNC_FASTCALL3
+-        && sym->f.func_type == FUNC_ELLIPSIS)
+-        func_call = FUNC_CDECL; /* see gfunc_call() */
++    func_call = func_conv(sym, &pops);
+     addr = 8;
+     loc = 0;
+     func_vc = 0;
+@@ -847,8 +857,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
+     }
+     func_ret_sub = 0;
+     /* pascal type call or fastcall ? */
+-    if (func_call == FUNC_STDCALL || func_call == FUNC_FASTCALLW || func_call == FUNC_THISCALL
+-        || (func_type->ref->f.func_stdcall && func_call != FUNC_CDECL))
++    if (pops)
+         func_ret_sub = addr - 8;
+ #if !defined(TCC_TARGET_PE) && !TARGETOS_FreeBSD || TARGETOS_OpenBSD
+     else if (func_vc > 0) /* on the stack */
+diff --git a/libtcc.c b/libtcc.c
+index 5517ed4..5cc7610 100644
+--- a/libtcc.c
++++ b/libtcc.c
+@@ -2127,6 +2127,15 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
+             continue;
+ #endif
+         case TCC_OPTION_m:
++#ifdef TCC_TARGET_I386
++            if (!strncmp(optarg, "regparm=", 8)) {
++                x = atoi(optarg + 8);
++                if (x < 0 || x > 3)
++                    return tcc_error_noabort("-mregparm=%d: 0 to 3 expected", x);
++                s->regparm = x;
++                continue;
++            }
++#endif
+             if (set_flag(s, options_m, optarg) < 0) {
+                 if (x = atoi(optarg), x != 32 && x != 64)
+                     goto unsupported_option;
+diff --git a/tcc-doc.texi b/tcc-doc.texi
+index e713ef7..7bccbaa 100644
+--- a/tcc-doc.texi
++++ b/tcc-doc.texi
+@@ -517,6 +517,12 @@ Select the float ABI. Possible values: @code{softfp} and @code{hard}
+ @item -mno-sse
+ Do not use sse registers on x86_64
+ 
++@item -mregparm=N (i386 only)
++Pass the first N (0 to 3) arguments of a function in registers, as
++@code{__attribute__((regparm(N)))} does, unless the function is variadic
++or has a calling convention of its own; @code{regparm(0)} keeps the
++arguments on the stack.
++
+ @item -m32, -m64
+ Pass command line to the i386/x86_64 cross compiler.
+ 
+diff --git a/tcc.c b/tcc.c
+index 0b6cf16..20ec566 100644
+--- a/tcc.c
++++ b/tcc.c
+@@ -134,6 +134,9 @@ static const char help2[] =
+ #endif
+ #ifdef TCC_TARGET_X86_64
+     "  no-sse                        disable floats on x86_64\n"
++#endif
++#ifdef TCC_TARGET_I386
++    "  regparm=N                     pass N arguments in registers\n"
+ #endif
+     "-Wl,... linker options:\n"
+     "  -nostdlib                     do not search standard library paths\n"
+diff --git a/tcc.h b/tcc.h
+index 9b4c580..cd90ec8 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -522,7 +522,8 @@ struct FuncAttr {
+     func_args   : 8, /* PE __stdcall args */
+     func_alwinl : 1, /* always_inline */
+     func_stdcall : 1, /* regparm(n) with stdcall: the callee pops */
+-    xxxx        : 14;
++    func_noregparm : 1, /* regparm(0): not -mregparm either */
++    xxxx        : 13;
+ };
+ 
+ /* symbol management */
+@@ -806,6 +807,9 @@ struct TCCState {
+ #ifdef TCC_TARGET_X86_64
+     unsigned char nosse; /* For -mno-sse support. */
+ #endif
++#ifdef TCC_TARGET_I386
++    unsigned char regparm; /* -mregparm=N */
++#endif
+ #ifdef TCC_TARGET_ARM
+     unsigned char float_abi; /* float ABI of the generated code*/
+ #endif
+diff --git a/tccgen.c b/tccgen.c
+index a687442..40d2f7f 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -395,6 +395,8 @@ ST_FUNC void tccgen_init(TCCState *s1)
+     func_old_type.ref = sym_push(SYM_FIELD, &int_type, 0, 0);
+     func_old_type.ref->f.func_call = FUNC_CDECL;
+     func_old_type.ref->f.func_type = FUNC_OLD;
++    /* the helpers of libtcc1 and libc take no -mregparm registers */
++    func_old_type.ref->f.func_noregparm = 1;
+ #ifdef precedence_parser
+     init_prec();
+ #endif
+@@ -1239,6 +1241,8 @@ static void merge_funcattr(struct FuncAttr *fa, struct FuncAttr *fa1)
+       fa->func_ctor = 1;
+     if (fa1->func_dtor)
+       fa->func_dtor = 1;
++    if (fa1->func_noregparm)
++      fa->func_noregparm = 1;
+ }
+ 
+ /* Merge attributes.  */
+@@ -2877,6 +2881,11 @@ static int is_compatible_func(CType *type1, CType *type2)
+     if (s1->f.func_call != s2->f.func_call
+         || s1->f.func_stdcall != s2->f.func_stdcall)
+         return 0;
++#ifdef TCC_TARGET_I386
++    /* regparm(0) differs from the -mregparm default, as for gcc */
++    if (tcc_state->regparm && s1->f.func_noregparm != s2->f.func_noregparm)
++        return 0;
++#endif
+     if (s1->f.func_type != s2->f.func_type
+         && s1->f.func_type != FUNC_OLD
+         && s2->f.func_type != FUNC_OLD)
+@@ -4246,7 +4255,8 @@ redo:
+                 if (ad->f.func_call == FUNC_STDCALL)
+                     ad->f.func_stdcall = 1;
+                 ad->f.func_call = FUNC_FASTCALL1 + n - 1;
+-            }
++            } else
++                ad->f.func_noregparm = 1;
+             skip(')');
+             break;
+         case TOK_FASTCALL1:
+diff --git a/tests/tests2/230_i386_mregparm.c b/tests/tests2/230_i386_mregparm.c
+new file mode 100644
+index 0000000..7dcf8fb
+--- /dev/null
++++ b/tests/tests2/230_i386_mregparm.c
+@@ -0,0 +1,68 @@
++/* -mregparm=3 on i386 (see the Makefile), as gcc */
++#include <stdio.h>
++
++int rec_regs[3], rec_stack[3];
++__asm__(".text\n"
++        ".globl rec\n"
++        "rec:\n"
++        "  movl %eax,rec_regs\n"
++        "  movl %edx,rec_regs+4\n"
++        "  movl %ecx,rec_regs+8\n"
++        "  movl 4(%esp),%eax\n"
++        "  movl %eax,rec_stack\n"
++        "  movl 8(%esp),%eax\n"
++        "  movl %eax,rec_stack+4\n"
++        "  movl 12(%esp),%eax\n"
++        "  movl %eax,rec_stack+8\n"
++        "  ret\n");
++
++void p3(int, int, int) __asm__("rec");
++void __attribute__((regparm(0))) p0(int, int) __asm__("rec");
++void p0b(int, int) __asm__("rec") __attribute__((regparm(0)));
++void __attribute__((regparm(1))) p1(int, int) __asm__("rec");
++void pv(int, ...) __asm__("rec");
++
++static void show(const char *s, int nregs, int nstack)
++{
++    int i;
++    printf("%s:", s);
++    for (i = 0; i < nregs; i++)
++        printf(" %d", rec_regs[i]);
++    printf(" |");
++    for (i = 0; i < nstack; i++)
++        printf(" %d", rec_stack[i]);
++    printf("\n");
++}
++
++#define CALL(e, r, n) (e, show(#e, r, n))
++
++/* functions of tcc, called as gcc -mregparm=3 calls them */
++int t3(int a, int b, int c) { return a * 100 + b * 10 + c; }
++int __attribute__((regparm(0))) t0(int a, int b) { return a * 10 + b; }
++int call_t3(void), call_t0(void);
++__asm__(".text\n"
++        "call_t3:\n"
++        "  movl $1,%eax\n"
++        "  movl $2,%edx\n"
++        "  movl $3,%ecx\n"
++        "  jmp t3\n"
++        "call_t0:\n"
++        "  pushl $5\n"
++        "  pushl $4\n"
++        "  call t0\n"
++        "  addl $8,%esp\n"
++        "  ret\n");
++
++long long ll(long long a, long long b) { return a / b + a % b; }
++
++int main(void)
++{
++    CALL(p3(1, 2, 3), 3, 0);
++    CALL(p0(1, 2), 0, 2);
++    CALL(p0b(1, 2), 0, 2);
++    CALL(p1(1, 2), 1, 1);
++    CALL(pv(1, 2), 0, 2);
++    /* the helpers of libtcc1 take their arguments on the stack */
++    printf("%d %d %lld\n", call_t3(), call_t0(), ll(1000000000007LL, 10));
++    return 0;
++}
+diff --git a/tests/tests2/230_i386_mregparm.expect b/tests/tests2/230_i386_mregparm.expect
+new file mode 100644
+index 0000000..d91967e
+--- /dev/null
++++ b/tests/tests2/230_i386_mregparm.expect
+@@ -0,0 +1,6 @@
++p3(1, 2, 3): 1 2 3 |
++p0(1, 2): | 1 2
++p0b(1, 2): | 1 2
++p1(1, 2): 1 | 2
++pv(1, 2): | 1 2
++123 45 100000000007
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 8931094..cdde5c1 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -16,7 +16,7 @@ ifeq (,$(filter i386,$(ARCH)))
+  SKIP += 98_al_ax_extend.test 99_fastcall.test
+  SKIP += 183_i386_addend_wrap.test 185_i386_asm_regvar_pair.test
+  SKIP += 186_i386_regparm_stdcall.test 187_i386_regparm_ptr_call.test
+- SKIP += 229_i386_regparm.test
++ SKIP += 229_i386_regparm.test 230_i386_mregparm.test
+ endif
+ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 159_x86_64_asm.test # x86_64 asm
+@@ -141,6 +141,7 @@ endif
+ 156_typeof_unqual.test : FLAGS += -Wall -Werror
+ 156_typeof_unqual.test : GEN = $(GEN-TCC)
+ 179_fnptr_callconv.test : FLAGS += -Werror
++230_i386_mregparm.test : FLAGS += -mregparm=3
+ 
+ GEN-ALWAYS =
+ # GEN-ALWAYS += 95_bitfields.expect # does not work

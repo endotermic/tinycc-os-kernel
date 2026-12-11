@@ -1,0 +1,564 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 17:36:20 +0200
+Subject: [PATCH] tccasm: .macro, .endm and .purgem
+
+As GNU as: arguments by position or as name=value, separated by commas
+or blanks (not inside quotes or brackets), "\@" the number of the
+expansion in the file, "\()" to glue.  The substitution is textual, so
+a body is kept as the text of its tokens and an expansion is assembled
+from a buffer, like an asm statement.  A redefinition is an error
+unless the macro was purged, and macros nest 100 deep.
+
+"\" is now a token in assembler files, for the bodies.
+---
+ tcc.h                                    |   1 +
+ tccasm.c                                 | 355 ++++++++++++++++++++++-
+ tccgen.c                                 |   1 +
+ tcctok.h                                 |   3 +
+ tests/tests2/258_asm_macros.c            |  17 +-
+ tests/tests2/258_asm_macros.expect       |  10 +
+ tests/tests2/259_asm_macro_errors.c      |  24 ++
+ tests/tests2/259_asm_macro_errors.expect |  25 ++
+ 8 files changed, 434 insertions(+), 2 deletions(-)
+
+diff --git a/tcc.h b/tcc.h
+index ad671ad..0d567e5 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -1792,6 +1792,7 @@ ST_FUNC int tcc_load_coff(TCCState * s1, int fd);
+ /* ------------ tccasm.c ------------ */
+ ST_FUNC void asm_instr(void);
+ ST_FUNC void asm_global_instr(void);
++ST_FUNC void asm_free_macros(void);
+ ST_FUNC int tcc_assemble(TCCState *s1, int do_preprocess);
+ #ifdef CONFIG_TCC_ASM
+ ST_FUNC int find_constraint(ASMOperand *operands, int nb_operands, const char *name, const char **pp);
+diff --git a/tccasm.c b/tccasm.c
+index a5cf171..89eb354 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -686,6 +686,336 @@ static int asm_skip_if(TCCState *s1, int to_endif)
+     return t == TOK_ASMDIR_endif;
+ }
+ 
++/* GNU as macros.  Their semantics are textual ("\name" is replaced
++   anywhere, "\()" glues), so a body is kept as text and an expansion is
++   assembled from a buffer. */
++
++#define ASM_MAX_PARAMS 32
++#define ASM_MAX_ARGS 64
++
++typedef struct AsmMacro {
++    struct AsmMacro *next;
++    int name, nb_params;
++    int params[ASM_MAX_PARAMS];
++    char *body;
++} AsmMacro;
++
++static AsmMacro *asm_macros;
++static int asm_macro_count, asm_macro_level;
++
++static AsmMacro **asm_macro_find(int name)
++{
++    AsmMacro **pm;
++    for (pm = &asm_macros; *pm; pm = &(*pm)->next)
++        if ((*pm)->name == name)
++            break;
++    return pm;
++}
++
++static void asm_macro_delete(AsmMacro **pm)
++{
++    AsmMacro *m = *pm;
++    *pm = m->next;
++    tcc_free(m->body);
++    tcc_free(m);
++}
++
++ST_FUNC void asm_free_macros(void)
++{
++    while (asm_macros)
++        asm_macro_delete(&asm_macros);
++    asm_macro_count = asm_macro_level = 0;
++}
++
++/* Text is rebuilt from the tokens: a blank where the source has one
++   (PARSE_FLAG_SPACES), and one where two tokens would run together
++   (they come from a #define, which keeps no blanks).  Strings stay as
++   written. */
++static int asm_need_blank(int a, int b)
++{
++    if (a >= TOK_IDENT || a == TOK_PPNUM)
++        return b >= TOK_IDENT || b == TOK_PPNUM;
++    if (a == '+')
++        return b == '+' || b == TOK_INC;
++    if (a == '-')
++        return b == '-' || b == TOK_DEC;
++    return 0;
++}
++
++/* append the text of the current token; *last is the previous one */
++static void asm_add_tok(CString *cs, int *last)
++{
++    int t = tok;
++    if (t == ' ' || t == '\t') {
++        if (*last == ' ')
++            return;
++        t = ' ';
++        cstr_ccat(cs, ' ');
++    } else if (t == TOK_LINEFEED) {
++        cstr_ccat(cs, '\n');
++    } else {
++        if (asm_need_blank(*last, t))
++            cstr_ccat(cs, ' ');
++        cstr_cat(cs, get_tok_str(t, &tokc), -1);
++    }
++    *last = t;
++}
++
++static int asm_text_flags(void)
++{
++    int saved = parse_flags;
++    parse_flags = (parse_flags | PARSE_FLAG_SPACES) & ~PARSE_FLAG_TOK_STR;
++    return saved;
++}
++
++/* the text of the rest of the line, from the current token */
++static void asm_line_text(CString *cs)
++{
++    int saved = asm_text_flags(), last = 0;
++    while (tok != TOK_LINEFEED && tok != ';' && tok != TOK_EOF) {
++        asm_add_tok(cs, &last);
++        next();
++    }
++    parse_flags = saved;
++    cstr_ccat(cs, 0);
++}
++
++static int asm_block_begins(int t, int end)
++{
++    return t == TOK_ASMDIR_macro;
++}
++
++/* the text of the next lines up to the directive 'end' (of this block,
++   not of a nested one), which is the current token on return */
++static void asm_block_text(CString *cs, int end)
++{
++    int saved = asm_text_flags(), last = 0, depth = 0, bol = 1;
++    for (;;) {
++        next();
++        if (tok == TOK_EOF)
++            tcc_error("missing %s", get_tok_str(end, NULL));
++        if (bol && asm_block_begins(tok, end))
++            depth++;
++        else if (bol && tok == end && depth-- == 0)
++            break;
++        if (tok != ' ' && tok != '\t')
++            bol = tok == TOK_LINEFEED || tok == ';';
++        asm_add_tok(cs, &last);
++    }
++    parse_flags = saved;
++    cstr_ccat(cs, 0);
++}
++
++static void asm_unquote(char *p)
++{
++    int n = strlen(p);
++    if (n >= 2 && p[0] == '"' && p[n - 1] == '"') {
++        memmove(p, p + 1, n - 2);
++        p[n - 2] = 0;
++    }
++}
++
++/* Split macro arguments in place, like GNU as: they are separated by
++   commas or blanks, except inside quotes or brackets, and a quoted one
++   loses its quotes.  Returns their number. */
++static int asm_split_args(char *p, char **args, int max)
++{
++    char *q = p;
++    int n = 0, depth;
++    for (;;) {
++        while (*p == ' ')
++            p++;
++        if (!*p)
++            break;
++        if (n == max)
++            tcc_error("too many macro arguments");
++        args[n++] = q;
++        if (*p == '"') {
++            while (*++p && *p != '"') {
++                if (*p == '\\' && p[1] == '"')
++                    p++;
++                *q++ = *p;
++            }
++            if (*p)
++                p++;
++        } else {
++            for (depth = 0; *p && (depth || (*p != ',' && *p != ' ')); ) {
++                if (*p == '(' || *p == '[')
++                    depth++;
++                else if ((*p == ')' || *p == ']') && depth)
++                    depth--;
++                else if (*p == '"') {
++                    do
++                        *q++ = *p++;
++                    while (*p && *p != '"');
++                    if (!*p)
++                        break;
++                }
++                *q++ = *p++;
++            }
++        }
++        while (*p == ' ')
++            p++;
++        if (*p == ',')
++            p++;
++        *q++ = 0;
++    }
++    return n;
++}
++
++/* is p[0..n) the name of the token t */
++static int asm_is_name(const char *p, int n, int t)
++{
++    const char *s = get_tok_str(t, NULL);
++    return strlen(s) == n && !memcmp(s, p, n);
++}
++
++static int asm_name_len(const char *p)
++{
++    int n = 0;
++    if (isid(*p))
++        while (isid(p[n]) || isnum(p[n]))
++            n++;
++    return n;
++}
++
++/* the expansion of a body: "\name" is the value of the parameter, "\@"
++   the number of the expansion, "\()" nothing */
++static void asm_subst(CString *out, const char *p,
++                      int nb, const int *params, const char **vals)
++{
++    int i, n;
++    while (*p) {
++        if (*p == '\\') {
++            if (p[1] == '@') {
++                cstr_printf(out, "%d", asm_macro_count);
++                p += 2;
++                continue;
++            }
++            if (p[1] == '(' && p[2] == ')') {
++                p += 3;
++                continue;
++            }
++            n = asm_name_len(p + 1);
++            for (i = 0; i < nb; i++)
++                if (asm_is_name(p + 1, n, params[i])) {
++                    cstr_cat(out, vals[i], -1);
++                    break;
++                }
++            if (i < nb) {
++                p += 1 + n;
++                continue;
++            }
++        }
++        cstr_ccat(out, *p++);
++    }
++}
++
++/* assemble an expansion */
++static void asm_expand(TCCState *s1, CString *cs, int global)
++{
++    const int *saved_macro_ptr = macro_ptr;
++    int saved_tok = tok;
++
++    if (++asm_macro_level > 100)
++        tcc_error("macros nested too deeply");
++    tcc_open_bf(s1, ":macro:", cs->size);
++    memcpy(file->buffer, cs->data, cs->size);
++    macro_ptr = NULL;
++    tcc_assemble_internal(s1, 0, global);
++    tcc_close();
++    macro_ptr = saved_macro_ptr;
++    tok = saved_tok;
++    asm_macro_level--;
++}
++
++/* .macro name param...: the definition up to .endm */
++static void asm_macro_define(void)
++{
++    char *pnames[ASM_MAX_PARAMS], *p;
++    int params[ASM_MAX_PARAMS];
++    int name, nb, i, n;
++    AsmMacro *m;
++    CString cs;
++
++    next();
++    if (tok < TOK_IDENT)
++        expect("macro name");
++    name = tok;
++    if (*asm_macro_find(name))
++        tcc_error("macro '%s' already defined", get_tok_str(name, NULL));
++    next();
++    cstr_new(&cs);
++    asm_line_text(&cs);
++    p = cs.data;
++    while (*p == ' ')
++        p++;
++    if (*p == ',')
++        p++;
++    nb = asm_split_args(p, pnames, ASM_MAX_PARAMS);
++    for (i = 0; i < nb; i++) {
++        n = asm_name_len(pnames[i]);
++        if (!n || pnames[i][n])
++            tcc_error("bad parameter list for macro '%s'", get_tok_str(name, NULL));
++        params[i] = tok_alloc(pnames[i], n)->tok;
++    }
++    cstr_reset(&cs);
++    asm_block_text(&cs, TOK_ASMDIR_endm);
++    m = tcc_mallocz(sizeof *m);
++    m->name = name;
++    m->nb_params = nb;
++    memcpy(m->params, params, nb * sizeof *params);
++    m->body = tcc_strdup(cs.data);
++    m->next = asm_macros;
++    asm_macros = m;
++    cstr_free(&cs);
++    next();
++}
++
++/* a macro invocation: the arguments are the rest of the line, by
++   position or as "name=value" */
++static void asm_macro_call(TCCState *s1, AsmMacro *m, int global)
++{
++    char *args[ASM_MAX_ARGS], *a;
++    const char *vals[ASM_MAX_PARAMS];
++    int i, j, k, n, pos = 0;
++    CString line, ex;
++
++    cstr_new(&line);
++    asm_line_text(&line);
++    n = asm_split_args(line.data, args, ASM_MAX_ARGS);
++    memset(vals, 0, sizeof vals);
++    for (i = 0; i < n; i++) {
++        a = args[i];
++        k = asm_name_len(a);
++        if (k && a[k] == '=' && a[k + 1] != '=') {
++            for (j = 0; j < m->nb_params; j++)
++                if (asm_is_name(a, k, m->params[j]))
++                    break;
++            if (j == m->nb_params)
++                tcc_error("macro '%s' has no parameter '%.*s'",
++                          get_tok_str(m->name, NULL), k, a);
++            a += k + 1;
++            asm_unquote(a);
++        } else {
++            j = pos++;
++            if (j >= m->nb_params)
++                tcc_error("too many arguments to macro '%s'",
++                          get_tok_str(m->name, NULL));
++        }
++        vals[j] = a;
++    }
++    for (i = 0; i < m->nb_params; i++)
++        if (!vals[i])
++            vals[i] = "";
++    cstr_new(&ex);
++    asm_subst(&ex, m->body, m->nb_params, m->params, vals);
++    asm_macro_count++;
++    cstr_free(&line);
++    asm_expand(s1, &ex, global);
++    cstr_free(&ex);
++}
++
+ static void asm_parse_directive(TCCState *s1, int global)
+ {
+     int n, offset, v, size, tok1, c;
+@@ -983,6 +1313,25 @@ static void asm_parse_directive(TCCState *s1, int global)
+         asm_if_depth--;
+         next();
+         break;
++    case TOK_ASMDIR_macro:
++        asm_macro_define();
++        break;
++    case TOK_ASMDIR_endm:
++        tcc_error(".endm without .macro");
++    case TOK_ASMDIR_purgem:
++        {
++            AsmMacro **pm;
++            next();
++            if (tok < TOK_IDENT)
++                expect("macro name");
++            pm = asm_macro_find(tok);
++            if (*pm)
++                asm_macro_delete(pm);
++            else
++                tcc_warning("macro '%s' is not defined", get_tok_str(tok, NULL));
++            next();
++            break;
++        }
+     case TOK_ASMDIR_err:
+         tcc_error(".err encountered");
+     case TOK_ASMDIR_error:
+@@ -1391,10 +1740,12 @@ static void asm_parse_directive(TCCState *s1, int global)
+ /* assemble a file */
+ static int tcc_assemble_internal(TCCState *s1, int do_preprocess, int global)
+ {
++    AsmMacro *m;
+     int opcode;
+     int saved_parse_flags = parse_flags;
+ 
+-    parse_flags = PARSE_FLAG_ASM_FILE | PARSE_FLAG_TOK_STR;
++    /* "\" is a token: a macro body is recorded with its "\param" */
++    parse_flags = PARSE_FLAG_ASM_FILE | PARSE_FLAG_TOK_STR | PARSE_FLAG_ACCEPT_STRAYS;
+     if (do_preprocess)
+         parse_flags |= PARSE_FLAG_PREPROCESS;
+     for(;;) {
+@@ -1444,6 +1795,8 @@ static int tcc_assemble_internal(TCCState *s1, int do_preprocess, int global)
+             } else if (tok == '=') {
+ 		set_symbol(s1, opcode);
+                 goto redo;
++            } else if ((m = *asm_macro_find(opcode)) != NULL) {
++                asm_macro_call(s1, m, global);
+             } else {
+                 asm_opcode(s1, opcode);
+             }
+diff --git a/tccgen.c b/tccgen.c
+index 24a5229..24817a4 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -495,6 +495,7 @@ ST_FUNC void tccgen_finish(TCCState *s1)
+     dynarray_reset(&pending_aliases, &nb_pending_aliases);
+ #ifdef CONFIG_TCC_ASM
+     dynarray_reset(&asm_reg_aliases, &nb_asm_reg_aliases);
++    asm_free_macros();
+ #endif
+     sym_pop(&global_stack, NULL, 0);
+     sym_pop(&local_stack, NULL, 0);
+diff --git a/tcctok.h b/tcctok.h
+index c09f0e6..729725a 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -461,6 +461,9 @@
+  DEF_ASMDIR(err)
+  DEF_ASMDIR(warning)
+  DEF_ASMDIR(print)
++ DEF_ASMDIR(macro)
++ DEF_ASMDIR(endm)
++ DEF_ASMDIR(purgem)
+  DEF_ASMDIR(org)
+  DEF_ASMDIR(quad)
+  DEF_ASMDIR(octa)
+diff --git a/tests/tests2/258_asm_macros.c b/tests/tests2/258_asm_macros.c
+index 3bc8c0d..e26c0ca 100644
+--- a/tests/tests2/258_asm_macros.c
++++ b/tests/tests2/258_asm_macros.c
+@@ -27,7 +27,22 @@
+              ".ifdef def_a\n.byte 1\n.endif\n.ifdef def_b\n.byte 2\n.endif\n" \
+              ".ifdef def_ref\n.byte 3\n.endif\n.ifdef def_none\n.byte 4\n.endif\n" \
+              ".ifndef def_a\n.byte 5\n.endif\n.ifndef def_none\n.byte 6\n.endif\n" \
+-             ".if 0\n.ifdef def_a\n.byte 7\n.endif\n.else\n.byte 8\n.endif")
++             ".if 0\n.ifdef def_a\n.byte 7\n.endif\n.else\n.byte 8\n.endif") \
++    I(mpos, ".macro m_pos a, b\n.byte \\a, \\b\n.endm\nm_pos 1, 2\nm_pos 3 4\n" \
++            "m_pos 1+2, (3 * 4)\nm_pos b=7, a=8") \
++    I(mempty, ".macro m_two a, b\n.byte 1 \\a \\b\n.endm\nm_two ,+5\nm_two +1\nm_two") \
++    I(mstr, ".macro m_str s\n.ascii \"<\\s>\"\n.endm\nm_str \"a b\"\nm_str c\nm_str") \
++    I(mglue, ".macro m_glue n\n.set sym_\\n\\()_v, \\n * 2\n.byte sym_\\n\\()_v\n.endm\n" \
++             "m_glue 3\nm_glue 4") \
++    I(mcount, ".macro m_at\n.byte \\@\n.endm\nm_at\nm_at") \
++    I(mnest, ".macro m_in x\n.byte \\x + 1\n.endm\n" \
++             ".macro m_out x\nm_in \\x\nm_in \\x\\x\n.endm\nm_out 2") \
++    I(mdef, ".macro m_def name, v\n.macro \\name\n.byte \\v\n.endm\n.endm\n" \
++            "m_def m_made, 9\nm_made\n.purgem m_made\nm_def m_made, 10\nm_made") \
++    I(mif, ".macro m_if x\n.if \\x > 1\n.byte 1\n.else\n.byte 0\n.endif\n.endm\n" \
++           "m_if 1\nm_if 5") \
++    I(mrec, ".macro m_rec n\n.byte \\n\n.if \\n\nm_rec (\\n-1)\n.endif\n.endm\nm_rec 3") \
++    I(msemi, ".macro m_semi\n.byte 1; .byte 2\n.endm\nm_semi; .byte 3")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ ITEMS
+diff --git a/tests/tests2/258_asm_macros.expect b/tests/tests2/258_asm_macros.expect
+index fde24e1..a2b0d08 100644
+--- a/tests/tests2/258_asm_macros.expect
++++ b/tests/tests2/258_asm_macros.expect
+@@ -8,3 +8,13 @@ ifsemi: 02 03
+ if64: 01
+ ifskip: 01
+ ifdef: 01 02 06 08
++mpos: 01 02 03 04 03 0c 08 07
++mempty: 06 02 01
++mstr: 3c 61 20 62 3e 3c 63 3e 3c 3e
++mglue: 06 08
++mcount: 0c 0d
++mnest: 03 17
++mdef: 09 0a
++mif: 00 01
++mrec: 03 02 01 00
++msemi: 01 02 03
+diff --git a/tests/tests2/259_asm_macro_errors.c b/tests/tests2/259_asm_macro_errors.c
+index c71a18d..605fcb9 100644
+--- a/tests/tests2/259_asm_macro_errors.c
++++ b/tests/tests2/259_asm_macro_errors.c
+@@ -27,4 +27,28 @@ __asm__(".if 0\n.err\n.else\n.err\n.endif");
+ #elif defined test_warning
+ __asm__(".print \"printed\"\n.warning \"a warning\"\n.warning\n.error \"done\"");
+ 
++#elif defined test_macro_redefined
++__asm__(".macro m\n.endm\n.macro m\n.endm");
++
++#elif defined test_endm_without_macro
++__asm__(".endm");
++
++#elif defined test_missing_endm
++__asm__(".macro m\n.byte 1");
++
++#elif defined test_bad_parameter
++__asm__(".macro m 1a\n.endm");
++
++#elif defined test_too_many_arguments
++__asm__(".macro m a\n.endm\nm 1, 2");
++
++#elif defined test_no_such_parameter
++__asm__(".macro m a\n.endm\nm b=1");
++
++#elif defined test_nested_too_deeply
++__asm__(".macro m\nm\n.endm\nm");
++
++#elif defined test_purgem_undefined
++__asm__(".purgem m\n.error \"done\"");
++
+ #endif
+diff --git a/tests/tests2/259_asm_macro_errors.expect b/tests/tests2/259_asm_macro_errors.expect
+index a16c1c5..e817e9f 100644
+--- a/tests/tests2/259_asm_macro_errors.expect
++++ b/tests/tests2/259_asm_macro_errors.expect
+@@ -27,3 +27,28 @@ printed
+ 259_asm_macro_errors.c:28: warning: a warning
+ 259_asm_macro_errors.c:27: warning: .warning directive invoked in source file
+ 259_asm_macro_errors.c:28: error: done
++
++[test_macro_redefined]
++259_asm_macro_errors.c:31: error: macro 'm' already defined
++
++[test_endm_without_macro]
++259_asm_macro_errors.c:34: error: .endm without .macro
++
++[test_missing_endm]
++259_asm_macro_errors.c:37: error: missing .endm
++
++[test_bad_parameter]
++259_asm_macro_errors.c:39: error: bad parameter list for macro 'm'
++
++[test_too_many_arguments]
++259_asm_macro_errors.c:42: error: too many arguments to macro 'm'
++
++[test_no_such_parameter]
++259_asm_macro_errors.c:45: error: macro 'm' has no parameter 'b'
++
++[test_nested_too_deeply]
++259_asm_macro_errors.c:48: error: macros nested too deeply
++
++[test_purgem_undefined]
++259_asm_macro_errors.c:52: warning: macro 'm' is not defined
++259_asm_macro_errors.c:52: error: done

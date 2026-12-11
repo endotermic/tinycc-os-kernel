@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 11:49:46 +0200
+Subject: [PATCH] x86-asm: BMI1 and BMI2
+
+andn, blsr, blsmsk, blsi, bzhi, sarx, shlx, shrx, pdep, pext, mulx and
+rorx: VEX on general registers.  VEX.vvvv is a register like the
+destination, the first operand of bzhi and the shifts (OPC_NDS1).
+---
+ i386-asm.c                             | 10 +++++--
+ i386-asm.h                             | 26 +++++++++++++++++
+ tests/tests2/239_x86_vex.c             | 40 +++++++++++++++++++++++---
+ tests/tests2/239_x86_vex.expect        | 32 +++++++++++++++++++++
+ tests/tests2/240_x86_asm_errors.c      |  6 ++++
+ tests/tests2/240_x86_asm_errors.expect |  3 ++
+ 6 files changed, 110 insertions(+), 7 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 523091d..cad1c36 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -64,6 +64,7 @@
+ #define OPC_AVXN    (OPC_AVX | OPC_NDS)
+ #define OPC_VEX    0x400000 /* an instruction of AVX only, with OPC_NDS too */
+ #define OPC_VEXW   0x800000 /* VEX.W, also in 32-bit code */
++#define OPC_NDS1  0x1000000 /* VEX.vvvv is the first operand (shlx) */
+ 
+ /* in order to compress the operand type, we use specific operands and
+    we or only with EA  */
+@@ -978,7 +979,8 @@ again:
+            destination of a group (a shift by an immediate) */
+         vi = -1;
+         if ((vex || (pa->instr_type & OPC_VEX)) && (pa->instr_type & OPC_NDS))
+-            vi = pa->instr_type >> OPC_GROUP_SHIFT & 7 ? nb_ops - 1 : nb_ops - 2;
++            vi = pa->instr_type & OPC_NDS1 ? 0
++                : pa->instr_type >> OPC_GROUP_SHIFT & 7 ? nb_ops - 1 : nb_ops - 2;
+         if (pa->nb_ops != nb_ops - (vi >= 0))
+             continue;
+         /* the q suffix only in 64-bit code */
+@@ -1030,6 +1032,10 @@ again:
+                 goto next;
+ 	    alltypes |= ops[j].type;
+         }
++        /* VEX.vvvv: a register like the destination */
++        if (vi >= 0 && !(ops[vi].type & op_type[pa->nb_ops - 1]
++                         & (OP_SSE | OP_YMM | OP_REG32 | OP_REG64)))
++            goto next;
+         (void)alltypes; /* maybe unused */
+         /* all is matching ! */
+         break;
+@@ -1093,8 +1099,6 @@ again:
+         if (alltypes & OP_MMX)
+             tcc_error("bad operand with opcode '%s'", get_tok_str(vex, NULL));
+         if (vi >= 0) {
+-            if (!(ops[vi].type & OP_SSE))
+-                tcc_error("bad operand with opcode '%s'", get_tok_str(vex, NULL));
+             vreg = ops[vi].reg;
+             vy = ymm >> vi & 1;
+             for (i = vi; i < nb_ops - 1; i++)
+diff --git a/i386-asm.h b/i386-asm.h
+index 894fc58..ff2e0ab 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -797,6 +797,32 @@ ALT(DEF_ASM_OP2(movupd, 0x660f11, 0, OPC_MODRM | OPC_AVX, OPT_SSE, OPT_EA))
+     DEF_ASM_OP2(vpsllvq, 0x6647, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_VEXW, OPT_EA | OPT_VEC, OPT_VEC)
+     DEF_ASM_OP3(vpblendd, 0x6602, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_NDS, OPT_IM8, OPT_EA | OPT_VEC, OPT_VEC)
+ 
++    /* bmi1, bmi2: VEX on general registers */
++    DEF_ASM_OP2(andn, 0xf2, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS, OPT_EA | OPT_REG32, OPT_REG32)
++ALT(DEF_ASM_OP2(andn, 0xf2, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_48, OPT_EA | OPT_REG64, OPT_REG64))
++    DEF_ASM_OP1(blsr, 0xf3, 1, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS, OPT_EA | OPT_REG32)
++ALT(DEF_ASM_OP1(blsr, 0xf3, 1, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_48, OPT_EA | OPT_REG64))
++    DEF_ASM_OP1(blsmsk, 0xf3, 2, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS, OPT_EA | OPT_REG32)
++ALT(DEF_ASM_OP1(blsmsk, 0xf3, 2, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_48, OPT_EA | OPT_REG64))
++    DEF_ASM_OP1(blsi, 0xf3, 3, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS, OPT_EA | OPT_REG32)
++ALT(DEF_ASM_OP1(blsi, 0xf3, 3, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_48, OPT_EA | OPT_REG64))
++    DEF_ASM_OP2(bzhi, 0xf5, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_NDS1, OPT_EA | OPT_REG32, OPT_REG32)
++ALT(DEF_ASM_OP2(bzhi, 0xf5, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_NDS1 | OPC_48, OPT_EA | OPT_REG64, OPT_REG64))
++    DEF_ASM_OP2(sarx, 0xf3f7, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_NDS1, OPT_EA | OPT_REG32, OPT_REG32)
++ALT(DEF_ASM_OP2(sarx, 0xf3f7, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_NDS1 | OPC_48, OPT_EA | OPT_REG64, OPT_REG64))
++    DEF_ASM_OP2(shlx, 0x66f7, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_NDS1, OPT_EA | OPT_REG32, OPT_REG32)
++ALT(DEF_ASM_OP2(shlx, 0x66f7, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_NDS1 | OPC_48, OPT_EA | OPT_REG64, OPT_REG64))
++    DEF_ASM_OP2(shrx, 0xf2f7, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_NDS1, OPT_EA | OPT_REG32, OPT_REG32)
++ALT(DEF_ASM_OP2(shrx, 0xf2f7, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_NDS1 | OPC_48, OPT_EA | OPT_REG64, OPT_REG64))
++    DEF_ASM_OP2(pdep, 0xf2f5, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS, OPT_EA | OPT_REG32, OPT_REG32)
++ALT(DEF_ASM_OP2(pdep, 0xf2f5, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_48, OPT_EA | OPT_REG64, OPT_REG64))
++    DEF_ASM_OP2(pext, 0xf3f5, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS, OPT_EA | OPT_REG32, OPT_REG32)
++ALT(DEF_ASM_OP2(pext, 0xf3f5, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_48, OPT_EA | OPT_REG64, OPT_REG64))
++    DEF_ASM_OP2(mulx, 0xf2f6, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS, OPT_EA | OPT_REG32, OPT_REG32)
++ALT(DEF_ASM_OP2(mulx, 0xf2f6, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_NDS | OPC_48, OPT_EA | OPT_REG64, OPT_REG64))
++    DEF_ASM_OP3(rorx, 0xf2f0, 0, OPC_MODRM | OPC_VEX | OPC_0F3A, OPT_IM8, OPT_EA | OPT_REG32, OPT_REG32)
++ALT(DEF_ASM_OP3(rorx, 0xf2f0, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_48, OPT_IM8, OPT_EA | OPT_REG64, OPT_REG64))
++
+     /* Control-Flow Enforcement; endbr64 must be last (TOK_ASM_alllast) */
+     DEF_ASM_OP0L(endbr32, 0xf30f1e, 7, OPC_MODRM | OPC_NO64)
+     DEF_ASM_OP0L(endbr64, 0xf30f1e, 7, OPC_MODRM)
+diff --git a/tests/tests2/239_x86_vex.c b/tests/tests2/239_x86_vex.c
+index 5c8807a..00c63a4 100644
+--- a/tests/tests2/239_x86_vex.c
++++ b/tests/tests2/239_x86_vex.c
+@@ -1,5 +1,5 @@
+-/* AVX: the VEX forms of SSE instructions and the instructions of AVX
+-   only, compared with GNU as */
++/* VEX: the AVX forms of SSE instructions, the instructions of AVX only
++   and BMI, compared with GNU as */
+ 
+ #include <stdio.h>
+ 
+@@ -231,7 +231,23 @@
+     I(a224, "vpsllvd (%eax),%ymm2,%ymm3") \
+     I(a225, "vpsllvq %xmm1,%xmm2,%xmm3") \
+     I(a226, "vpblendd $0x55,%xmm1,%xmm2,%xmm3") \
+-    I(a227, "vpblendd $0x55,(%eax),%ymm2,%ymm3")
++    I(a227, "vpblendd $0x55,(%eax),%ymm2,%ymm3") \
++    I(a228, "andn %eax,%ebx,%ecx") \
++    I(a229, "andn 4(%esi),%ebx,%ecx") \
++    I(a230, "blsr %eax,%ebx") \
++    I(a231, "blsr (%eax),%ebx") \
++    I(a232, "blsmsk %eax,%ebx") \
++    I(a233, "blsi %eax,%ebx") \
++    I(a234, "bzhi %eax,%ebx,%ecx") \
++    I(a235, "bzhi %eax,(%esi),%ecx") \
++    I(a236, "sarx %eax,%ebx,%ecx") \
++    I(a237, "shlx %eax,%ebx,%ecx") \
++    I(a238, "shrx %eax,(%esi),%ecx") \
++    I(a239, "pdep %eax,%ebx,%ecx") \
++    I(a240, "pext 8(%esi),%ebx,%ecx") \
++    I(a241, "mulx %eax,%ebx,%ecx") \
++    I(a242, "rorx $7,%eax,%ebx") \
++    I(a243, "rorx $7,(%esi),%ebx")
+ 
+ #define INSNS64 \
+     I(b0, "vmovd %r11d,%xmm9") \
+@@ -277,7 +293,23 @@
+     I(b40, "vinserti128 $1,%xmm9,%ymm10,%ymm11") \
+     I(b41, "vextracti128 $1,%ymm9,%xmm10") \
+     I(b42, "vpsllvq %ymm8,%ymm9,%ymm15") \
+-    I(b43, "vpblendd $1,(%r12,%r13,4),%ymm14,%ymm15")
++    I(b43, "vpblendd $1,(%r12,%r13,4),%ymm14,%ymm15") \
++    I(b44, "andn %rax,%rbx,%rcx") \
++    I(b45, "andn %r9,%r10,%r11") \
++    I(b46, "andn %r9d,%r10d,%r11d") \
++    I(b47, "blsr %r8,%rbx") \
++    I(b48, "blsmsk (%r9),%r10") \
++    I(b49, "blsi %rax,%r15") \
++    I(b50, "bzhi %r12,%r13,%r14") \
++    I(b51, "sarx %rax,%rbx,%rcx") \
++    I(b52, "shlx %r8d,%ebx,%r11d") \
++    I(b53, "shrx %rax,(%r9),%rcx") \
++    I(b54, "pdep %rax,%rbx,%rcx") \
++    I(b55, "pext %r10,%r11,%r12") \
++    I(b56, "mulx %rax,%rbx,%rcx") \
++    I(b57, "mulx (%r8),%r9,%r10") \
++    I(b58, "rorx $13,%r8,%r9") \
++    I(b59, "rorx $13,%rax,%rbx")
+ 
+ #define INSNS INSNS32 INSNS64
+ 
+diff --git a/tests/tests2/239_x86_vex.expect b/tests/tests2/239_x86_vex.expect
+index 5719853..bc6e514 100644
+--- a/tests/tests2/239_x86_vex.expect
++++ b/tests/tests2/239_x86_vex.expect
+@@ -226,6 +226,22 @@ vpsllvd (%eax),%ymm2,%ymm3: c4 e2 6d 47 18
+ vpsllvq %xmm1,%xmm2,%xmm3: c4 e2 e9 47 d9
+ vpblendd $0x55,%xmm1,%xmm2,%xmm3: c4 e3 69 02 d9 55
+ vpblendd $0x55,(%eax),%ymm2,%ymm3: c4 e3 6d 02 18 55
++andn %eax,%ebx,%ecx: c4 e2 60 f2 c8
++andn 4(%esi),%ebx,%ecx: c4 e2 60 f2 4e 04
++blsr %eax,%ebx: c4 e2 60 f3 c8
++blsr (%eax),%ebx: c4 e2 60 f3 08
++blsmsk %eax,%ebx: c4 e2 60 f3 d0
++blsi %eax,%ebx: c4 e2 60 f3 d8
++bzhi %eax,%ebx,%ecx: c4 e2 78 f5 cb
++bzhi %eax,(%esi),%ecx: c4 e2 78 f5 0e
++sarx %eax,%ebx,%ecx: c4 e2 7a f7 cb
++shlx %eax,%ebx,%ecx: c4 e2 79 f7 cb
++shrx %eax,(%esi),%ecx: c4 e2 7b f7 0e
++pdep %eax,%ebx,%ecx: c4 e2 63 f5 c8
++pext 8(%esi),%ebx,%ecx: c4 e2 62 f5 4e 08
++mulx %eax,%ebx,%ecx: c4 e2 63 f6 c8
++rorx $7,%eax,%ebx: c4 e3 7b f0 d8 07
++rorx $7,(%esi),%ebx: c4 e3 7b f0 1e 07
+ vmovd %r11d,%xmm9: c4 41 79 6e cb
+ vpaddw %xmm9,%xmm11,%xmm12: c4 41 21 fd e1
+ vpaddusw %xmm9,%xmm11,%xmm12: c4 41 21 dd e1
+@@ -270,3 +286,19 @@ vinserti128 $1,%xmm9,%ymm10,%ymm11: c4 43 2d 38 d9 01
+ vextracti128 $1,%ymm9,%xmm10: c4 43 7d 39 ca 01
+ vpsllvq %ymm8,%ymm9,%ymm15: c4 42 b5 47 f8
+ vpblendd $1,(%r12,%r13,4),%ymm14,%ymm15: c4 03 0d 02 3c ac 01
++andn %rax,%rbx,%rcx: c4 e2 e0 f2 c8
++andn %r9,%r10,%r11: c4 42 a8 f2 d9
++andn %r9d,%r10d,%r11d: c4 42 28 f2 d9
++blsr %r8,%rbx: c4 c2 e0 f3 c8
++blsmsk (%r9),%r10: c4 c2 a8 f3 11
++blsi %rax,%r15: c4 e2 80 f3 d8
++bzhi %r12,%r13,%r14: c4 42 98 f5 f5
++sarx %rax,%rbx,%rcx: c4 e2 fa f7 cb
++shlx %r8d,%ebx,%r11d: c4 62 39 f7 db
++shrx %rax,(%r9),%rcx: c4 c2 fb f7 09
++pdep %rax,%rbx,%rcx: c4 e2 e3 f5 c8
++pext %r10,%r11,%r12: c4 42 a2 f5 e2
++mulx %rax,%rbx,%rcx: c4 e2 e3 f6 c8
++mulx (%r8),%r9,%r10: c4 42 b3 f6 10
++rorx $13,%r8,%r9: c4 43 fb f0 c8 0d
++rorx $13,%rax,%rbx: c4 e3 fb f0 d8 0d
+diff --git a/tests/tests2/240_x86_asm_errors.c b/tests/tests2/240_x86_asm_errors.c
+index 72026a8..128172f 100644
+--- a/tests/tests2/240_x86_asm_errors.c
++++ b/tests/tests2/240_x86_asm_errors.c
+@@ -53,4 +53,10 @@ void f(void)
+ {
+     __asm__("vinserti128 $1,%xmm1,%xmm2,%ymm3");
+ }
++
++#elif defined test_bmi_sizes
++void f(void)
++{
++    __asm__("andn %eax,%ebx,%cx");
++}
+ #endif
+diff --git a/tests/tests2/240_x86_asm_errors.expect b/tests/tests2/240_x86_asm_errors.expect
+index dacc8ca..ead48d7 100644
+--- a/tests/tests2/240_x86_asm_errors.expect
++++ b/tests/tests2/240_x86_asm_errors.expect
+@@ -24,3 +24,6 @@
+ 
+ [test_avx_vvvv_width]
+ 240_x86_asm_errors.c:53: error: bad operand with opcode 'vinserti128'
++
++[test_bmi_sizes]
++240_x86_asm_errors.c:59: error: bad operand with opcode 'andn'

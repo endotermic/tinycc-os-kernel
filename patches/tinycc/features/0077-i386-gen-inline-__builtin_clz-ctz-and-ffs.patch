@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 16:16:20 +0200
+Subject: [PATCH] i386-gen: inline __builtin_clz, ctz and ffs
+
+As on x86_64: bsr or bsf instead of a libtcc1 call.  A long long is
+scanned in its two halves.
+---
+ i386-gen.c            | 54 +++++++++++++++++++++++++++++++++++++++++++
+ tccgen.c              |  2 +-
+ tests/tests2/Makefile |  2 +-
+ 3 files changed, 56 insertions(+), 2 deletions(-)
+
+diff --git a/i386-gen.c b/i386-gen.c
+index 04bfeee..5fbb61a 100644
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -506,6 +506,60 @@ static void gcall_or_jmp(int is_jmp)
+     }
+ }
+ 
++/* __builtin_clz (kind 0), ctz (1) and ffs (3) of vtop, inline; a long
++   long value is scanned in two halves, in %edx:%eax */
++ST_FUNC void gen_bitscan_op(int kind, int bits)
++{
++    int r;
++    if (bits == 32) {
++        r = gv(RC_INT);
++        o(kind == 0 ? 0xbd0f : 0xbc0f);         /* bsr/bsf r,r */
++        o(0xc0 | r << 3 | r);
++        if (kind == 0) {
++            o(0xf083 | r << 8);                 /* xor $31,r */
++            g(31);
++        } else if (kind == 3) {
++            o(0x0575);                          /* jnz 1f (bsf of 0 sets ZF) */
++            o(0xb8 + r);                        /* mov $-1,r */
++            gen_le32(-1);
++            o(0xc083 | r << 8);                 /* 1: add $1,r */
++            g(1);
++        }
++        return;
++    }
++    gv(RC_IRET);
++    save_reg(TREG_ECX);
++    if (kind == 0) {
++        o(0xcabd0f);                            /* bsr %edx,%ecx */
++        o(0x0574);                              /* jz 1f */
++        o(0x1ff183);                            /* xor $31,%ecx */
++        o(0x09eb);                              /* jmp 2f */
++        o(0xc8bd0f);                            /* 1: bsr %eax,%ecx */
++        o(0x1ff183);                            /* xor $31,%ecx */
++        o(0x20c183);                            /* add $32,%ecx */
++    } else if (kind == 1) {
++        o(0xc8bc0f);                            /* bsf %eax,%ecx */
++        o(0x0675);                              /* jnz 2f */
++        o(0xcabc0f);                            /* bsf %edx,%ecx */
++        o(0x20c183);                            /* add $32,%ecx */
++    } else {
++        o(0xc8bc0f);                            /* bsf %eax,%ecx */
++        o(0x0875);                              /* jnz 1f */
++        o(0xcabc0f);                            /* bsf %edx,%ecx */
++        o(0x0874);                              /* jz 3f */
++        o(0x20c183);                            /* add $32,%ecx */
++        o(0x41);                                /* 1: inc %ecx */
++        o(0xc889);                              /* mov %ecx,%eax */
++        o(0x02eb);                              /* jmp 4f */
++        o(0xc031);                              /* 3: xor %eax,%eax */
++        goto done;                              /* 4: */
++    }
++    o(0xc889);                                  /* 2: mov %ecx,%eax */
++done:
++    vtop->r = TREG_EAX;
++    vtop->r2 = VT_CONST;
++}
++
+ static const uint8_t fastcall_regs[3] = { TREG_EAX, TREG_EDX, TREG_ECX };
+ static const uint8_t fastcallw_regs[2] = { TREG_ECX, TREG_EDX };
+ 
+diff --git a/tccgen.c b/tccgen.c
+index 02c3de9..95caded 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -5747,7 +5747,7 @@ static void gen_bitscan(int t)
+     parse_builtin_params(0, "e");
+     gen_cast_s(bits == 64 ? VT_LLONG | VT_UNSIGNED : VT_INT | VT_UNSIGNED);
+     if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) != VT_CONST) {
+-#ifdef TCC_TARGET_X86_64
++#if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
+         if (kind != 2) {
+             /* bsr/bsf: freestanding code has no libtcc1 */
+             gen_bitscan_op(kind, bits);
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 512b31a..6beae42 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -23,7 +23,6 @@ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 180_asm_imm_addend.test # x86_64 asm
+  SKIP += 176_x86_64_reloc8.test # x86_64 ELF objects
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test # x86_64 ELF objects
+- SKIP += 223_bitscan_inline.test # bsr/bsf
+ endif
+ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 85_asm-outside-function.test # x86 asm
+@@ -38,6 +37,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
+  SKIP += 192_shift_by_one.test # x86 code
++ SKIP += 223_bitscan_inline.test # bsr/bsf
+  SKIP += 212_builtin_trap.test # ud2
+ endif
+ ifeq ($(CONFIG_backtrace),no)

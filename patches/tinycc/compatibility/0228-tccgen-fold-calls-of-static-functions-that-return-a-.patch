@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 10:05:32 +0200
+Subject: [PATCH] tccgen: fold calls of static functions that return a constant
+
+    static int enabled(int f) { return 0; }
+    ...
+    if (enabled(i++))
+        undefined_fn();
+
+referenced undefined_fn.  gcc inlines such a function and drops what
+the constant guards, and code relies on that: stubs of a disabled
+feature, with the callers naming the feature's functions.
+
+A static function whose body is "{ }" or "{ return <expr>; }" with a
+constant <expr> now gives the constant at its calls: the arguments are
+evaluated, no call is made.  At the definition the saved body is read
+again and the expression parsed without code, with the parameters in
+scope; a call or a store in it, braces or brackets keep the function
+as it is.  The value goes in the c field of the function type, so a
+declaration that shares the type through __typeof (an alias, a weak
+one) is not folded: only calls of the defined symbol are.
+---
+ tcc.h                                    |  3 +-
+ tccgen.c                                 | 85 ++++++++++++++++++++++++
+ tests/tests2/291_fold_static_call.c      | 44 ++++++++++++
+ tests/tests2/291_fold_static_call.expect |  4 ++
+ 4 files changed, 135 insertions(+), 1 deletion(-)
+ create mode 100644 tests/tests2/291_fold_static_call.c
+ create mode 100644 tests/tests2/291_fold_static_call.expect
+
+diff --git a/tcc.h b/tcc.h
+index a3d08e5..2cd80a3 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -530,7 +530,8 @@ struct FuncAttr {
+     func_noregparm : 1, /* regparm(0): not -mregparm either */
+     func_cdecl  : 1, /* cdecl: not -mrtd either */
+     func_used   : 1, /* attribute((used)) */
+-    xxxx        : 11;
++    func_fold   : 1, /* calls give the constant 'c' (fold_function()) */
++    xxxx        : 10;
+ };
+ 
+ /* symbol management */
+diff --git a/tccgen.c b/tccgen.c
+index 75a9f90..db533d0 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -197,6 +197,7 @@ ST_FUNC void gsym(int t)
+ }
+ 
+ static int nocode_loop; /* in a loop that stays without code (dead_loop()) */
++static int fold_pure; /* fold_function(): no side effect yet */
+ 
+ /* Clear 'nocode_wanted' if current pc is a label */
+ static int gind()
+@@ -4207,6 +4208,9 @@ ST_FUNC void vstore(void)
+ {
+     int sbt, dbt, ft, r, size, align, bit_size, bit_pos, delayed_cast;
+ 
++    if (nocode_wanted == 1)
++        fold_pure = 0;
++
+     ft = vtop[-1].type.t;
+     sbt = vtop->type.t & VT_BTYPE;
+     dbt = ft & VT_BTYPE;
+@@ -7108,6 +7112,21 @@ special_math_val:
+ 
+             next();
+             vcheck_cmp(); /* the generators don't like VT_CMP on vtop */
++            if (s->f.func_fold
++                && (vtop[-nb_args].r & (VT_VALMASK | VT_LVAL | VT_SYM))
++                    == (VT_CONST | VT_SYM)
++                && !(vtop[-nb_args].sym->type.t & VT_EXTERN)
++                && !vtop[-nb_args].sym->a.weak) {
++                /* a call of the function defined, not of an alias or
++                   another declaration of its type: no call */
++                for (n = 0; n <= nb_args; n++)
++                    vpop();
++                vpushi(s->c);
++                vtop->type = s->type;
++                goto folded;
++            }
++            if (nocode_wanted == 1)
++                fold_pure = 0;
+             gfunc_call(nb_args);
+ 
+             if (ret_nregs < 0) {
+@@ -7171,6 +7190,7 @@ special_math_val:
+ #endif
+                 }
+             }
++        folded:
+             if (s->f.func_noreturn) {
+                 if (debug_modes)
+ 	            tcc_tcov_block_end(tcc_state, -1);
+@@ -8090,6 +8110,69 @@ static int dead_loop(int t)
+     return nocode_loop = 1;
+ }
+ 
++/* A call of a static function whose body is "{ }" or "{ return <constant>; }"
++   gives the constant (see unary()); the arguments are still evaluated.
++   An optimizing compiler does it after inlining, and code relies on it:
++   stubs of a disabled feature that guard references to the feature.  The
++   expression is parsed without code, with the parameters in scope; one
++   with a side effect (a call or a store), braces or brackets (VLA types)
++   is not folded.  'str' is the saved body. */
++static void fold_function(Sym *sym, TokenString *str)
++{
++    Sym *fs = sym->type.ref, *sa, *top;
++    TokenString ts;
++    int bt = fs->type.t & VT_BTYPE, level = 0, saved_nocode, saved_loc;
++
++    if (bt != VT_VOID && bt != VT_PTR && !is_integer_btype(bt))
++        return;
++    ts = *str;
++    unget_tok(0);
++    begin_macro(&ts, 0);
++    next();
++    next();
++    if (tok == '}') {
++        fs->f.func_fold = bt == VT_VOID;
++        fs->c = 0;
++    } else if (tok == TOK_RETURN && bt != VT_VOID) {
++        do {
++            next();
++            if (tok == '{' || tok == '[' || tok == TOK_EOF)
++                goto done;
++            level += (tok == '(') - (tok == ')');
++        } while (tok != ';' || level);
++        next();
++        if (tok != '}')
++            goto done;
++        end_macro();
++        ts = *str;
++        begin_macro(&ts, 0);
++        next(), next(), next();
++        top = global_stack;
++        local_scope++;
++        for (sa = fs->next; sa; sa = sa->next)
++            sym_push(sa->v & ~SYM_FIELD, &sa->type, VT_LOCAL | VT_LVAL, 0);
++        saved_nocode = nocode_wanted, saved_loc = loc;
++        nocode_wanted = 1, fold_pure = 1;
++        gexpr();
++        gen_cast(&fs->type);
++        if (fold_pure
++            && (vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST
++            && vtop->c.i == (int)vtop->c.i) {
++            fs->f.func_fold = 1;
++            fs->c = vtop->c.i;
++        }
++        vpop();
++        nocode_wanted = saved_nocode, loc = saved_loc, fold_pure = 0;
++        sym_pop(&global_stack, top, 0);
++        local_scope--;
++    }
++done:
++    while (tok != TOK_EOF) /* ends what the expression pushed back */
++        next();
++    end_macro();
++    next();
++}
++
+ static void lblock(int *bsym, int *csym)
+ {
+     struct scope *lo = loop_scope, *co = cur_scope;
+@@ -9976,6 +10059,8 @@ static int decl(int l)
+                     dynarray_add(&tcc_state->inline_fns,
+ 				 &tcc_state->nb_inline_fns, fn);
+                     skip_or_save_block(&fn->func_str);
++                    if (sym->type.t & VT_STATIC)
++                        fold_function(sym, fn->func_str);
+                 } else {
+                     cur_text_section = sec;
+                     gen_function(sym);
+diff --git a/tests/tests2/291_fold_static_call.c b/tests/tests2/291_fold_static_call.c
+new file mode 100644
+index 0000000..194bf65
+--- /dev/null
++++ b/tests/tests2/291_fold_static_call.c
+@@ -0,0 +1,44 @@
++/* a call of a static function that returns a constant gives the
++   constant: what it guards need not exist */
++#include <stdio.h>
++
++extern int undefined_fn(int);
++extern int undefined_var[];
++int g, calls;
++
++static int enabled(int feature) { return 0; }
++static inline _Bool on(void) { return 1 > 2; }
++static void *lookup(const char *name) { return (void *)0; }
++static long err(void) { return -22; }
++static int size(int x) { return sizeof(x) * 2 + (0 ? undefined_fn(x) : 1); }
++static int both(int x) { return enabled(x) || on(); } /* folded calls */
++static void nothing(int *p) { }
++
++/* not folded */
++static int count(void) { return calls++, 0; }
++static int store(void) { return (g = 5, 0); }
++static int call(void) { return (count(), 0); }
++static int param(int x) { return x; }
++static long long big(void) { return 0x100000000LL; }
++static const char *name(void) { return "name"; }
++
++static int weak_impl(void) { return 0; }
++extern __typeof(weak_impl) weak_fn __attribute__((weak, alias("weak_impl")));
++extern __typeof(weak_impl) other_fn; /* defined below, not an alias */
++
++int main(void)
++{
++    int i = 0;
++    if (enabled(i++))
++        undefined_fn(1);
++    if (on() || lookup("x") || both(i))
++        undefined_fn(2);
++    nothing(undefined_var); /* its argument is not used */
++    printf("%d %ld %d\n", i, err(), size(0));
++    printf("%d %d %d %d\n", count(), count(), store(), call());
++    printf("%d %d %d %lld\n", calls, g, param(7), big());
++    printf("%d %d %s\n", weak_fn(), other_fn(), name());
++    return 0;
++}
++
++int other_fn(void) { return 3; }
+diff --git a/tests/tests2/291_fold_static_call.expect b/tests/tests2/291_fold_static_call.expect
+new file mode 100644
+index 0000000..3b30897
+--- /dev/null
++++ b/tests/tests2/291_fold_static_call.expect
+@@ -0,0 +1,4 @@
++1 -22 9
++0 0 0 0
++3 5 7 4294967296
++0 3 name

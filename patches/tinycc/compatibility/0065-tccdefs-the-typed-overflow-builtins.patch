@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 15:17:25 +0200
+Subject: [PATCH] tccdefs: the typed overflow builtins
+
+__builtin_{s,u}{add,sub,mul}{,l,ll}_overflow, on top of the type-generic
+ones: the operands are converted to the type of the builtin.  The Linux
+kernel's crypto/ecc.c uses __builtin_usubll_overflow.
+---
+ include/tccdefs.h                             | 20 ++++++++++++
+ tests/tests2/214_builtin_overflow_typed.c     | 32 +++++++++++++++++++
+ .../tests2/214_builtin_overflow_typed.expect  | 21 ++++++++++++
+ 3 files changed, 73 insertions(+)
+ create mode 100644 tests/tests2/214_builtin_overflow_typed.c
+ create mode 100644 tests/tests2/214_builtin_overflow_typed.expect
+
+diff --git a/include/tccdefs.h b/include/tccdefs.h
+index b95b874..f414807 100644
+--- a/include/tccdefs.h
++++ b/include/tccdefs.h
+@@ -261,6 +261,26 @@
+             __m = __ma * __mb; \
+         __n = __m != 0 && (__tcc_ovf_neg(__a) != __tcc_ovf_neg(__b)); \
+         __tcc_ovf_store(__n, __m, __big, r); })
++    /* __builtin_{s,u}{add,sub,mul}{,l,ll}_overflow */
++    #define __tcc_ovf_typed(op, t, a, b, r) __builtin_##op##_overflow((t)(a), (t)(b), (t *)(r))
++    #define __builtin_sadd_overflow(a, b, r) __tcc_ovf_typed(add, int, a, b, r)
++    #define __builtin_saddl_overflow(a, b, r) __tcc_ovf_typed(add, long, a, b, r)
++    #define __builtin_saddll_overflow(a, b, r) __tcc_ovf_typed(add, long long, a, b, r)
++    #define __builtin_uadd_overflow(a, b, r) __tcc_ovf_typed(add, unsigned, a, b, r)
++    #define __builtin_uaddl_overflow(a, b, r) __tcc_ovf_typed(add, unsigned long, a, b, r)
++    #define __builtin_uaddll_overflow(a, b, r) __tcc_ovf_typed(add, unsigned long long, a, b, r)
++    #define __builtin_ssub_overflow(a, b, r) __tcc_ovf_typed(sub, int, a, b, r)
++    #define __builtin_ssubl_overflow(a, b, r) __tcc_ovf_typed(sub, long, a, b, r)
++    #define __builtin_ssubll_overflow(a, b, r) __tcc_ovf_typed(sub, long long, a, b, r)
++    #define __builtin_usub_overflow(a, b, r) __tcc_ovf_typed(sub, unsigned, a, b, r)
++    #define __builtin_usubl_overflow(a, b, r) __tcc_ovf_typed(sub, unsigned long, a, b, r)
++    #define __builtin_usubll_overflow(a, b, r) __tcc_ovf_typed(sub, unsigned long long, a, b, r)
++    #define __builtin_smul_overflow(a, b, r) __tcc_ovf_typed(mul, int, a, b, r)
++    #define __builtin_smull_overflow(a, b, r) __tcc_ovf_typed(mul, long, a, b, r)
++    #define __builtin_smulll_overflow(a, b, r) __tcc_ovf_typed(mul, long long, a, b, r)
++    #define __builtin_umul_overflow(a, b, r) __tcc_ovf_typed(mul, unsigned, a, b, r)
++    #define __builtin_umull_overflow(a, b, r) __tcc_ovf_typed(mul, unsigned long, a, b, r)
++    #define __builtin_umulll_overflow(a, b, r) __tcc_ovf_typed(mul, unsigned long long, a, b, r)
+ #if !defined __linux__ && !defined _WIN32
+     /* used by math.h */
+     #define __builtin_huge_val() 1e500
+diff --git a/tests/tests2/214_builtin_overflow_typed.c b/tests/tests2/214_builtin_overflow_typed.c
+new file mode 100644
+index 0000000..997ffd4
+--- /dev/null
++++ b/tests/tests2/214_builtin_overflow_typed.c
+@@ -0,0 +1,32 @@
++#include <stdio.h>
++#include <limits.h>
++
++int main(void)
++{
++    int i, o; long l; long long ll;
++    unsigned u; unsigned long ul; unsigned long long ull;
++
++    o = __builtin_sadd_overflow(INT_MAX, 1, &i); printf("%d %d\n", o, i);
++    o = __builtin_ssub_overflow(INT_MIN, 1, &i); printf("%d %d\n", o, i);
++    o = __builtin_smul_overflow(-2, INT_MIN / 2, &i); printf("%d %d\n", o, i);
++    o = __builtin_saddl_overflow(LONG_MAX, 1, &l); printf("%d %d\n", o, l == LONG_MIN);
++    o = __builtin_ssubl_overflow(LONG_MIN, 1, &l); printf("%d %d\n", o, l == LONG_MAX);
++    o = __builtin_smull_overflow(LONG_MAX, 2, &l); printf("%d %d\n", o, l == -2);
++    o = __builtin_saddll_overflow(LLONG_MAX, 1, &ll); printf("%d %lld\n", o, ll);
++    o = __builtin_ssubll_overflow(LLONG_MIN, 1, &ll); printf("%d %lld\n", o, ll);
++    o = __builtin_smulll_overflow(LLONG_MIN, -1, &ll); printf("%d %lld\n", o, ll);
++    o = __builtin_uadd_overflow(UINT_MAX, 1, &u); printf("%d %u\n", o, u);
++    o = __builtin_usub_overflow(0, 1, &u); printf("%d %u\n", o, u);
++    o = __builtin_umul_overflow(65536, 65536, &u); printf("%d %u\n", o, u);
++    o = __builtin_uaddl_overflow(ULONG_MAX, 1, &ul); printf("%d %lu\n", o, ul);
++    o = __builtin_usubl_overflow(0, 1, &ul); printf("%d %d\n", o, ul == ULONG_MAX);
++    o = __builtin_umull_overflow(ULONG_MAX, 2, &ul); printf("%d %d\n", o, ul == ULONG_MAX - 1);
++    o = __builtin_uaddll_overflow(ULLONG_MAX, 1, &ull); printf("%d %llu\n", o, ull);
++    o = __builtin_usubll_overflow(0, 1, &ull); printf("%d %llu\n", o, ull);
++    o = __builtin_umulll_overflow(ULLONG_MAX, 2, &ull); printf("%d %llu\n", o, ull);
++    o = __builtin_sadd_overflow(1, 2, &i); printf("%d %d\n", o, i);
++    /* the operands are converted to the type of the builtin */
++    o = __builtin_uadd_overflow(-1, 2, &u); printf("%d %u\n", o, u);
++    o = __builtin_sadd_overflow(0x100000001LL, 0, &i); printf("%d %d\n", o, i);
++    return 0;
++}
+diff --git a/tests/tests2/214_builtin_overflow_typed.expect b/tests/tests2/214_builtin_overflow_typed.expect
+new file mode 100644
+index 0000000..c6d3b75
+--- /dev/null
++++ b/tests/tests2/214_builtin_overflow_typed.expect
+@@ -0,0 +1,21 @@
++1 -2147483648
++1 2147483647
++1 -2147483648
++1 1
++1 1
++1 1
++1 -9223372036854775808
++1 9223372036854775807
++1 -9223372036854775808
++1 0
++1 4294967295
++1 0
++1 0
++1 1
++1 1
++1 0
++1 18446744073709551615
++1 18446744073709551614
++0 3
++1 1
++0 1

@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 13:03:55 +0200
+Subject: [PATCH] tccgen: an enumerator keeps the type of its expression inside
+ the list
+
+    enum { NO_TAG = -1U, MAX = NO_TAG - 1 };
+
+While the list is parsed, NO_TAG was pushed as an int, so NO_TAG - 1
+folded to -2 and the enum became a long (gcc: unsigned int, and
+'tag == NO_TAG' true for int tag = -1).  C23 6.7.3.3: inside the list,
+a value that does not fit int has the type of its expression.  The
+members get their final type after the list as before.
+---
+ tccgen.c                               | 21 ++++++++++++++++++---
+ tests/tests2/174_enum_list_type.c      | 17 +++++++++++++++++
+ tests/tests2/174_enum_list_type.expect |  4 ++++
+ 3 files changed, 39 insertions(+), 3 deletions(-)
+ create mode 100644 tests/tests2/174_enum_list_type.c
+ create mode 100644 tests/tests2/174_enum_list_type.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 6a61ba5..9031130 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -149,6 +149,7 @@ static int decl(int l);
+ static void expr_eq(void);
+ static void vpush_type_size(CType *type, int *a);
+ static int is_compatible_unqualified_types(CType *type1, CType *type2);
++static void expr_const1(void);
+ static inline int64_t expr_const64(void);
+ static void vpush64(int ty, unsigned long long v);
+ static void vpush(CType *type);
+@@ -4583,7 +4584,8 @@ do_decl:
+         ps = &s->next;
+         if (u == VT_ENUM) {
+             long long ll = 0, pl = 0, nl = 0;
+-	    CType t;
++	    CType t, tt;
++            int et = VT_INT;
+             t.ref = s;
+             s->sym_scope = local_scope; /* anonymous symbol won't have set */
+             /* enum symbols have static storage */
+@@ -4597,12 +4599,23 @@ do_decl:
+                 next();
+                 if (tok == '=') {
+                     next();
+-		    ll = expr_const64();
++                    expr_const1();
++                    if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM | VT_NONCONST)) != VT_CONST)
++                        expect("constant expression");
++                    ll = vtop->c.i;
++                    et = vtop->type.t;
++                    vpop();
+                 }
+                 if (bt && !in_range(ll, t.t))
+ 		    tcc_error("enumerator '%s' out of range of its type",
+ 			get_tok_str(v, NULL));
+-                ss = sym_push(v, &t, VT_CONST, 0);
++                /* inside the list, a value that does not fit int has
++                   the type of its expression (C23) */
++                tt = t;
++                if (!bt && ll != (int)ll)
++                    tt.t = (et & (VT_BTYPE | VT_UNSIGNED | VT_LONG))
++                        | VT_STATIC | VT_ENUM_VAL;
++                ss = sym_push(v, &tt, VT_CONST, 0);
+                 ss->enum_val = ll;
+                 *ps = ss, ps = &ss->next;
+                 if (ll < nl)
+@@ -4613,6 +4626,7 @@ do_decl:
+                     break;
+                 next();
+                 ll++;
++                et = VT_LLONG;
+                 /* NOTE: we accept a trailing comma */
+                 if (tok == '}')
+                     break;
+@@ -4637,6 +4651,7 @@ do_decl:
+             /* set type for enum members */
+             for (ss = s->next; ss; ss = ss->next) {
+                 ll = ss->enum_val;
++                ss->type.t = VT_INT | VT_STATIC | VT_ENUM_VAL;
+                 if (ll == (int)ll) /* default is int if it fits */
+                     continue;
+                 if (t.t & VT_UNSIGNED) {
+diff --git a/tests/tests2/174_enum_list_type.c b/tests/tests2/174_enum_list_type.c
+new file mode 100644
+index 0000000..04fcebb
+--- /dev/null
++++ b/tests/tests2/174_enum_list_type.c
+@@ -0,0 +1,17 @@
++#include <stdio.h>
++
++/* inside the list, an enumerator that does not fit int has the type
++   of its expression */
++enum { NO_TAG = -1U, MAX = NO_TAG - 1 };
++enum { BIG = 4294967295, NEXT = BIG - 1 };
++enum { A = -1U, B, C = 0x7fffffff, D };
++
++int main(void)
++{
++    int tag = -1;
++    printf("%d %d %d\n", (int)sizeof NO_TAG, (int)sizeof MAX, tag == NO_TAG);
++    printf("%u %u\n", MAX, NEXT);
++    printf("%d %d\n", (int)sizeof BIG, BIG > 0);
++    printf("%lld %lld\n", (long long)B, (long long)D);
++    return 0;
++}
+diff --git a/tests/tests2/174_enum_list_type.expect b/tests/tests2/174_enum_list_type.expect
+new file mode 100644
+index 0000000..80c26a1
+--- /dev/null
++++ b/tests/tests2/174_enum_list_type.expect
+@@ -0,0 +1,4 @@
++4 4 1
++4294967294 4294967294
++4 1
++4294967296 2147483648

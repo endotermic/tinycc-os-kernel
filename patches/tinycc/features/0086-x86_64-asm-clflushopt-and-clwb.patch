@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 17:09:17 +0200
+Subject: [PATCH] x86_64-asm: clflushopt and clwb
+
+66 0F AE /7 and /6 on memory.
+---
+ tests/tests2/159_x86_64_asm.c      | 4 +++-
+ tests/tests2/159_x86_64_asm.expect | 2 ++
+ x86_64-asm.h                       | 2 ++
+ 3 files changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 38a2a80..931c6b7 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -51,7 +51,9 @@
+     I(rdpid1, "rdpid %rax") \
+     I(rdpid2, "rdpid %r13") \
+     I(invpcid1, "invpcid (%rax),%rcx") \
+-    I(invpcid2, "invpcid 8(%r9),%r10")
++    I(invpcid2, "invpcid 8(%r9),%r10") \
++    I(clflushopt, "clflushopt (%rdi)") \
++    I(clwb, "clwb 64(%r8)")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 5b90acc..01d9f1b 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -41,3 +41,5 @@ rdpid %rax: f3 0f c7 f8
+ rdpid %r13: f3 41 0f c7 fd
+ invpcid (%rax),%rcx: 66 0f 38 82 08
+ invpcid 8(%r9),%r10: 66 45 0f 38 82 51 08
++clflushopt (%rdi): 66 0f ae 3f
++clwb 64(%r8): 66 41 0f ae 70 40
+diff --git a/x86_64-asm.h b/x86_64-asm.h
+index 3f66c6f..eb146e0 100644
+--- a/x86_64-asm.h
++++ b/x86_64-asm.h
+@@ -565,6 +565,8 @@ ALT(DEF_ASM_OP2(cvtsd2si, 0xf20f2d, 0, OPC_MODRM | OPC_48, OPT_EA | OPT_SSE, OPT
+     DEF_ASM_OP0L(mfence, 0x0fae, 6, OPC_MODRM)
+     DEF_ASM_OP0L(sfence, 0x0fae, 7, OPC_MODRM)
+     DEF_ASM_OP1(clflush, 0x0fae, 7, OPC_MODRM, OPT_EA)
++    DEF_ASM_OP1(clflushopt, 0x660fae, 7, OPC_MODRM, OPT_EA)
++    DEF_ASM_OP1(clwb, 0x660fae, 6, OPC_MODRM, OPT_EA)
+     DEF_ASM_OP2(invpcid, 0x6682, 0, OPC_MODRM | OPC_0F38, OPT_EA, OPT_REG64)
+ 
+     /* Control-Flow Enforcement */

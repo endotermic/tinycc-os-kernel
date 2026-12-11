@@ -1,0 +1,202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 16:22:18 +0200
+Subject: [PATCH] tccdbg: no .eh_frame in a unit without functions
+
+The .eh_frame section and its CIE were made for every unit, so an
+assembler file got a CIE and nothing else.  GNU as writes no .eh_frame
+then, and a linker script without a place for it (the Linux kernel's)
+warns about an orphan section for every such object.  They are made
+with the first FDE now.
+
+The object loader took the section's existence for "unwind tables
+are on"; it asks unwind_tables now, and an .eh_frame read from an
+object becomes eh_frame_section, for the .eh_frame_hdr of a link of
+objects only.
+---
+ tcc.h                                |  1 -
+ tccdbg.c                             | 13 +++++++------
+ tccelf.c                             |  5 +++--
+ tests/tests2/219_hidden_direct.c     | 10 +++++++++-
+ tests/tests2/224+_eh_frame_asm.s     |  4 ++++
+ tests/tests2/224_eh_frame_asm.c      |  6 ++++++
+ tests/tests2/224_eh_frame_asm.expect |  2 ++
+ tests/tests2/Makefile                | 10 +++++++---
+ 8 files changed, 38 insertions(+), 13 deletions(-)
+ create mode 100644 tests/tests2/224+_eh_frame_asm.s
+ create mode 100644 tests/tests2/224_eh_frame_asm.c
+ create mode 100644 tests/tests2/224_eh_frame_asm.expect
+
+diff --git a/tcc.h b/tcc.h
+index 25ce77b..10a107e 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -1856,7 +1856,6 @@ ST_FUNC void tcc_debug_stabn(TCCState *s1, int type, int value);
+ ST_FUNC void tcc_debug_fix_forw(TCCState *s1, CType *t);
+ 
+ #if !(defined ELF_OBJ_ONLY || defined TCC_TARGET_ARM || defined TARGETOS_BSD)
+-ST_FUNC void tcc_eh_frame_start(TCCState *s1);
+ ST_FUNC void tcc_eh_frame_end(TCCState *s1);
+ ST_FUNC void tcc_eh_frame_hdr(TCCState *s1, int final);
+ #define TCC_EH_FRAME 1
+diff --git a/tccdbg.c b/tccdbg.c
+index b0e9409..ca212b0 100644
+--- a/tccdbg.c
++++ b/tccdbg.c
+@@ -805,12 +805,11 @@ static void dwarf_sleb128_op (TCCState *s1, long long value)
+ }
+ 
+ #if TCC_EH_FRAME
+-ST_FUNC void tcc_eh_frame_start(TCCState *s1)
++/* .eh_frame and its CIE are made with the first FDE: a unit without
++   functions (an assembler file) has none, as with GNU as */
++static void tcc_eh_frame_cie(TCCState *s1)
+ {
+-    if (!s1->unwind_tables)
+-        return;
+-    eh_frame_section = new_section(s1, ".eh_frame", SHT_PROGBITS, SHF_ALLOC);
+-
++    eh_frame_section = find_section(s1, ".eh_frame");
+     s1->eh_start = eh_frame_section->data_offset;
+     dwarf_data4(eh_frame_section, 0); // length
+     dwarf_data4(eh_frame_section, 0); // CIE ID
+@@ -882,8 +881,10 @@ static void tcc_debug_frame_end(TCCState *s1, int size)
+     int eh_section_sym;
+     unsigned long fde_start;
+ 
+-    if (!eh_frame_section)
++    if (!s1->unwind_tables)
+ 	return;
++    if (!eh_frame_section)
++        tcc_eh_frame_cie(s1);
+     eh_section_sym = dwarf_get_section_sym(text_section);
+     fde_start = eh_frame_section->data_offset;
+     dwarf_data4(eh_frame_section, 0); // length
+diff --git a/tccelf.c b/tccelf.c
+index db21a8a..4509609 100644
+--- a/tccelf.c
++++ b/tccelf.c
+@@ -92,7 +92,6 @@ ST_FUNC void tccelf_new(TCCState *s)
+ #if TCC_EH_FRAME
+     if (s->output_format != TCC_OUTPUT_FORMAT_ELF)
+         s->unwind_tables = 0;
+-    tcc_eh_frame_start(s);
+ #endif
+ 
+ #ifdef CONFIG_TCC_BCHECK
+@@ -3371,7 +3370,7 @@ invalid:
+ 	        continue;
+ #if !(TARGETOS_OpenBSD || TARGETOS_FreeBSD || TARGETOS_NetBSD)
+         } else if (0 == strncmp(sh_name, ".eh_frame", 9)) {
+-            if (NULL == eh_frame_section)
++            if (!s1->unwind_tables)
+                 continue;
+ #endif
+         } else
+@@ -3436,6 +3435,8 @@ invalid:
+         s->sh_addralign = sh->sh_addralign;
+         s->sh_entsize = sh->sh_entsize;
+         sm_table[i].new_section = 1;
++        if (s1->unwind_tables && !strcmp(sh_name, ".eh_frame"))
++            eh_frame_section = s;
+     found:
+         /* as GNU ld, the flags of all input sections */
+         s->sh_flags |= sh->sh_flags & (SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR);
+diff --git a/tests/tests2/219_hidden_direct.c b/tests/tests2/219_hidden_direct.c
+index 415e4df..1fcbfa9 100644
+--- a/tests/tests2/219_hidden_direct.c
++++ b/tests/tests2/219_hidden_direct.c
+@@ -1,5 +1,6 @@
+ #ifdef READER
+-/* print the relocations of .text in an x86_64 ELF object */
++/* print the relocations of .text in an x86_64 ELF object, or with
++   READER == 2 whether it has an .eh_frame */
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -19,6 +20,13 @@ int main(int argc, char **argv)
+     eh = (Elf64_Ehdr *)buf;
+     sh = (Elf64_Shdr *)(buf + eh->e_shoff);
+     shstr = buf + sh[eh->e_shstrndx].sh_offset;
++#if READER == 2
++    for (i = 0; i < eh->e_shnum; i++)
++        if (!strcmp(shstr + sh[i].sh_name, ".eh_frame"))
++            break;
++    printf("%s\n", i < eh->e_shnum ? ".eh_frame" : "no .eh_frame");
++    return 0;
++#endif
+     for (i = 0; i < eh->e_shnum; i++) {
+         Elf64_Rela *r = (Elf64_Rela *)(buf + sh[i].sh_offset);
+         Elf64_Sym *sym = (Elf64_Sym *)(buf + sh[sh[i].sh_link].sh_offset);
+diff --git a/tests/tests2/224+_eh_frame_asm.s b/tests/tests2/224+_eh_frame_asm.s
+new file mode 100644
+index 0000000..03866d2
+--- /dev/null
++++ b/tests/tests2/224+_eh_frame_asm.s
+@@ -0,0 +1,4 @@
++	.text
++	.globl g
++g:
++	ret
+diff --git a/tests/tests2/224_eh_frame_asm.c b/tests/tests2/224_eh_frame_asm.c
+new file mode 100644
+index 0000000..a055335
+--- /dev/null
++++ b/tests/tests2/224_eh_frame_asm.c
+@@ -0,0 +1,6 @@
++/* compiled after 224+_eh_frame_asm.s, which has no function: GNU as
++   writes no .eh_frame for it, nor does tcc */
++int f(int x)
++{
++    return x + 1;
++}
+diff --git a/tests/tests2/224_eh_frame_asm.expect b/tests/tests2/224_eh_frame_asm.expect
+new file mode 100644
+index 0000000..51f94ca
+--- /dev/null
++++ b/tests/tests2/224_eh_frame_asm.expect
+@@ -0,0 +1,2 @@
++no .eh_frame
++.eh_frame
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 6beae42..1303362 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -22,7 +22,7 @@ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 169_asm_const_operand.test # x86_64 asm
+  SKIP += 180_asm_imm_addend.test # x86_64 asm
+  SKIP += 176_x86_64_reloc8.test # x86_64 ELF objects
+- SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test # x86_64 ELF objects
++ SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test # x86_64 ELF objects
+ endif
+ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 85_asm-outside-function.test # x86 asm
+@@ -73,7 +73,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 212_builtin_trap.test # fork
+- SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test
++ SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test
+  SKIP += 215_section_align.test # ELF sections
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+@@ -88,7 +88,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 215_section_align.test # ELF sections
+- SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test
++ SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test
+ endif
+ ifeq ($(CONFIG_pie),yes)
+  SKIP += 148_linker_symbols.test # PIE executables do not use copy relocations
+@@ -211,6 +211,10 @@ GEN-ALWAYS =
+     $(TCC) -c $1 -o $*.o && $(TCC) -DREADER -run $1 $*.o
+ 220_pragma_visibility.test: T1 = \
+     $(TCC) -c $1 -o $*.o && $(TCC) -DREADER -run $(SRC)/219_hidden_direct.c $*.o
++224_eh_frame_asm.test: T1 = ( \
++    $(TCC) -c $(basename $(subst 224,224+,$1)).s -o $*+.o && $(TCC) -c $1 -o $*.o && \
++    $(TCC) -DREADER=2 -run $(SRC)/219_hidden_direct.c $*+.o && \
++    $(TCC) -DREADER=2 -run $(SRC)/219_hidden_direct.c $*.o )
+ 222_va_arg_inline.test: T1 = ( \
+     $(TCC) -c $1 -DPART=1 -o $*.o && $(TCC) -DREADER -run $(SRC)/219_hidden_direct.c $*.o && \
+     $(TCC) $1 $*.o -o $*.exe && ./$*.exe )

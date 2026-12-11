@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 16:12:25 +0200
+Subject: [PATCH] tccdefs: fetch integer va_arg arguments inline on x86_64
+
+An integer class argument of 1 to 8 bytes is read from the register
+save area or the overflow area directly, as gcc does; the other
+classes still call __va_arg().  Freestanding code (the Linux kernel's
+vsprintf) has no __va_arg().  Zero-sized structs take no slot and keep
+the call.  The va_list is still evaluated once.
+---
+ include/tccdefs.h                     | 11 ++++-
+ tests/tests2/222_va_arg_inline.c      | 58 +++++++++++++++++++++++++++
+ tests/tests2/222_va_arg_inline.expect |  2 +
+ tests/tests2/Makefile                 |  9 +++--
+ 4 files changed, 75 insertions(+), 5 deletions(-)
+ create mode 100644 tests/tests2/222_va_arg_inline.c
+ create mode 100644 tests/tests2/222_va_arg_inline.expect
+
+diff --git a/include/tccdefs.h b/include/tccdefs.h
+index f414807..1a02b9e 100644
+--- a/include/tccdefs.h
++++ b/include/tccdefs.h
+@@ -320,8 +320,15 @@
+     void *__va_arg(__builtin_va_list ap, int arg_type, int size, int align);
+     #define __builtin_va_start(ap, last) \
+        (*(ap) = *(__builtin_va_list)((char*)__builtin_frame_address(0) - 24))
+-    #define __builtin_va_arg(ap, t)   \
+-       (*(t *)(__va_arg(ap, __builtin_va_arg_types(t), sizeof(t), __alignof__(t))))
++    /* integer class arguments of up to 8 bytes are fetched inline, as
++       with gcc: freestanding code has no __va_arg() */
++    #define __builtin_va_arg(ap, t) (*(t *)__extension__ ({ \
++        __typeof__(&(ap)[0]) __tcc_ap = (ap); \
++        __builtin_va_arg_types(t) == 0 && sizeof(t) - 1 < 8 && __alignof__(t) <= 8 \
++        ? __tcc_ap->gp_offset < 48 \
++          ? (__tcc_ap->gp_offset += 8, __tcc_ap->reg_save_area + __tcc_ap->gp_offset - 8) \
++          : (__tcc_ap->overflow_arg_area += 8, __tcc_ap->overflow_arg_area - 8) \
++        : __va_arg(__tcc_ap, __builtin_va_arg_types(t), sizeof(t), __alignof__(t)); }))
+     #define __builtin_va_copy(dest, src) (*(dest) = *(src))
+ 
+ #else /* _WIN64 */
+diff --git a/tests/tests2/222_va_arg_inline.c b/tests/tests2/222_va_arg_inline.c
+new file mode 100644
+index 0000000..0c7e600
+--- /dev/null
++++ b/tests/tests2/222_va_arg_inline.c
+@@ -0,0 +1,58 @@
++#include <stdarg.h>
++
++struct s8 { int a, b; };
++struct s16 { long a, b; };
++
++#if PART == 1
++/* integer class arguments: no call to __va_arg() (none in the
++   relocations, read by the reader of 219_hidden_direct.c) */
++long sum(int n, ...)
++{
++    va_list ap;
++    long r = 0;
++    int i;
++
++    va_start(ap, n);
++    for (i = 0; i < n; i++) {
++        struct s8 s = va_arg(ap, struct s8);
++        r += s.a * 10 + s.b;
++        r += va_arg(ap, int) * 1000;
++        r += va_arg(ap, long) * 100;
++        r += *va_arg(ap, char *);
++    }
++    va_end(ap);
++    return r;
++}
++#else
++#include <stdio.h>
++
++long sum(int n, ...);
++
++/* the other classes still go through __va_arg() */
++double mixed(int n, ...)
++{
++    va_list ap, *pap = &ap;
++    double r = 0;
++    int i;
++
++    va_start(ap, n);
++    for (i = 0; i < n; i++) {
++        struct s16 s = va_arg(ap, struct s16);
++        r += s.a + s.b;
++        r += va_arg(*pap, int);
++        r += va_arg(ap, double);
++    }
++    va_end(ap);
++    return r;
++}
++
++int main(void)
++{
++    struct s8 a = { 1, 2 }, b = { 3, 4 };
++    struct s16 c = { 10, 20 };
++
++    printf("%ld\n", sum(2, a, 5, 6L, "\x07", b, 8, 9L, "\x0a"));
++    printf("%g\n", mixed(3, c, 1, 0.5, c, 2, 0.25, c, 3, 0.125));
++    return 0;
++}
++#endif
+diff --git a/tests/tests2/222_va_arg_inline.expect b/tests/tests2/222_va_arg_inline.expect
+new file mode 100644
+index 0000000..1c6aecc
+--- /dev/null
++++ b/tests/tests2/222_va_arg_inline.expect
+@@ -0,0 +1,2 @@
++14563
++96.875
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 26fdcfa..8b7f4d0 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -22,7 +22,7 @@ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 169_asm_const_operand.test # x86_64 asm
+  SKIP += 180_asm_imm_addend.test # x86_64 asm
+  SKIP += 176_x86_64_reloc8.test # x86_64 ELF objects
+- SKIP += 219_hidden_direct.test 220_pragma_visibility.test # x86_64 ELF objects
++ SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test # x86_64 ELF objects
+ endif
+ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 85_asm-outside-function.test # x86 asm
+@@ -72,7 +72,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 212_builtin_trap.test # fork
+- SKIP += 219_hidden_direct.test 220_pragma_visibility.test
++ SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test
+  SKIP += 215_section_align.test # ELF sections
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+@@ -87,7 +87,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 215_section_align.test # ELF sections
+- SKIP += 219_hidden_direct.test 220_pragma_visibility.test
++ SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test
+ endif
+ ifeq ($(CONFIG_pie),yes)
+  SKIP += 148_linker_symbols.test # PIE executables do not use copy relocations
+@@ -210,6 +210,9 @@ GEN-ALWAYS =
+     $(TCC) -c $1 -o $*.o && $(TCC) -DREADER -run $1 $*.o
+ 220_pragma_visibility.test: T1 = \
+     $(TCC) -c $1 -o $*.o && $(TCC) -DREADER -run $(SRC)/219_hidden_direct.c $*.o
++222_va_arg_inline.test: T1 = ( \
++    $(TCC) -c $1 -DPART=1 -o $*.o && $(TCC) -DREADER -run $(SRC)/219_hidden_direct.c $*.o && \
++    $(TCC) $1 $*.o -o $*.exe && ./$*.exe )
+ 
+ # glibc's limits.h then expects the compiler's one
+ 221_limits_h.test: FLAGS += -D__GNUC__=4

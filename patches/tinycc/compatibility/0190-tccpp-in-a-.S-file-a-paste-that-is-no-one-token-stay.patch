@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 18:17:26 +0200
+Subject: [PATCH] tccpp: in a .S file, a ## paste that is no one token stays as
+ pasted
+
+As cpp for assembler: ".L_##\name" in a macro of a .S file gives
+".L_\name", without a warning.  tcc put a space between the tokens,
+".L_ \name", which broke the GNU as macro parameter.
+---
+ tccpp.c            | 4 +++-
+ tests/pp/26.S      | 8 ++++++++
+ tests/pp/26.expect | 4 ++++
+ 3 files changed, 15 insertions(+), 1 deletion(-)
+ create mode 100644 tests/pp/26.S
+ create mode 100644 tests/pp/26.expect
+
+diff --git a/tccpp.c b/tccpp.c
+index c5e0105..9ceaba7 100644
+--- a/tccpp.c
++++ b/tccpp.c
+@@ -3223,8 +3223,10 @@ static inline int *macro_twosharps(const int *ptr0)
+                 tok_str_add2(&macro_str1, tok, &tokc);
+                 if (*file->buf_ptr == 0)
+                     break;
+-                tok_str_add(&macro_str1, ' ');
+                 l = file->buf_ptr - file->buffer;
++                if (parse_flags & PARSE_FLAG_ASM_FILE)
++                    continue; /* as cpp for assembler: the text as pasted */
++                tok_str_add(&macro_str1, ' ');
+                 tcc_warning("pasting \"%.*s\" and \"%s\" does not give a valid"
+                     " preprocessing token", l - n, file->buffer + n, file->buf_ptr);
+             }
+diff --git a/tests/pp/26.S b/tests/pp/26.S
+new file mode 100644
+index 0000000..a2e0cec
+--- /dev/null
++++ b/tests/pp/26.S
+@@ -0,0 +1,8 @@
++/* a ## paste giving more than one token stays as pasted in a .S file */
++#define SIZE(n) .L_size_##n: .long 0
++#define CAT(a, b) a##b
++#define LS(m) .macro m name; .L_##\name: .byte 2; .endm
++SIZE(foo)
++mov CAT(%,eax), %ebx
++CAT(.,byte) 1
++LS(mm)
+diff --git a/tests/pp/26.expect b/tests/pp/26.expect
+new file mode 100644
+index 0000000..a0b6e5b
+--- /dev/null
++++ b/tests/pp/26.expect
+@@ -0,0 +1,4 @@
++.L_size_foo: .long 0
++mov %eax, %ebx
++.byte 1
++.macro mm name; .L_\name: .byte 2; .endm

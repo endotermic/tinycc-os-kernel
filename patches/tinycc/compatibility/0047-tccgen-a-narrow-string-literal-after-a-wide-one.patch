@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 14:26:33 +0200
+Subject: [PATCH] tccgen: a narrow string literal after a wide one
+
+In L"" "abc" the bytes of "abc" were copied into the wide string as
+they are, so the string read as garbage.  Widen each character.
+---
+ tccgen.c                                   |  9 +++++++-
+ tests/tests2/196_wide_narrow_concat.c      | 25 ++++++++++++++++++++++
+ tests/tests2/196_wide_narrow_concat.expect |  4 ++++
+ 3 files changed, 37 insertions(+), 1 deletion(-)
+ create mode 100644 tests/tests2/196_wide_narrow_concat.c
+ create mode 100644 tests/tests2/196_wide_narrow_concat.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 6756acd..26d692e 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -8219,7 +8219,14 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
+                 else
+                   len += tokc.str.size / sizeof(nwchar_t);
+                 len--;
+-                cstr_cat(&initstr, tokc.str.data, tokc.str.size);
++                if (tok == TOK_STR && size1 != 1) {
++                    /* a narrow string after a wide one */
++                    for (i = 0; i < tokc.str.size; i++) {
++                        nwchar_t ch = ((unsigned char *)tokc.str.data)[i];
++                        cstr_cat(&initstr, (char *)&ch, sizeof ch);
++                    }
++                } else
++                    cstr_cat(&initstr, tokc.str.data, tokc.str.size);
+                 next();
+             }
+             if (tok != ')' && tok != '}' && tok != ',' && tok != ';'
+diff --git a/tests/tests2/196_wide_narrow_concat.c b/tests/tests2/196_wide_narrow_concat.c
+new file mode 100644
+index 0000000..6d92d2d
+--- /dev/null
++++ b/tests/tests2/196_wide_narrow_concat.c
+@@ -0,0 +1,25 @@
++/* a narrow string literal after a wide one is part of the wide string */
++#include <stdio.h>
++#include <stddef.h>
++
++static const wchar_t a[] = L"" "abc";
++static const wchar_t b[] = L"ab" "cd" L"e";
++
++static void dump(const wchar_t *p, int n)
++{
++    int i;
++    for (i = 0; i < n; i++)
++        printf(" %x", (unsigned)p[i]);
++    printf("\n");
++}
++
++int main(void)
++{
++    const wchar_t *p = L"x" "yz";
++    printf("%d %d %d\n", (int)(sizeof a / sizeof *a), (int)(sizeof b / sizeof *b),
++           (int)(sizeof(L"x" "yz") / sizeof(wchar_t)));
++    dump(a, 4);
++    dump(b, 6);
++    dump(p, 4);
++    return 0;
++}
+diff --git a/tests/tests2/196_wide_narrow_concat.expect b/tests/tests2/196_wide_narrow_concat.expect
+new file mode 100644
+index 0000000..5b8eb6f
+--- /dev/null
++++ b/tests/tests2/196_wide_narrow_concat.expect
+@@ -0,0 +1,4 @@
++4 6 4
++ 61 62 63 0
++ 61 62 63 64 65 0
++ 78 79 7a 0

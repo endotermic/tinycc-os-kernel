@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 14:32:07 +0200
+Subject: [PATCH] tcctools: no dependency on stdin
+
+    echo 'int x;' | tcc -c -x c - -o x.o -MD
+
+wrote "x.o: -", as if a file named "-" were a prerequisite; gcc
+leaves stdin out.  Kbuild's fixdep then fails to open it for the
+syscall check of the kernel ("cc -E -x c - -Wp,-MMD,...").
+---
+ tcctools.c                            | 3 ++-
+ tests/tests2/245_preprocess_md.expect | 2 ++
+ tests/tests2/Makefile                 | 7 +++++--
+ 3 files changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/tcctools.c b/tcctools.c
+index 0db4b33..fe66019 100644
+--- a/tcctools.c
++++ b/tcctools.c
+@@ -632,7 +632,8 @@ ST_FUNC int gen_makedeps(TCCState *s1, const char *target, const char *filename)
+ 
+     fprintf(depout, "%s:", s1->deps_target ? s1->deps_target : target);
+     for (i = 0; i < num_targets; ++i)
+-        fprintf(depout, " \\\n  %s", escaped_targets[i]);
++        if (strcmp(escaped_targets[i], "-")) /* stdin is no file */
++            fprintf(depout, " \\\n  %s", escaped_targets[i]);
+     fprintf(depout, "\n");
+     if (s1->gen_phony_deps) {
+         /* Skip first file, which is the c file.
+diff --git a/tests/tests2/245_preprocess_md.expect b/tests/tests2/245_preprocess_md.expect
+index 6731d67..00c6e3d 100644
+--- a/tests/tests2/245_preprocess_md.expect
++++ b/tests/tests2/245_preprocess_md.expect
+@@ -2,3 +2,5 @@
+ 245_preprocess_md.c
+ 245_preprocess_md.h
+ obj/245_preprocess_md.o: \
++stdin.o:
++245_preprocess_md.h
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 42dd553..4ab68d1 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -248,12 +248,15 @@ GEN-ALWAYS =
+ 246_global_regvar.test: T1 = ( \
+     $(TCC) -DOTHER -c $1 -o $*.o && $(TCC) $*.o -run $1 && rm -f $*.o )
+ 
+-# -E with -MD/-MMD: "file.o:" as with gcc, in a file named after -o or the source
++# -E with -MD/-MMD: "file.o:" as with gcc, in a file named after -o or the source;
++# no dependency on stdin
+ 245_preprocess_md.test: T1 = ( \
+     $(TCC) -E $1 -o $*.i -MMD && \
+     sed -e 's;.*/;;' -e 's;^ *;;' -e 's; *\\$$;;' $*.d && \
+     $(TCC) -E $1 -MD -MF $*.d -MT obj/$*.o >/dev/null && \
+-    sed -n 1p $*.d && rm -f $*.d $*.i )
++    sed -n 1p $*.d && \
++    $(TCC) -E -x c - -I$(SRC) -MMD -MF $*.d -MT stdin.o <$1 >/dev/null && \
++    sed -e 's;.*/;;' -e 's;^ *;;' -e 's; *\\$$;;' $*.d && rm -f $*.d $*.i )
+ 
+ # links an object made by the system assembler
+ 266_x86_64_reloc32.test: T1 = ( \

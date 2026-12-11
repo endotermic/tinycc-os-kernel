@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 09:45:28 +0200
+Subject: [PATCH] tccasm: no asm statement in unreachable code
+
+    int f(void) { return 1; __asm__("pushfl"); }
+
+failed on x86_64 with "unknown opcode": the asm string of a statement
+that is never reached (after a return or goto, in the dead branch of
+a constant condition, inside sizeof) was assembled.  gcc never emits
+it, and code relies on that, as an instruction that exists only on
+another target behind an early return.  The statement is still parsed
+with its operands; only the assembling is skipped.
+---
+ tccasm.c                              | 10 ++++++++-
+ tests/tests2/286_asm_dead_code.c      | 32 +++++++++++++++++++++++++++
+ tests/tests2/286_asm_dead_code.expect |  1 +
+ tests/tests2/Makefile                 |  2 +-
+ 4 files changed, 43 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/286_asm_dead_code.c
+ create mode 100644 tests/tests2/286_asm_dead_code.expect
+
+diff --git a/tccasm.c b/tccasm.c
+index 8b6c15d..30cd14e 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -3283,7 +3283,14 @@ ST_FUNC void asm_instr(void)
+        token after the assembler parsing */
+     if (tok != ';')
+         expect("';'");
+-    
++
++    /* unreachable code: not assembled */
++    if (nocode_wanted) {
++        cstr_free_s(&astr);
++        next();
++        goto the_end;
++    }
++
+     /* save all values in the memory */
+     save_regs(0);
+ 
+@@ -3330,6 +3337,7 @@ ST_FUNC void asm_instr(void)
+                  clobber_regs, out_reg);
+     
+     /* free everything */
++ the_end:
+     for(i=0;i<nb_operands;i++) {
+         vpop();
+     }
+diff --git a/tests/tests2/286_asm_dead_code.c b/tests/tests2/286_asm_dead_code.c
+new file mode 100644
+index 0000000..ffb6642
+--- /dev/null
++++ b/tests/tests2/286_asm_dead_code.c
+@@ -0,0 +1,32 @@
++/* an asm statement in code that is never reached is not assembled */
++#include <stdio.h>
++
++static int after_return(void)
++{
++    return 1;
++    __asm__("no_such_insn");
++}
++
++static int dead_branch(int x)
++{
++    int y = 7;
++    if (0)
++        __asm__("no_such_insn" : "=r"(y) : "r"(x));
++    return y + (int)sizeof(({ __asm__("no_such_insn"); 1; }))
++        + (1 ? 2 : ({ __asm__("no_such_insn"); 3; }));
++}
++
++static int dead_goto(void)
++{
++    if (0)
++        __asm__ goto("no_such_insn" : : : : out);
++    return 0;
++out:
++    return 1;
++}
++
++int main(void)
++{
++    printf("%d %d %d\n", after_return(), dead_branch(5), dead_goto());
++    return 0;
++}
+diff --git a/tests/tests2/286_asm_dead_code.expect b/tests/tests2/286_asm_dead_code.expect
+new file mode 100644
+index 0000000..d4a5635
+--- /dev/null
++++ b/tests/tests2/286_asm_dead_code.expect
+@@ -0,0 +1 @@
++1 13 0
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index ff1b72e..48c14e0 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -46,7 +46,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
+- SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 279_asm_set_alias.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test # x86 asm
++ SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 279_asm_set_alias.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test 286_asm_dead_code.test # x86 asm
+  SKIP += 255_output_asm.test 256_output_asm_text.test # -S on x86 only
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf

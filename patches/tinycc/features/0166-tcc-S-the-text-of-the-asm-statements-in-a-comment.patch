@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 16:38:25 +0200
+Subject: [PATCH] tcc -S: the text of the asm statements in a comment
+
+The Linux kernel makes asm-offsets.h from the -S output of a file whose
+asm statements are lines like .ascii "->SYM $value": its sed finds them
+wherever they are.  tcc writes the asm statements, with their operands
+substituted, in a comment at the end of the output.
+---
+ libtcc.c                                |  1 +
+ tcc-doc.texi                            |  4 ++--
+ tcc.h                                   |  1 +
+ tccasm.c                                |  2 ++
+ tccelf.c                                | 12 ++++++++++++
+ tests/tests2/256_output_asm_text.c      | 23 +++++++++++++++++++++++
+ tests/tests2/256_output_asm_text.expect |  2 ++
+ tests/tests2/Makefile                   |  5 ++++-
+ 8 files changed, 47 insertions(+), 3 deletions(-)
+ create mode 100644 tests/tests2/256_output_asm_text.c
+ create mode 100644 tests/tests2/256_output_asm_text.expect
+
+diff --git a/libtcc.c b/libtcc.c
+index 4158f3a..98091c7 100644
+--- a/libtcc.c
++++ b/libtcc.c
+@@ -962,6 +962,7 @@ LIBTCCAPI void tcc_delete(TCCState *s1)
+     dynarray_reset(&s1->link_argv, &s1->link_argc);
+     cstr_free(&s1->cmdline_defs);
+     cstr_free(&s1->cmdline_incl);
++    cstr_free(&s1->asm_texts);
+     tcc_free(s1->dState);
+ #ifdef TCC_IS_NATIVE
+     /* free runtime memory */
+diff --git a/tcc-doc.texi b/tcc-doc.texi
+index 0f04b44..c22e178 100644
+--- a/tcc-doc.texi
++++ b/tcc-doc.texi
+@@ -176,8 +176,8 @@ Generate an object file.
+ @item -S
+ Write the object as assembler source (@file{file.s}): its code and data
+ as @code{.byte} lines, the relocated fields as directives with their
+-symbol and addend. i386 and x86_64 only; debug information is not
+-written.
++symbol and addend, then the text of the asm statements in a comment.
++i386 and x86_64 only; debug information is not written.
+ 
+ @item -o outfile
+ Put object file, executable, or dll into output file @file{outfile}.
+diff --git a/tcc.h b/tcc.h
+index d86142d..d966e97 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -786,6 +786,7 @@ struct TCCState {
+     unsigned char do_bench; /* option -bench */
+     unsigned char just_deps; /* option -M  */
+     unsigned char output_asm; /* option -S */
++    CString asm_texts; /* -S: the text of the asm statements */
+     unsigned char gen_deps; /* option -MD  */
+     unsigned char include_sys_deps; /* option -MD  */
+     unsigned char gen_phony_deps; /* option -MP */
+diff --git a/tccasm.c b/tccasm.c
+index e1f845e..6211480 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -1351,6 +1351,8 @@ static void tcc_assemble_inline(TCCState *s1, const char *str, int len, int glob
+     int dolid = set_idnum('$', 0);
+ #endif
+ 
++    if (s1->output_asm) /* operands substituted */
++        cstr_cat(&s1->asm_texts, str, len), cstr_ccat(&s1->asm_texts, '\n');
+     tcc_open_bf(s1, ":asm:", len);
+     memcpy(file->buffer, str, len);
+     macro_ptr = NULL;
+diff --git a/tccelf.c b/tccelf.c
+index 909f4c1..613ee08 100644
+--- a/tccelf.c
++++ b/tccelf.c
+@@ -3578,6 +3578,18 @@ static int asm_output_obj(TCCState *s1, const char *filename)
+             asm_out_binding(f, &sym[i], names[i]);
+         }
+     }
++    /* the text of the asm statements in a comment, as the Linux kernel
++       takes its asm-offsets from lines '.ascii "->SYM $value"' */
++    if (!ret && s1->asm_texts.size) {
++        const char *p = s1->asm_texts.data, *e = p + s1->asm_texts.size;
++        fputs("\n/* the asm statements:\n", f);
++        for (; p < e; p++) {
++            fputc(*p, f);
++            if (*p == '*' && p + 1 < e && p[1] == '/')
++                fputc(' ', f);
++        }
++        fputs("*/\n", f);
++    }
+     if (f && f != stdout)
+         fclose(f);
+     for (i = 0; i < nsym; i++)
+diff --git a/tests/tests2/256_output_asm_text.c b/tests/tests2/256_output_asm_text.c
+new file mode 100644
+index 0000000..cd4ba8d
+--- /dev/null
++++ b/tests/tests2/256_output_asm_text.c
+@@ -0,0 +1,23 @@
++/* tcc -S: the asm statements' text, operands substituted, in a comment
++   at the end (the Linux kernel's asm-offsets are made from it) */
++#include <stddef.h>
++
++struct S { int a; int b; char c[5]; };
++#define DEFINE(sym, val) \
++    __asm__ volatile("\n.ascii \"->" #sym " %0 " #val "\"" : : "i" (val))
++
++void offsets(void)
++{
++    DEFINE(S_c, offsetof(struct S, c) - offsetof(struct S, a) + 2);
++    DEFINE(S_size, 12 * 3);
++    __asm__("/* a comment */" : : );
++}
++
++__asm__(".pushsection .rodata.t\n"
++        "glob: .ascii \"*/ end\"\n"
++        ".popsection\n");
++
++int main(void)
++{
++    return 0;
++}
+diff --git a/tests/tests2/256_output_asm_text.expect b/tests/tests2/256_output_asm_text.expect
+new file mode 100644
+index 0000000..1c7599c
+--- /dev/null
++++ b/tests/tests2/256_output_asm_text.expect
+@@ -0,0 +1,2 @@
++->S_c $10 offsetof(struct S, c) - offsetof(struct S, a) + 2
++->S_size $36 12 * 3
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index e548897..96bbcda 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -41,7 +41,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
+  SKIP += 234_asm_word_sym.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test # x86 asm
+- SKIP += 255_output_asm.test # -S on x86 only
++ SKIP += 255_output_asm.test 256_output_asm_text.test # -S on x86 only
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf
+  SKIP += 225_asm_flag_output.test # x86 asm
+@@ -187,6 +187,9 @@ GEN-ALWAYS =
+     sed -n 1p $*.d && rm -f $*.d )
+ 
+ # -S, then the assembler source compiled
++256_output_asm_text.test: T1 = ( \
++    $(TCC) -S $1 -o $*.s && $(TCC) -c $*.s -o $*.o && \
++    sed -n 's/^\.ascii "\(->.*\)"$$/\1/p' $*.s && rm -f $*.s $*.o )
+ 255_output_asm.test: T1 = ( \
+     $(TCC) -S $1 -o $*.s && $(TCC) -c $*.s -o $*.o && \
+     $(TCC) $*.o -o $*.exe && ./$*.exe && rm -f $*.s $*.o )

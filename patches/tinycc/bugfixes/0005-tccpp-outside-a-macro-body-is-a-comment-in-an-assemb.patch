@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 12:02:31 +0200
+Subject: [PATCH] tccpp: "##" outside a macro body is a comment in an assembler
+ file
+
+In a .S file a '#' after an instruction starts a comment, but "##" was
+taken for the paste operator, so "mov $1, %eax ## comment" failed with
+"end of line expected".  Macro bodies are read without
+PARSE_FLAG_ASM_FILE, so "##" still pastes there.
+---
+ tccpp.c                                  | 16 +++++++---------
+ tests/tests2/161+_asm_hash_comment.S     | 12 ++++++++++++
+ tests/tests2/161_asm_hash_comment.c      | 11 +++++++++++
+ tests/tests2/161_asm_hash_comment.expect |  1 +
+ tests/tests2/Makefile                    |  4 ++++
+ 5 files changed, 35 insertions(+), 9 deletions(-)
+ create mode 100644 tests/tests2/161+_asm_hash_comment.S
+ create mode 100644 tests/tests2/161_asm_hash_comment.c
+ create mode 100644 tests/tests2/161_asm_hash_comment.expect
+
+diff --git a/tccpp.c b/tccpp.c
+index 538fa05..be9c42b 100644
+--- a/tccpp.c
++++ b/tccpp.c
+@@ -2630,19 +2630,17 @@ maybe_newline:
+             p = file->buf_ptr;
+             goto maybe_newline;
+         } else {
++#if !defined(TCC_TARGET_ARM) && !defined(TCC_TARGET_ARM64)
++            if (parse_flags & PARSE_FLAG_ASM_FILE) {
++                p = parse_line_comment(p - 1);
++                goto redo_no_start;
++            }
++#endif
+             if (c == '#') {
+                 p++;
+                 tok = TOK_TWOSHARPS;
+             } else {
+-#if !defined(TCC_TARGET_ARM) && !defined(TCC_TARGET_ARM64)
+-                if (parse_flags & PARSE_FLAG_ASM_FILE) {
+-                    p = parse_line_comment(p - 1);
+-                    goto redo_no_start;
+-                } else
+-#endif
+-                {
+-                    tok = '#';
+-                }
++                tok = '#';
+             }
+         }
+         break;
+diff --git a/tests/tests2/161+_asm_hash_comment.S b/tests/tests2/161+_asm_hash_comment.S
+new file mode 100644
+index 0000000..36d6017
+--- /dev/null
++++ b/tests/tests2/161+_asm_hash_comment.S
+@@ -0,0 +1,12 @@
++#ifdef __leading_underscore
++# define F _hash_comment
++#else
++# define F hash_comment
++#endif
++#define CAT(a, b) a##b
++
++        .text
++        .globl F
++F:
++        mov $42, %eax ## a comment
++        CAT(re, t) # pasted in a macro body
+diff --git a/tests/tests2/161_asm_hash_comment.c b/tests/tests2/161_asm_hash_comment.c
+new file mode 100644
+index 0000000..7f8e8ee
+--- /dev/null
++++ b/tests/tests2/161_asm_hash_comment.c
+@@ -0,0 +1,11 @@
++/* "##" after an instruction is a comment in an assembler file */
++
++#include <stdio.h>
++
++int hash_comment(void);
++
++int main(void)
++{
++    printf("%d\n", hash_comment());
++    return 0;
++}
+diff --git a/tests/tests2/161_asm_hash_comment.expect b/tests/tests2/161_asm_hash_comment.expect
+new file mode 100644
+index 0000000..d81cc07
+--- /dev/null
++++ b/tests/tests2/161_asm_hash_comment.expect
+@@ -0,0 +1 @@
++42
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 9c259fd..efdd075 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -21,6 +21,7 @@ endif
+ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 85_asm-outside-function.test # x86 asm
+  SKIP += 127_asm_goto.test    # hardcodes x86 asm
++ SKIP += 161_asm_hash_comment.test # x86 asm
+ endif
+ ifeq ($(CONFIG_backtrace),no)
+  SKIP += 113_btdll.test
+@@ -121,6 +122,9 @@ GEN-ALWAYS =
+ 120_alias.test : GEN = $(GEN-TCC)
+ 120_alias.test : NORUN = true
+ 
++# this test assembles a second file, 161+_asm_hash_comment.S
++161_asm_hash_comment.test : FLAGS += $(basename $(subst 161,161+,$1)).S
++
+ # this test needs pthread
+ 106_versym.test: FLAGS += -pthread
+ 106_versym.test: NORUN = true

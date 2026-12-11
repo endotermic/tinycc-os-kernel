@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 13:19:29 +0200
+Subject: [PATCH] tccgen: a calling convention after a function pointer
+ declarator
+
+    int (*p)(int, int) __attribute__((stdcall));
+
+gcc gives the convention to the pointed function type; tcc left it on
+the variable, so "p = add" with a stdcall add warned, and on i386 the
+calls through p used cdecl.
+---
+ tccgen.c                               |  7 ++++++-
+ tests/tests2/179_fnptr_callconv.c      | 16 ++++++++++++++++
+ tests/tests2/179_fnptr_callconv.expect |  1 +
+ tests/tests2/Makefile                  |  1 +
+ 4 files changed, 24 insertions(+), 1 deletion(-)
+ create mode 100644 tests/tests2/179_fnptr_callconv.c
+ create mode 100644 tests/tests2/179_fnptr_callconv.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 6bd95a9..489b64e 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -5344,7 +5344,7 @@ check:
+ static CType *type_decl(CType *type, AttributeDef *ad, int *v, int td)
+ {
+     CType *post, *ret;
+-    int qualifiers, storage;
++    int qualifiers, storage, func;
+ 
+     /* recursive type, remove storage bits first, apply them later again */
+     storage = type->t & VT_STORAGE;
+@@ -5409,9 +5409,14 @@ static CType *type_decl(CType *type, AttributeDef *ad, int *v, int td)
+ 	  expect("identifier");
+ 	*v = 0;
+     }
++    func = tok == '(';
+     post_type(post, ad, post != ret ? 0 : storage,
+               td & ~(TYPE_DIRECT|TYPE_ABSTRACT));
+     parse_attribute(ad);
++    /* void (*p)(int) __attribute__((stdcall)): for the function type */
++    if (func && ad->f.func_call
++        && (type->t & (VT_BTYPE|VT_ARRAY)) == VT_PTR && post == pointed_type(type))
++        post->ref->f.func_call = ad->f.func_call;
+     type->t |= storage;
+     return ret;
+ }
+diff --git a/tests/tests2/179_fnptr_callconv.c b/tests/tests2/179_fnptr_callconv.c
+new file mode 100644
+index 0000000..f834d71
+--- /dev/null
++++ b/tests/tests2/179_fnptr_callconv.c
+@@ -0,0 +1,16 @@
++#include <stdio.h>
++
++/* a calling convention after the declarator of a pointer to a
++   function is the function's, as with gcc */
++int __attribute__((stdcall)) add(int a, int b) { return a + b; }
++
++int (*p)(int, int) __attribute__((stdcall));
++int (__attribute__((stdcall)) *q)(int, int);
++
++int main(void)
++{
++    p = add;
++    q = add;
++    printf("%d %d\n", p(1, 2), q(3, 4));
++    return 0;
++}
+diff --git a/tests/tests2/179_fnptr_callconv.expect b/tests/tests2/179_fnptr_callconv.expect
+new file mode 100644
+index 0000000..0871b0b
+--- /dev/null
++++ b/tests/tests2/179_fnptr_callconv.expect
+@@ -0,0 +1 @@
++3 7
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 17924f0..1dca875 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -113,6 +113,7 @@ endif
+ 158_const_member_assignment.test : FLAGS += -dt
+ 156_typeof_unqual.test : FLAGS += -Wall -Werror
+ 156_typeof_unqual.test : GEN = $(GEN-TCC)
++179_fnptr_callconv.test : FLAGS += -Werror
+ 
+ GEN-ALWAYS =
+ # GEN-ALWAYS += 95_bitfields.expect # does not work

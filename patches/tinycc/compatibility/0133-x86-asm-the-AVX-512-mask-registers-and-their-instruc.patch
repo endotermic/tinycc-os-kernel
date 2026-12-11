@@ -1,0 +1,524 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 13:00:29 +0200
+Subject: [PATCH] x86-asm: the AVX-512 mask registers and their instructions
+
+%k0-7, and kmov, kand, kandn, kor, kxnor, kxor, kadd, knot, kortest
+and ktest with the b, w, d and q suffixes.  OPC_VEXL1 sets VEX.L
+without ymm operands (the three-operand ones, vzeroall).  VEX.vvvv is
+like the first source when the destination is no general or vector
+register.
+---
+ i386-asm.c                             |  26 ++++--
+ i386-asm.h                             |  56 +++++++++++-
+ i386-tok.h                             |   8 ++
+ tests/tests2/239_x86_vex.c             | 119 ++++++++++++++++++++++++-
+ tests/tests2/239_x86_vex.expect        | 115 ++++++++++++++++++++++++
+ tests/tests2/240_x86_asm_errors.c      |  12 +++
+ tests/tests2/240_x86_asm_errors.expect |   6 ++
+ 7 files changed, 331 insertions(+), 11 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index be1d0d2..1d7d1e4 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -82,6 +82,7 @@
+ #define OPC_ENV4    (8 << OPC_EN_SHIFT)
+ #define OPC_ENV8    (9 << OPC_EN_SHIFT)
+ #define OPC_EVEXW1 0x40000000 /* EVEX.W = 1 */
++#define OPC_VEXL1  0x80000000 /* VEX.L = 1 without ymm operands (kandw) */
+ 
+ /* in order to compress the operand type, we use specific operands and
+    we or only with EA  */
+@@ -112,6 +113,7 @@ enum {
+     OPT_INDIR,  /* *(expr) */
+     OPT_YMM,    /* %ymm0-31, of the VEX form of an SSE instruction */
+     OPT_ZMM,    /* %zmm0-31, matched as OPT_YMM */
++    OPT_KREG,   /* %k0-7 */
+     /* composite types */
+     OPT_COMPOSITE_FIRST,
+     OPT_IM,     /* IM8 | IM16 | IM32 */
+@@ -135,6 +137,7 @@ enum {
+ #define OP_SSE    (1 << OPT_SSE)
+ #define OP_YMM    (1 << OPT_YMM)
+ #define OP_ZMM    (1 << OPT_ZMM)
++#define OP_KREG   (1 << OPT_KREG)
+ #define OP_CR     (1 << OPT_CR)
+ #define OP_TR     (1 << OPT_TR)
+ #define OP_DB     (1 << OPT_DB)
+@@ -441,6 +444,9 @@ static void parse_operand(TCCState *s1, Operand *op)
+                    && (CODE64 || tok <= TOK_ASM_zmm7)) {
+             op->type = OP_ZMM;
+             op->reg = tok - TOK_ASM_zmm0;
++        } else if (tok >= TOK_ASM_k0 && tok <= TOK_ASM_k7) {
++            op->type = OP_KREG;
++            op->reg = tok - TOK_ASM_k0;
+         } else if (CODE64 && (op->reg = asm_parse_numeric_reg(tok, &op->type)) >= 0) {
+ 	    ;
+         } else {
+@@ -674,7 +680,7 @@ static inline int asm_modrm(int reg, Operand *op)
+ {
+     int mod, reg1, reg2, sib_reg1;
+ 
+-    if (op->type & (OP_REG | OP_MMX | OP_SSE)) {
++    if (op->type & (OP_REG | OP_MMX | OP_SSE | OP_KREG)) {
+         g(0xc0 + (reg << 3) + op->reg);
+     } else if (op->reg == -1 && op->reg2 == -1) {
+         /* displacement only */
+@@ -1097,10 +1103,14 @@ again:
+                 goto next;
+ 	    alltypes |= ops[j].type;
+         }
+-        /* VEX.vvvv: a register like the destination, a vector one when
+-           the destination is only memory (vpsllw $1,(%rax),%xmm1) */
++        /* VEX.vvvv: a register like the destination, else like the
++           first source (kandw), else a vector one (the
++           memory destination of vpsllw $1,(%rax),%xmm1) */
+         if (vi >= 0) {
+             v = op_type[pa->nb_ops - 1] & (OP_SSE | OP_YMM | OP_REG32 | OP_REG64);
++            for (i = 0; !v && i < pa->nb_ops; i++)
++                if (!OPT_IS_IM(pa->op_type[i] & ~OPT_EA))
++                    v = op_type[i] & (OP_SSE | OP_YMM | OP_KREG);
+             if (!(ops[vi].type & (v ? v : OP_SSE | OP_YMM)))
+                 goto next;
+         }
+@@ -1173,7 +1183,7 @@ again:
+             tcc_error("bad operand with opcode '%s'", get_tok_str(vex, NULL));
+         if (vi >= 0) {
+             vreg = ops[vi].reg;
+-            vy = ymm >> vi & 1;
++            vy = ops[vi].type & OP_SSE ? ymm >> vi & 1 : -1; /* -1: not a vector */
+             vz = zmm >> vi & 1;
+             for (i = vi; i < nb_ops - 1; i++)
+                 ops[i] = ops[i + 1];
+@@ -1181,7 +1191,7 @@ again:
+             zmm = (zmm & ((1 << vi) - 1)) | (zmm >> (vi + 1) << vi);
+             nb_ops--;
+         }
+-        l = vz || zmm ? 2 : vy || ymm || opcode == TOK_ASM_vzeroall;
++        l = vz || zmm ? 2 : vy > 0 || ymm || (pa->instr_type & OPC_VEXL1);
+         /* EVEX: for zmm or a register above 15 */
+         evex = (pa->instr_type & OPC_EVEX) || l == 2 || vreg >= 16;
+         for (i = 0; i < nb_ops; i++)
+@@ -1424,7 +1434,7 @@ again:
+         }
+         /* then if not found, a register or indirection (shift instructions) */
+         for(i = 0;i < nb_ops; i++) {
+-            if (op_type[i] & (OP_REG | OP_MMX | OP_SSE | OP_INDIR))
++            if (op_type[i] & (OP_REG | OP_MMX | OP_SSE | OP_INDIR | OP_KREG))
+                 goto modrm_found;
+         }
+ #ifdef ASM_DEBUG
+@@ -1437,7 +1447,7 @@ again:
+         for(i = 0;i < nb_ops; i++) {
+             int t = op_type[i];
+             if (i != modrm_index &&
+-                (t & (OP_REG | OP_MMX | OP_SSE | OP_CR | OP_TR | OP_DB | OP_SEG))) {
++                (t & (OP_REG | OP_MMX | OP_SSE | OP_CR | OP_TR | OP_DB | OP_SEG | OP_KREG))) {
+                 modreg_index = i;
+                 break;
+             }
+@@ -1456,7 +1466,7 @@ again:
+                       ? l == 2 && en == 7 : l))
+                 break;
+         }
+-        if (i < nb_ops || (vi >= 0 && (vz ? 2 : vy) != l)
++        if (i < nb_ops || (vi >= 0 && vy >= 0 && (vz ? 2 : vy) != l)
+             || (l && (pa->instr_type & OPC_AVX128)))
+             tcc_error("bad operand with opcode '%s'", get_tok_str(vex, NULL));
+         if (modreg_index >= 0) {
+diff --git a/i386-asm.h b/i386-asm.h
+index cfa0be1..0a7b237 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -788,7 +788,7 @@ ALT(DEF_ASM_OP2(psrldq, 0x660f73, 3, OPC_MODRM | OPC_AVXN | OPC_EVEX | OPC_ENV,
+ 
+     /* avx and avx2 without an sse form */
+     DEF_ASM_OP0L(vzeroupper, 0x0f77, 0, OPC_VEX)
+-    DEF_ASM_OP0L(vzeroall, 0x0f77, 0, OPC_VEX)
++    DEF_ASM_OP0L(vzeroall, 0x0f77, 0, OPC_VEX | OPC_VEXL1)
+     DEF_ASM_OP2(vbroadcastss, 0x6618, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM | OPC_EN4, OPT_EA | OPT_SSE, OPT_VEC)
+     DEF_ASM_OP2(vbroadcastsd, 0x6619, 0, OPC_MODRM | OPC_VEX | OPC_0F38 | OPC_XMMRM | OPC_EN8 | OPC_EVEXW1, OPT_EA | OPT_SSE, OPT_YMM)
+     DEF_ASM_OP2(vbroadcastf128, 0x661a, 0, OPC_MODRM | OPC_VEX | OPC_0F38, OPT_EA, OPT_YMM)
+@@ -852,6 +852,60 @@ ALT(DEF_ASM_OP3(rorx, 0xf2f0, 0, OPC_MODRM | OPC_VEX | OPC_0F3A | OPC_48, OPT_IM
+     DEF_ASM_OP2(vpermt2d, 0x667e, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_NDS | OPC_ENV, OPT_EA | OPT_VEC, OPT_VEC)
+     DEF_ASM_OP2(vpermt2q, 0x667e, 0, OPC_MODRM | OPC_VEX | OPC_EVEX | OPC_0F38 | OPC_NDS | OPC_ENV | OPC_EVEXW1, OPT_EA | OPT_VEC, OPT_VEC)
+ 
++    /* avx-512: mask registers */
++    DEF_ASM_OP2(kmovb, 0x660f90, 0, OPC_MODRM | OPC_VEX, OPT_EA | OPT_KREG, OPT_KREG)
++ALT(DEF_ASM_OP2(kmovb, 0x660f91, 0, OPC_MODRM | OPC_VEX, OPT_KREG, OPT_EA))
++ALT(DEF_ASM_OP2(kmovb, 0x660f92, 0, OPC_MODRM | OPC_VEX, OPT_REG32, OPT_KREG))
++ALT(DEF_ASM_OP2(kmovb, 0x660f93, 0, OPC_MODRM | OPC_VEX, OPT_KREG, OPT_REG32))
++    DEF_ASM_OP2(kmovw, 0x0f90, 0, OPC_MODRM | OPC_VEX, OPT_EA | OPT_KREG, OPT_KREG)
++ALT(DEF_ASM_OP2(kmovw, 0x0f91, 0, OPC_MODRM | OPC_VEX, OPT_KREG, OPT_EA))
++ALT(DEF_ASM_OP2(kmovw, 0x0f92, 0, OPC_MODRM | OPC_VEX, OPT_REG32, OPT_KREG))
++ALT(DEF_ASM_OP2(kmovw, 0x0f93, 0, OPC_MODRM | OPC_VEX, OPT_KREG, OPT_REG32))
++    DEF_ASM_OP2(kmovd, 0x660f90, 0, OPC_MODRM | OPC_VEX | OPC_VEXW, OPT_EA | OPT_KREG, OPT_KREG)
++ALT(DEF_ASM_OP2(kmovd, 0x660f91, 0, OPC_MODRM | OPC_VEX | OPC_VEXW, OPT_KREG, OPT_EA))
++ALT(DEF_ASM_OP2(kmovd, 0xf20f92, 0, OPC_MODRM | OPC_VEX, OPT_REG32, OPT_KREG))
++ALT(DEF_ASM_OP2(kmovd, 0xf20f93, 0, OPC_MODRM | OPC_VEX, OPT_KREG, OPT_REG32))
++    DEF_ASM_OP2(kmovq, 0x0f90, 0, OPC_MODRM | OPC_VEX | OPC_VEXW, OPT_EA | OPT_KREG, OPT_KREG)
++ALT(DEF_ASM_OP2(kmovq, 0x0f91, 0, OPC_MODRM | OPC_VEX | OPC_VEXW, OPT_KREG, OPT_EA))
++ALT(DEF_ASM_OP2(kmovq, 0xf20f92, 0, OPC_MODRM | OPC_VEX | OPC_VEXW, OPT_REG64, OPT_KREG))
++ALT(DEF_ASM_OP2(kmovq, 0xf20f93, 0, OPC_MODRM | OPC_VEX | OPC_VEXW, OPT_KREG, OPT_REG64))
++    DEF_ASM_OP2(kandb, 0x660f41, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kandw, 0x0f41, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kandd, 0x660f41, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1 | OPC_VEXW, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kandq, 0x0f41, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1 | OPC_VEXW, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kandnb, 0x660f42, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kandnw, 0x0f42, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kandnd, 0x660f42, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1 | OPC_VEXW, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kandnq, 0x0f42, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1 | OPC_VEXW, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(korb, 0x660f45, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(korw, 0x0f45, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kord, 0x660f45, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1 | OPC_VEXW, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(korq, 0x0f45, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1 | OPC_VEXW, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kxnorb, 0x660f46, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kxnorw, 0x0f46, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kxnord, 0x660f46, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1 | OPC_VEXW, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kxnorq, 0x0f46, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1 | OPC_VEXW, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kxorb, 0x660f47, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kxorw, 0x0f47, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kxord, 0x660f47, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1 | OPC_VEXW, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kxorq, 0x0f47, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1 | OPC_VEXW, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kaddb, 0x660f4a, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kaddw, 0x0f4a, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kaddd, 0x660f4a, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1 | OPC_VEXW, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kaddq, 0x0f4a, 0, OPC_MODRM | OPC_VEX | OPC_NDS | OPC_VEXL1 | OPC_VEXW, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(knotb, 0x660f44, 0, OPC_MODRM | OPC_VEX, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(knotw, 0x0f44, 0, OPC_MODRM | OPC_VEX, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(knotd, 0x660f44, 0, OPC_MODRM | OPC_VEX | OPC_VEXW, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(knotq, 0x0f44, 0, OPC_MODRM | OPC_VEX | OPC_VEXW, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kortestb, 0x660f98, 0, OPC_MODRM | OPC_VEX, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kortestw, 0x0f98, 0, OPC_MODRM | OPC_VEX, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kortestd, 0x660f98, 0, OPC_MODRM | OPC_VEX | OPC_VEXW, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(kortestq, 0x0f98, 0, OPC_MODRM | OPC_VEX | OPC_VEXW, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(ktestb, 0x660f99, 0, OPC_MODRM | OPC_VEX, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(ktestw, 0x0f99, 0, OPC_MODRM | OPC_VEX, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(ktestd, 0x660f99, 0, OPC_MODRM | OPC_VEX | OPC_VEXW, OPT_KREG, OPT_KREG)
++    DEF_ASM_OP2(ktestq, 0x0f99, 0, OPC_MODRM | OPC_VEX | OPC_VEXW, OPT_KREG, OPT_KREG)
++
+     /* Control-Flow Enforcement; endbr64 must be last (TOK_ASM_alllast) */
+     DEF_ASM_OP0L(endbr32, 0xf30f1e, 7, OPC_MODRM | OPC_NO64)
+     DEF_ASM_OP0L(endbr64, 0xf30f1e, 7, OPC_MODRM)
+diff --git a/i386-tok.h b/i386-tok.h
+index 013e375..d7c687b 100644
+--- a/i386-tok.h
++++ b/i386-tok.h
+@@ -254,6 +254,14 @@
+  DEF_ASM(zmm29)
+  DEF_ASM(zmm30)
+  DEF_ASM(zmm31)
++ DEF_ASM(k0)
++ DEF_ASM(k1)
++ DEF_ASM(k2)
++ DEF_ASM(k3)
++ DEF_ASM(k4)
++ DEF_ASM(k5)
++ DEF_ASM(k6)
++ DEF_ASM(k7)
+  /* generic two operands */
+  DEF_BWLX(mov)
+ 
+diff --git a/tests/tests2/239_x86_vex.c b/tests/tests2/239_x86_vex.c
+index eeb8449..bdac5e9 100644
+--- a/tests/tests2/239_x86_vex.c
++++ b/tests/tests2/239_x86_vex.c
+@@ -310,7 +310,62 @@
+     I(a303, "vpsravd 64(%eax),%zmm2,%zmm2") \
+     I(a304, "vprold $1,64(%eax),%zmm2") \
+     I(a305, "vpternlogq $1,64(%eax),%zmm2,%zmm2") \
+-    I(a306, "vpermt2q 64(%eax),%zmm2,%zmm2")
++    I(a306, "vpermt2q 64(%eax),%zmm2,%zmm2") \
++    I(a307, "kmovb %k1,%k2") \
++    I(a308, "kmovb (%eax),%k3") \
++    I(a309, "kmovb %k4,8(%eax)") \
++    I(a310, "kmovb %eax,%k5") \
++    I(a311, "kmovb %k6,%eax") \
++    I(a312, "kmovb %k1,%ecx") \
++    I(a313, "kandb %k1,%k2,%k3") \
++    I(a314, "kandnb %k1,%k2,%k3") \
++    I(a315, "korb %k1,%k2,%k3") \
++    I(a316, "kxnorb %k1,%k2,%k3") \
++    I(a317, "kxorb %k1,%k2,%k3") \
++    I(a318, "kaddb %k1,%k2,%k3") \
++    I(a319, "knotb %k1,%k2") \
++    I(a320, "kortestb %k1,%k2") \
++    I(a321, "ktestb %k1,%k2") \
++    I(a322, "kmovw %k1,%k2") \
++    I(a323, "kmovw (%eax),%k3") \
++    I(a324, "kmovw %k4,8(%eax)") \
++    I(a325, "kmovw %eax,%k5") \
++    I(a326, "kmovw %k6,%eax") \
++    I(a327, "kmovw %k1,%ecx") \
++    I(a328, "kandw %k1,%k2,%k3") \
++    I(a329, "kandnw %k1,%k2,%k3") \
++    I(a330, "korw %k1,%k2,%k3") \
++    I(a331, "kxnorw %k1,%k2,%k3") \
++    I(a332, "kxorw %k1,%k2,%k3") \
++    I(a333, "kaddw %k1,%k2,%k3") \
++    I(a334, "knotw %k1,%k2") \
++    I(a335, "kortestw %k1,%k2") \
++    I(a336, "ktestw %k1,%k2") \
++    I(a337, "kmovd %k1,%k2") \
++    I(a338, "kmovd (%eax),%k3") \
++    I(a339, "kmovd %k4,8(%eax)") \
++    I(a340, "kmovd %eax,%k5") \
++    I(a341, "kmovd %k6,%eax") \
++    I(a342, "kmovd %k1,%ecx") \
++    I(a343, "kandd %k1,%k2,%k3") \
++    I(a344, "kandnd %k1,%k2,%k3") \
++    I(a345, "kord %k1,%k2,%k3") \
++    I(a346, "kxnord %k1,%k2,%k3") \
++    I(a347, "kxord %k1,%k2,%k3") \
++    I(a348, "kaddd %k1,%k2,%k3") \
++    I(a349, "knotd %k1,%k2") \
++    I(a350, "kortestd %k1,%k2") \
++    I(a351, "ktestd %k1,%k2") \
++    I(a352, "kmovq %k1,%k2") \
++    I(a353, "kandq %k1,%k2,%k3") \
++    I(a354, "kandnq %k1,%k2,%k3") \
++    I(a355, "korq %k1,%k2,%k3") \
++    I(a356, "kxnorq %k1,%k2,%k3") \
++    I(a357, "kxorq %k1,%k2,%k3") \
++    I(a358, "kaddq %k1,%k2,%k3") \
++    I(a359, "knotq %k1,%k2") \
++    I(a360, "kortestq %k1,%k2") \
++    I(a361, "ktestq %k1,%k2")
+ 
+ #define INSNS64 \
+     I(b0, "vmovd %r11d,%xmm9") \
+@@ -551,7 +606,67 @@
+     I(b235, "vpaddd 0x1000(%rax),%zmm1,%zmm2") \
+     I(b236, "vpaddd 4(%rax),%zmm1,%zmm2") \
+     I(b237, "vpaddq 0x40(%rax),%zmm1,%zmm2") \
+-    I(b238, "vpaddq 0x40(%rax),%xmm1,%xmm2")
++    I(b238, "vpaddq 0x40(%rax),%xmm1,%xmm2") \
++    I(b239, "kmovb %k1,%k2") \
++    I(b240, "kmovb (%rax),%k3") \
++    I(b241, "kmovb %k4,8(%rax)") \
++    I(b242, "kmovb %eax,%k5") \
++    I(b243, "kmovb %k6,%eax") \
++    I(b244, "kmovb %k1,%r9d") \
++    I(b245, "kandb %k1,%k2,%k3") \
++    I(b246, "kandnb %k1,%k2,%k3") \
++    I(b247, "korb %k1,%k2,%k3") \
++    I(b248, "kxnorb %k1,%k2,%k3") \
++    I(b249, "kxorb %k1,%k2,%k3") \
++    I(b250, "kaddb %k1,%k2,%k3") \
++    I(b251, "knotb %k1,%k2") \
++    I(b252, "kortestb %k1,%k2") \
++    I(b253, "ktestb %k1,%k2") \
++    I(b254, "kmovw %k1,%k2") \
++    I(b255, "kmovw (%rax),%k3") \
++    I(b256, "kmovw %k4,8(%rax)") \
++    I(b257, "kmovw %eax,%k5") \
++    I(b258, "kmovw %k6,%eax") \
++    I(b259, "kmovw %k1,%r9d") \
++    I(b260, "kandw %k1,%k2,%k3") \
++    I(b261, "kandnw %k1,%k2,%k3") \
++    I(b262, "korw %k1,%k2,%k3") \
++    I(b263, "kxnorw %k1,%k2,%k3") \
++    I(b264, "kxorw %k1,%k2,%k3") \
++    I(b265, "kaddw %k1,%k2,%k3") \
++    I(b266, "knotw %k1,%k2") \
++    I(b267, "kortestw %k1,%k2") \
++    I(b268, "ktestw %k1,%k2") \
++    I(b269, "kmovd %k1,%k2") \
++    I(b270, "kmovd (%rax),%k3") \
++    I(b271, "kmovd %k4,8(%rax)") \
++    I(b272, "kmovd %eax,%k5") \
++    I(b273, "kmovd %k6,%eax") \
++    I(b274, "kmovd %k1,%r9d") \
++    I(b275, "kandd %k1,%k2,%k3") \
++    I(b276, "kandnd %k1,%k2,%k3") \
++    I(b277, "kord %k1,%k2,%k3") \
++    I(b278, "kxnord %k1,%k2,%k3") \
++    I(b279, "kxord %k1,%k2,%k3") \
++    I(b280, "kaddd %k1,%k2,%k3") \
++    I(b281, "knotd %k1,%k2") \
++    I(b282, "kortestd %k1,%k2") \
++    I(b283, "ktestd %k1,%k2") \
++    I(b284, "kmovq %k1,%k2") \
++    I(b285, "kmovq (%rax),%k3") \
++    I(b286, "kmovq %k4,8(%rax)") \
++    I(b287, "kmovq %rax,%k5") \
++    I(b288, "kmovq %k6,%rax") \
++    I(b289, "kmovq %k1,%r9") \
++    I(b290, "kandq %k1,%k2,%k3") \
++    I(b291, "kandnq %k1,%k2,%k3") \
++    I(b292, "korq %k1,%k2,%k3") \
++    I(b293, "kxnorq %k1,%k2,%k3") \
++    I(b294, "kxorq %k1,%k2,%k3") \
++    I(b295, "kaddq %k1,%k2,%k3") \
++    I(b296, "knotq %k1,%k2") \
++    I(b297, "kortestq %k1,%k2") \
++    I(b298, "ktestq %k1,%k2")
+ 
+ #define INSNS INSNS32 INSNS64
+ 
+diff --git a/tests/tests2/239_x86_vex.expect b/tests/tests2/239_x86_vex.expect
+index 4fa6e80..0edf7a4 100644
+--- a/tests/tests2/239_x86_vex.expect
++++ b/tests/tests2/239_x86_vex.expect
+@@ -305,6 +305,61 @@ vpsravd 64(%eax),%zmm2,%zmm2: 62 f2 6d 48 46 50 01
+ vprold $1,64(%eax),%zmm2: 62 f1 6d 48 72 48 01 01
+ vpternlogq $1,64(%eax),%zmm2,%zmm2: 62 f3 ed 48 25 50 01 01
+ vpermt2q 64(%eax),%zmm2,%zmm2: 62 f2 ed 48 7e 50 01
++kmovb %k1,%k2: c5 f9 90 d1
++kmovb (%eax),%k3: c5 f9 90 18
++kmovb %k4,8(%eax): c5 f9 91 60 08
++kmovb %eax,%k5: c5 f9 92 e8
++kmovb %k6,%eax: c5 f9 93 c6
++kmovb %k1,%ecx: c5 f9 93 c9
++kandb %k1,%k2,%k3: c5 ed 41 d9
++kandnb %k1,%k2,%k3: c5 ed 42 d9
++korb %k1,%k2,%k3: c5 ed 45 d9
++kxnorb %k1,%k2,%k3: c5 ed 46 d9
++kxorb %k1,%k2,%k3: c5 ed 47 d9
++kaddb %k1,%k2,%k3: c5 ed 4a d9
++knotb %k1,%k2: c5 f9 44 d1
++kortestb %k1,%k2: c5 f9 98 d1
++ktestb %k1,%k2: c5 f9 99 d1
++kmovw %k1,%k2: c5 f8 90 d1
++kmovw (%eax),%k3: c5 f8 90 18
++kmovw %k4,8(%eax): c5 f8 91 60 08
++kmovw %eax,%k5: c5 f8 92 e8
++kmovw %k6,%eax: c5 f8 93 c6
++kmovw %k1,%ecx: c5 f8 93 c9
++kandw %k1,%k2,%k3: c5 ec 41 d9
++kandnw %k1,%k2,%k3: c5 ec 42 d9
++korw %k1,%k2,%k3: c5 ec 45 d9
++kxnorw %k1,%k2,%k3: c5 ec 46 d9
++kxorw %k1,%k2,%k3: c5 ec 47 d9
++kaddw %k1,%k2,%k3: c5 ec 4a d9
++knotw %k1,%k2: c5 f8 44 d1
++kortestw %k1,%k2: c5 f8 98 d1
++ktestw %k1,%k2: c5 f8 99 d1
++kmovd %k1,%k2: c4 e1 f9 90 d1
++kmovd (%eax),%k3: c4 e1 f9 90 18
++kmovd %k4,8(%eax): c4 e1 f9 91 60 08
++kmovd %eax,%k5: c5 fb 92 e8
++kmovd %k6,%eax: c5 fb 93 c6
++kmovd %k1,%ecx: c5 fb 93 c9
++kandd %k1,%k2,%k3: c4 e1 ed 41 d9
++kandnd %k1,%k2,%k3: c4 e1 ed 42 d9
++kord %k1,%k2,%k3: c4 e1 ed 45 d9
++kxnord %k1,%k2,%k3: c4 e1 ed 46 d9
++kxord %k1,%k2,%k3: c4 e1 ed 47 d9
++kaddd %k1,%k2,%k3: c4 e1 ed 4a d9
++knotd %k1,%k2: c4 e1 f9 44 d1
++kortestd %k1,%k2: c4 e1 f9 98 d1
++ktestd %k1,%k2: c4 e1 f9 99 d1
++kmovq %k1,%k2: c4 e1 f8 90 d1
++kandq %k1,%k2,%k3: c4 e1 ec 41 d9
++kandnq %k1,%k2,%k3: c4 e1 ec 42 d9
++korq %k1,%k2,%k3: c4 e1 ec 45 d9
++kxnorq %k1,%k2,%k3: c4 e1 ec 46 d9
++kxorq %k1,%k2,%k3: c4 e1 ec 47 d9
++kaddq %k1,%k2,%k3: c4 e1 ec 4a d9
++knotq %k1,%k2: c4 e1 f8 44 d1
++kortestq %k1,%k2: c4 e1 f8 98 d1
++ktestq %k1,%k2: c4 e1 f8 99 d1
+ vmovd %r11d,%xmm9: c4 41 79 6e cb
+ vpaddw %xmm9,%xmm11,%xmm12: c4 41 21 fd e1
+ vpaddusw %xmm9,%xmm11,%xmm12: c4 41 21 dd e1
+@@ -544,3 +599,63 @@ vpaddd 0x1000(%rax),%zmm1,%zmm2: 62 f1 75 48 fe 50 40
+ vpaddd 4(%rax),%zmm1,%zmm2: 62 f1 75 48 fe 90 04 00 00 00
+ vpaddq 0x40(%rax),%zmm1,%zmm2: 62 f1 f5 48 d4 50 01
+ vpaddq 0x40(%rax),%xmm1,%xmm2: c5 f1 d4 50 40
++kmovb %k1,%k2: c5 f9 90 d1
++kmovb (%rax),%k3: c5 f9 90 18
++kmovb %k4,8(%rax): c5 f9 91 60 08
++kmovb %eax,%k5: c5 f9 92 e8
++kmovb %k6,%eax: c5 f9 93 c6
++kmovb %k1,%r9d: c5 79 93 c9
++kandb %k1,%k2,%k3: c5 ed 41 d9
++kandnb %k1,%k2,%k3: c5 ed 42 d9
++korb %k1,%k2,%k3: c5 ed 45 d9
++kxnorb %k1,%k2,%k3: c5 ed 46 d9
++kxorb %k1,%k2,%k3: c5 ed 47 d9
++kaddb %k1,%k2,%k3: c5 ed 4a d9
++knotb %k1,%k2: c5 f9 44 d1
++kortestb %k1,%k2: c5 f9 98 d1
++ktestb %k1,%k2: c5 f9 99 d1
++kmovw %k1,%k2: c5 f8 90 d1
++kmovw (%rax),%k3: c5 f8 90 18
++kmovw %k4,8(%rax): c5 f8 91 60 08
++kmovw %eax,%k5: c5 f8 92 e8
++kmovw %k6,%eax: c5 f8 93 c6
++kmovw %k1,%r9d: c5 78 93 c9
++kandw %k1,%k2,%k3: c5 ec 41 d9
++kandnw %k1,%k2,%k3: c5 ec 42 d9
++korw %k1,%k2,%k3: c5 ec 45 d9
++kxnorw %k1,%k2,%k3: c5 ec 46 d9
++kxorw %k1,%k2,%k3: c5 ec 47 d9
++kaddw %k1,%k2,%k3: c5 ec 4a d9
++knotw %k1,%k2: c5 f8 44 d1
++kortestw %k1,%k2: c5 f8 98 d1
++ktestw %k1,%k2: c5 f8 99 d1
++kmovd %k1,%k2: c4 e1 f9 90 d1
++kmovd (%rax),%k3: c4 e1 f9 90 18
++kmovd %k4,8(%rax): c4 e1 f9 91 60 08
++kmovd %eax,%k5: c5 fb 92 e8
++kmovd %k6,%eax: c5 fb 93 c6
++kmovd %k1,%r9d: c5 7b 93 c9
++kandd %k1,%k2,%k3: c4 e1 ed 41 d9
++kandnd %k1,%k2,%k3: c4 e1 ed 42 d9
++kord %k1,%k2,%k3: c4 e1 ed 45 d9
++kxnord %k1,%k2,%k3: c4 e1 ed 46 d9
++kxord %k1,%k2,%k3: c4 e1 ed 47 d9
++kaddd %k1,%k2,%k3: c4 e1 ed 4a d9
++knotd %k1,%k2: c4 e1 f9 44 d1
++kortestd %k1,%k2: c4 e1 f9 98 d1
++ktestd %k1,%k2: c4 e1 f9 99 d1
++kmovq %k1,%k2: c4 e1 f8 90 d1
++kmovq (%rax),%k3: c4 e1 f8 90 18
++kmovq %k4,8(%rax): c4 e1 f8 91 60 08
++kmovq %rax,%k5: c4 e1 fb 92 e8
++kmovq %k6,%rax: c4 e1 fb 93 c6
++kmovq %k1,%r9: c4 61 fb 93 c9
++kandq %k1,%k2,%k3: c4 e1 ec 41 d9
++kandnq %k1,%k2,%k3: c4 e1 ec 42 d9
++korq %k1,%k2,%k3: c4 e1 ec 45 d9
++kxnorq %k1,%k2,%k3: c4 e1 ec 46 d9
++kxorq %k1,%k2,%k3: c4 e1 ec 47 d9
++kaddq %k1,%k2,%k3: c4 e1 ec 4a d9
++knotq %k1,%k2: c4 e1 f8 44 d1
++kortestq %k1,%k2: c4 e1 f8 98 d1
++ktestq %k1,%k2: c4 e1 f8 99 d1
+diff --git a/tests/tests2/240_x86_asm_errors.c b/tests/tests2/240_x86_asm_errors.c
+index b5022c8..3f2e525 100644
+--- a/tests/tests2/240_x86_asm_errors.c
++++ b/tests/tests2/240_x86_asm_errors.c
+@@ -107,4 +107,16 @@ void f(void)
+ {
+     __asm__("psllw $1,(%rax)");
+ }
++
++#elif defined test_k_operand_count
++void f(void)
++{
++    __asm__("kandw %k1,%k2");
++}
++
++#elif defined test_k_and_xmm
++void f(void)
++{
++    __asm__("kandw %k1,%xmm2,%k3");
++}
+ #endif
+diff --git a/tests/tests2/240_x86_asm_errors.expect b/tests/tests2/240_x86_asm_errors.expect
+index 3f8e9b3..5f4060d 100644
+--- a/tests/tests2/240_x86_asm_errors.expect
++++ b/tests/tests2/240_x86_asm_errors.expect
+@@ -51,3 +51,9 @@
+ 
+ [test_evex_shift_memory_sse]
+ 240_x86_asm_errors.c:107: error: bad operand with opcode 'psllw'
++
++[test_k_operand_count]
++240_x86_asm_errors.c:113: error: bad operand with opcode 'kandw'
++
++[test_k_and_xmm]
++240_x86_asm_errors.c:119: error: bad operand with opcode 'kandw'

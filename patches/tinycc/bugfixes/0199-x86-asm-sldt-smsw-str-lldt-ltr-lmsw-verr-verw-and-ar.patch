@@ -1,0 +1,245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 18:58:47 +0200
+Subject: [PATCH] x86 asm: sldt, smsw, str, lldt, ltr, lmsw, verr, verw and
+ arpl as GNU as
+
+The system instructions that store or read a selector or the machine
+status word had their sizes wrong:
+
+    smsw %ax, sldt %ax      0f 01 e0, no 0x66 (a 32-bit store)
+    str %rax, sldt %rax,    REX.W, which GNU as gives only to smsw
+      lldt/verr/verw %rax
+    ltr %eax/%rax           refused in 64-bit code
+    lldt %eax (.code16)     0x66 on an instruction that reads a word
+    lmsw %eax               accepted; GNU as takes a word only
+    arpl (.code64)          63 /r, which is movsxd there
+
+and the suffixed forms (smsww, sldtl, strq, ltrw, lmsww, verrl, arplw
+...) were unknown.  The register forms now follow GNU as: 0x66 for a
+16-bit register of sldt, smsw and str, none for lldt, ltr, verr and
+verw, which read the low word of any register, and REX.W for smsw
+only; arpl is not in 64-bit code.
+---
+ i386-asm.c                             |  5 ++-
+ i386-asm.h                             | 60 +++++++++++++++++++++-----
+ tests/tests2/237_x86_code_modes.c      | 20 +++++++--
+ tests/tests2/237_x86_code_modes.expect | 14 ++++++
+ tests/tests2/240_x86_asm_errors.c      |  6 +++
+ tests/tests2/240_x86_asm_errors.expect |  6 +++
+ 6 files changed, 96 insertions(+), 15 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index fa9be25..79485a3 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1570,8 +1570,11 @@ again:
+             opsize = 2;
+     }
+     /* movnti, rdpid and invpcid have the size of their register, but
+-       GNU as gives no prefix */
++       GNU as gives no prefix; nor lldt, ltr, verr and verw (0f 00 /2-5),
++       which read a word */
+     if (((pa->instr_type & OPC_0F) && pa->opcode == 0xc3)
++        || ((pa->instr_type & OPC_0F) && pa->opcode == 0x00
++            && ((pa->instr_type >> OPC_GROUP_SHIFT) & 7) >= 2)
+         || opcode == TOK_ASM_rdpid || opcode == TOK_ASM_invpcid)
+         opsize = 0;
+     if (vex)
+diff --git a/i386-asm.h b/i386-asm.h
+index be9399d..18e339a 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -473,7 +473,8 @@ ALT(DEF_ASM_OP1(wrgsbase, 0xf30fae, 3, OPC_MODRM | OPC_48, OPT_REG64))
+     DEF_ASM_OP1(xsaves64, 0x0fc7, 5, OPC_MODRM | OPC_48, OPT_EA)
+ 
+     /* segments */
+-    DEF_ASM_OP2(arpl, 0x63, 0, OPC_MODRM, OPT_REG16, OPT_REG16 | OPT_EA)
++    DEF_ASM_OP2(arpl, 0x63, 0, OPC_MODRM | OPC_NO64, OPT_REG16, OPT_REG16 | OPT_EA)
++    DEF_ASM_OP2(arplw, 0x63, 0, OPC_MODRM | OPC_NO64, OPT_REG16, OPT_REG16 | OPT_EA)
+ ALT(DEF_ASM_OP2(larw, 0x0f02, 0, OPC_MODRM | OPC_WLX, OPT_REG | OPT_EA, OPT_REG))
+     DEF_ASM_OP1(lgdt, 0x0f01, 2, OPC_MODRM, OPT_EA)
+     DEF_ASM_OP1(lgdtq, 0x0f01, 2, OPC_MODRM | OPC_ONLY64, OPT_EA)
+@@ -483,11 +484,21 @@ ALT(DEF_ASM_OP2(larw, 0x0f02, 0, OPC_MODRM | OPC_WLX, OPT_REG | OPT_EA, OPT_REG)
+     DEF_ASM_OP1(lgdtl, 0x0f01, 2, OPC_MODRM | OPC_NO64, OPT_EA)
+     DEF_ASM_OP1(lidtl, 0x0f01, 3, OPC_MODRM | OPC_NO64, OPT_EA)
+     DEF_ASM_OP1(lidtq, 0x0f01, 3, OPC_MODRM | OPC_ONLY64, OPT_EA)
+-    DEF_ASM_OP1(lldt, 0x0f00, 2, OPC_MODRM, OPT_EA | OPT_REG)
+-    DEF_ASM_OP1(lmsw, 0x0f01, 6, OPC_MODRM, OPT_EA | OPT_REG)
++    /* as GNU as: lldt, ltr, verr and verw read a word, also from a
++       register of any size, without prefix; lmsw from %r16 only */
++    DEF_ASM_OP1(lldt, 0x0f00, 2, OPC_MODRM | OPC_ONLY64, OPT_REG64)
++ALT(DEF_ASM_OP1(lldt, 0x0f00, 2, OPC_MODRM, OPT_EA | OPT_REGW))
++    DEF_ASM_OP1(lldtw, 0x0f00, 2, OPC_MODRM, OPT_EA | OPT_REG16)
++    DEF_ASM_OP1(lldtl, 0x0f00, 2, OPC_MODRM, OPT_REG32)
++    DEF_ASM_OP1(lldtq, 0x0f00, 2, OPC_MODRM | OPC_ONLY64, OPT_REG64)
++    DEF_ASM_OP1(lmsw, 0x0f01, 6, OPC_MODRM, OPT_EA | OPT_REG16)
++    DEF_ASM_OP1(lmsww, 0x0f01, 6, OPC_MODRM, OPT_EA | OPT_REG16)
+ ALT(DEF_ASM_OP2(lslw, 0x0f03, 0, OPC_MODRM | OPC_WLX, OPT_EA | OPT_REG, OPT_REG))
+-    DEF_ASM_OP1(ltr, 0x0f00, 3, OPC_MODRM | OPC_NO64, OPT_EA | OPT_REG)
+-ALT(DEF_ASM_OP1(ltr, 0x0f00, 3, OPC_MODRM | OPC_ONLY64, OPT_EA | OPT_REG16))
++    DEF_ASM_OP1(ltr, 0x0f00, 3, OPC_MODRM | OPC_ONLY64, OPT_REG64)
++ALT(DEF_ASM_OP1(ltr, 0x0f00, 3, OPC_MODRM, OPT_EA | OPT_REGW))
++    DEF_ASM_OP1(ltrw, 0x0f00, 3, OPC_MODRM, OPT_EA | OPT_REG16)
++    DEF_ASM_OP1(ltrl, 0x0f00, 3, OPC_MODRM, OPT_REG32)
++    DEF_ASM_OP1(ltrq, 0x0f00, 3, OPC_MODRM | OPC_ONLY64, OPT_REG64)
+     DEF_ASM_OP1(sgdt, 0x0f01, 0, OPC_MODRM, OPT_EA)
+     DEF_ASM_OP1(sgdtq, 0x0f01, 0, OPC_MODRM | OPC_ONLY64, OPT_EA)
+     DEF_ASM_OP1(sidt, 0x0f01, 1, OPC_MODRM, OPT_EA)
+@@ -496,13 +507,40 @@ ALT(DEF_ASM_OP1(ltr, 0x0f00, 3, OPC_MODRM | OPC_ONLY64, OPT_EA | OPT_REG16))
+     DEF_ASM_OP1(sgdtl, 0x0f01, 0, OPC_MODRM | OPC_NO64, OPT_EA)
+     DEF_ASM_OP1(sidtl, 0x0f01, 1, OPC_MODRM | OPC_NO64, OPT_EA)
+     DEF_ASM_OP1(sidtq, 0x0f01, 1, OPC_MODRM | OPC_ONLY64, OPT_EA)
+-    DEF_ASM_OP1(sldt, 0x0f00, 0, OPC_MODRM, OPT_REG | OPT_EA)
+-    DEF_ASM_OP1(smsw, 0x0f01, 4, OPC_MODRM, OPT_REG | OPT_EA)
+-    DEF_ASM_OP1(str, 0x0f00, 1, OPC_MODRM, OPT_REG32 | OPT_EA)
++    /* as GNU as: sldt, smsw and str store a word to memory without
++       prefix, or to a register of any size (0x66 for 16 bits; REX.W
++       only for smsw) */
++    DEF_ASM_OP1(sldt, 0x0f00, 0, OPC_MODRM, OPT_EA | OPT_REG32)
++ALT(DEF_ASM_OP1(sldt, 0x660f00, 0, OPC_MODRM, OPT_REG16))
++ALT(DEF_ASM_OP1(sldt, 0x0f00, 0, OPC_MODRM | OPC_ONLY64, OPT_REG64))
++    DEF_ASM_OP1(sldtw, 0x0f00, 0, OPC_MODRM, OPT_EA)
++ALT(DEF_ASM_OP1(sldtw, 0x660f00, 0, OPC_MODRM, OPT_REG16))
++    DEF_ASM_OP1(sldtl, 0x0f00, 0, OPC_MODRM, OPT_REG32)
++    DEF_ASM_OP1(sldtq, 0x0f00, 0, OPC_MODRM | OPC_ONLY64, OPT_REG64)
++    DEF_ASM_OP1(smsw, 0x0f01, 4, OPC_MODRM, OPT_EA | OPT_REG32)
++ALT(DEF_ASM_OP1(smsw, 0x660f01, 4, OPC_MODRM, OPT_REG16))
++ALT(DEF_ASM_OP1(smsw, 0x0f01, 4, OPC_MODRM | OPC_48, OPT_REG64))
++    DEF_ASM_OP1(smsww, 0x0f01, 4, OPC_MODRM, OPT_EA)
++ALT(DEF_ASM_OP1(smsww, 0x660f01, 4, OPC_MODRM, OPT_REG16))
++    DEF_ASM_OP1(smswl, 0x0f01, 4, OPC_MODRM, OPT_REG32)
++    DEF_ASM_OP1(smswq, 0x0f01, 4, OPC_MODRM | OPC_48, OPT_REG64)
++    DEF_ASM_OP1(str, 0x0f00, 1, OPC_MODRM, OPT_EA | OPT_REG32)
+ ALT(DEF_ASM_OP1(str, 0x660f00, 1, OPC_MODRM, OPT_REG16))
+-ALT(DEF_ASM_OP1(str, 0x0f00, 1, OPC_MODRM | OPC_48, OPT_REG64))
+-    DEF_ASM_OP1(verr, 0x0f00, 4, OPC_MODRM, OPT_REG | OPT_EA)
+-    DEF_ASM_OP1(verw, 0x0f00, 5, OPC_MODRM, OPT_REG | OPT_EA)
++ALT(DEF_ASM_OP1(str, 0x0f00, 1, OPC_MODRM | OPC_ONLY64, OPT_REG64))
++    DEF_ASM_OP1(strw, 0x0f00, 1, OPC_MODRM, OPT_EA)
++ALT(DEF_ASM_OP1(strw, 0x660f00, 1, OPC_MODRM, OPT_REG16))
++    DEF_ASM_OP1(strl, 0x0f00, 1, OPC_MODRM, OPT_REG32)
++    DEF_ASM_OP1(strq, 0x0f00, 1, OPC_MODRM | OPC_ONLY64, OPT_REG64)
++    DEF_ASM_OP1(verr, 0x0f00, 4, OPC_MODRM | OPC_ONLY64, OPT_REG64)
++ALT(DEF_ASM_OP1(verr, 0x0f00, 4, OPC_MODRM, OPT_EA | OPT_REGW))
++    DEF_ASM_OP1(verrw, 0x0f00, 4, OPC_MODRM, OPT_EA | OPT_REG16)
++    DEF_ASM_OP1(verrl, 0x0f00, 4, OPC_MODRM, OPT_REG32)
++    DEF_ASM_OP1(verrq, 0x0f00, 4, OPC_MODRM | OPC_ONLY64, OPT_REG64)
++    DEF_ASM_OP1(verw, 0x0f00, 5, OPC_MODRM | OPC_ONLY64, OPT_REG64)
++ALT(DEF_ASM_OP1(verw, 0x0f00, 5, OPC_MODRM, OPT_EA | OPT_REGW))
++    DEF_ASM_OP1(verww, 0x0f00, 5, OPC_MODRM, OPT_EA | OPT_REG16)
++    DEF_ASM_OP1(verwl, 0x0f00, 5, OPC_MODRM, OPT_REG32)
++    DEF_ASM_OP1(verwq, 0x0f00, 5, OPC_MODRM | OPC_ONLY64, OPT_REG64)
+ 
+     /* 486 */
+     /* bswap can't be applied to 16bit regs */
+diff --git a/tests/tests2/237_x86_code_modes.c b/tests/tests2/237_x86_code_modes.c
+index 2cf7e1f..da34fb0 100644
+--- a/tests/tests2/237_x86_code_modes.c
++++ b/tests/tests2/237_x86_code_modes.c
+@@ -19,7 +19,9 @@
+     I(a13, "movnti %ecx,(%bx)") \
+     I(a14, "clwb (%si)") \
+     I(a15, "pshufb %xmm1,%xmm2") \
+-    I(a16, "str %eax")
++    I(a16, "str %eax") \
++    I(a17, "lldt %eax") \
++    I(a18, "smsw %ax")
+ 
+ #define INSNS32 \
+     I(b0, "mov %eax,%ebx") \
+@@ -55,7 +57,13 @@
+     I(b29, "clflushopt (%eax)") \
+     I(b30, "endbr64") \
+     I(b31, "str %eax") \
+-    I(b32, "str %ax")
++    I(b32, "str %ax") \
++    I(b33, "smsw %ax") \
++    I(b34, "smsww (%eax)") \
++    I(b35, "sldt %ax") \
++    I(b36, "ltrl %ecx") \
++    I(b37, "lmsww %ax") \
++    I(b38, "arplw %ax,%bx")
+ 
+ #define INSNS64 \
+     I(c0, "mov %rax,%rbx") \
+@@ -75,7 +83,13 @@
+     I(c14, "lgdt (%rax)") \
+     I(c15, "jecxz .") \
+     I(c16, "movl 0x1234,%eax") \
+-    I(c17, "cqto")
++    I(c17, "cqto") \
++    I(c18, "ltr %eax") \
++    I(c19, "str %rax") \
++    I(c20, "sldt %rax") \
++    I(c21, "verr %rax") \
++    I(c22, "smsw %ax") \
++    I(c23, "smswq %rax")
+ 
+ #define INSNS INSNS16 INSNS32 INSNS64
+ 
+diff --git a/tests/tests2/237_x86_code_modes.expect b/tests/tests2/237_x86_code_modes.expect
+index a3d7c73..492cabe 100644
+--- a/tests/tests2/237_x86_code_modes.expect
++++ b/tests/tests2/237_x86_code_modes.expect
+@@ -15,6 +15,8 @@ movnti %ecx,(%bx): 0f c3 0f
+ clwb (%si): 66 0f ae 34
+ pshufb %xmm1,%xmm2: 66 0f 38 00 d1
+ str %eax: 66 0f 00 c8
++lldt %eax: 0f 00 d0
++smsw %ax: 0f 01 e0
+ mov %eax,%ebx: 89 c3
+ mov %ax,%bx: 66 89 c3
+ push %eax: 50
+@@ -49,6 +51,12 @@ clflushopt (%eax): 66 0f ae 38
+ endbr64: f3 0f 1e fa
+ str %eax: 0f 00 c8
+ str %ax: 66 0f 00 c8
++smsw %ax: 66 0f 01 e0
++smsww (%eax): 0f 01 20
++sldt %ax: 66 0f 00 c0
++ltrl %ecx: 0f 00 d9
++lmsww %ax: 0f 01 f0
++arplw %ax,%bx: 63 c3
+ mov %rax,%rbx: 48 89 c3
+ mov %eax,%ebx: 89 c3
+ mov %r8d,%r15d: 45 89 c7
+@@ -67,3 +75,9 @@ lgdt (%rax): 0f 01 10
+ jecxz .: 67 e3 fd
+ movl 0x1234,%eax: 8b 04 25 34 12 00 00
+ cqto: 48 99
++ltr %eax: 0f 00 d8
++str %rax: 0f 00 c8
++sldt %rax: 0f 00 c0
++verr %rax: 0f 00 e0
++smsw %ax: 66 0f 01 e0
++smswq %rax: 48 0f 01 e0
+diff --git a/tests/tests2/240_x86_asm_errors.c b/tests/tests2/240_x86_asm_errors.c
+index b8ebdf0..ee040cc 100644
+--- a/tests/tests2/240_x86_asm_errors.c
++++ b/tests/tests2/240_x86_asm_errors.c
+@@ -206,4 +206,10 @@ __asm__("invlpg %cl");
+ 
+ #elif defined test_mem_only_lea
+ __asm__("lea %al, %ecx");
++
++#elif defined test_lmsw_r32
++__asm__("lmsw %eax"); /* a word only */
++
++#elif defined test_arpl_code64
++__asm__(".code64\narpl %ax, %bx"); /* was movslq */
+ #endif
+diff --git a/tests/tests2/240_x86_asm_errors.expect b/tests/tests2/240_x86_asm_errors.expect
+index 15913eb..5e78299 100644
+--- a/tests/tests2/240_x86_asm_errors.expect
++++ b/tests/tests2/240_x86_asm_errors.expect
+@@ -108,3 +108,9 @@
+ 
+ [test_mem_only_lea]
+ 240_x86_asm_errors.c:207: error: bad operand with opcode 'lea'
++
++[test_lmsw_r32]
++240_x86_asm_errors.c:210: error: bad operand with opcode 'lmsw'
++
++[test_arpl_code64]
++240_x86_asm_errors.c:213: error: bad operand with opcode 'arpl'

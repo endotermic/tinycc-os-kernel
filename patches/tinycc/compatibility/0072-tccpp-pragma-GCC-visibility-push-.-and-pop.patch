@@ -1,0 +1,202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 15:47:08 +0200
+Subject: [PATCH] tccpp: #pragma GCC visibility push(...) and pop
+
+The pragma was ignored.  File-scope declarations now get the
+visibility of the innermost push, unless they have a visibility
+attribute, as with gcc.  The Linux kernel force-includes it for its
+position independent startup code.
+---
+ tcc.h                                     |  4 ++++
+ tccgen.c                                  |  3 +++
+ tccpp.c                                   | 29 +++++++++++++++++++++++
+ tcctok.h                                  |  1 +
+ tests/tests2/220_pragma_visibility.c      | 19 +++++++++++++++
+ tests/tests2/220_pragma_visibility.expect |  8 +++++++
+ tests/tests2/Makefile                     |  8 ++++---
+ 7 files changed, 69 insertions(+), 3 deletions(-)
+ create mode 100644 tests/tests2/220_pragma_visibility.c
+ create mode 100644 tests/tests2/220_pragma_visibility.expect
+
+diff --git a/tcc.h b/tcc.h
+index 621e535..c829f74 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -679,6 +679,7 @@ typedef struct AttributeDef {
+     char attr_mode; /* __attribute__((__mode__(...))) */
+     char new_section; /* section is new */
+     char auto_type; /* __auto_type */
++    char vis_set; /* visibility attribute given */
+ } AttributeDef;
+ 
+ /* inline functions */
+@@ -884,6 +885,9 @@ struct TCCState {
+     /* #pragma pack stack */
+     int pack_stack[PACK_STACK_SIZE];
+     int *pack_stack_ptr;
++    /* #pragma GCC visibility push/pop */
++    unsigned char vis_stack[PACK_STACK_SIZE];
++    int vis_level;
+     char **pragma_libs;
+     int nb_pragma_libs;
+ 
+diff --git a/tccgen.c b/tccgen.c
+index 3039abe..69600b8 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -4154,6 +4154,7 @@ redo:
+ 	        ad->a.visibility = STV_PROTECTED;
+ 	    else
+                 expect("visibility(\"default|hidden|internal|protected\")");
++            ad->vis_set = 1;
+             skip(')');
+             break;
+         case TOK_ALIGNED1:
+@@ -9261,6 +9262,8 @@ static int decl(int l)
+             parse_attribute(&ad); /* int a, __attribute__((x)) b; */
+             type_decl(&type, &ad, &v, l == VT_CMP ? TYPE_DIRECT | TYPE_PARAM : TYPE_DIRECT);
+             /*ptype("decl", &type, v);*/
++            if (l == VT_CONST && !ad.vis_set && tcc_state->vis_level)
++                ad.a.visibility = tcc_state->vis_stack[tcc_state->vis_level - 1];
+             /* "typedef union {...} name __attribute__((transparent_union))" */
+             if (ad.a.transparent && IS_UNION(type.t))
+                 type.ref->a.transparent = 1;
+diff --git a/tccpp.c b/tccpp.c
+index c7f1b73..0f0af4c 100644
+--- a/tccpp.c
++++ b/tccpp.c
+@@ -1741,6 +1741,34 @@ static int pragma_parse(TCCState *s1)
+         if (tok != ')')
+             goto pragma_err;
+ 
++    } else if (tok == TOK_GCC && (next(), tok == TOK_VISIBILITY1)) {
++        /* #pragma GCC visibility push(hidden) ... pop */
++        static const char * const vis[] = { /* STV_* */
++            "default", "internal", "hidden", "protected"
++        };
++        int v;
++        next();
++        if (tok == TOK_ASM_pop) {
++            if (s1->vis_level == 0)
++                tcc_error("#pragma GCC visibility pop without push");
++            s1->vis_level--;
++        } else if (tok == TOK_ASM_push) {
++            next();
++            skip('(');
++            for (v = 0; v < 4; v++)
++                if (!strcmp(get_tok_str(tok, NULL), vis[v]))
++                    break;
++            if (v == 4)
++                goto pragma_err;
++            next();
++            if (tok != ')')
++                goto pragma_err;
++            if (s1->vis_level == PACK_STACK_SIZE)
++                tcc_error("out of visibility stack");
++            s1->vis_stack[s1->vis_level++] = v;
++        } else
++            goto pragma_err;
++
+     } else if (tok == TOK_comment) {
+         char *p; int t;
+         next();
+@@ -3799,6 +3827,7 @@ ST_FUNC void preprocess_start(TCCState *s1, int filetype)
+     pp_debug_tok = pp_debug_symv = 0;
+     s1->pack_stack[0] = 0;
+     s1->pack_stack_ptr = s1->pack_stack;
++    s1->vis_level = 0;
+ 
+     /* '$' is special with asm */
+     set_idnum('$', !is_asm && s1->dollars_in_identifiers ? IS_ID : 0);
+diff --git a/tcctok.h b/tcctok.h
+index e6b16ea..af9d6b3 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -231,6 +231,7 @@
+ 
+ /* pragma */
+      DEF(TOK_pack, "pack")
++     DEF(TOK_GCC, "GCC")
+ #if !defined(TCC_TARGET_I386) && !defined(TCC_TARGET_X86_64) && \
+     !defined(TCC_TARGET_ARM) && !defined(TCC_TARGET_ARM64) && \
+     !defined(TCC_TARGET_RISCV64)
+diff --git a/tests/tests2/220_pragma_visibility.c b/tests/tests2/220_pragma_visibility.c
+new file mode 100644
+index 0000000..7a57d30
+--- /dev/null
++++ b/tests/tests2/220_pragma_visibility.c
+@@ -0,0 +1,19 @@
++/* the visibility of the file-scope declarations, as with gcc: read from
++   the relocations by the reader of 219_hidden_direct.c */
++#pragma GCC visibility push(hidden)
++extern int a;
++int b = 1;
++extern int c __attribute__((visibility("default")));
++#pragma GCC visibility push(default)
++extern int d;
++#pragma GCC visibility pop
++extern int e;
++int f(void);
++#pragma GCC visibility pop
++extern int g;
++
++int use(void)
++{
++    extern int h;
++    return a + b + c + d + e + f() + g + h;
++}
+diff --git a/tests/tests2/220_pragma_visibility.expect b/tests/tests2/220_pragma_visibility.expect
+new file mode 100644
+index 0000000..4c6d224
+--- /dev/null
++++ b/tests/tests2/220_pragma_visibility.expect
+@@ -0,0 +1,8 @@
++a hidden direct
++b hidden direct
++c default got
++d default got
++e hidden direct
++f hidden other
++g default got
++h default got
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index c6f2c4b..bdf2dab 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -22,7 +22,7 @@ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 169_asm_const_operand.test # x86_64 asm
+  SKIP += 180_asm_imm_addend.test # x86_64 asm
+  SKIP += 176_x86_64_reloc8.test # x86_64 ELF objects
+- SKIP += 219_hidden_direct.test # x86_64 ELF objects
++ SKIP += 219_hidden_direct.test 220_pragma_visibility.test # x86_64 ELF objects
+ endif
+ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 85_asm-outside-function.test # x86 asm
+@@ -72,7 +72,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 212_builtin_trap.test # fork
+- SKIP += 219_hidden_direct.test
++ SKIP += 219_hidden_direct.test 220_pragma_visibility.test
+  SKIP += 215_section_align.test # ELF sections
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+@@ -87,7 +87,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 215_section_align.test # ELF sections
+- SKIP += 219_hidden_direct.test
++ SKIP += 219_hidden_direct.test 220_pragma_visibility.test
+ endif
+ ifeq ($(CONFIG_pie),yes)
+  SKIP += 148_linker_symbols.test # PIE executables do not use copy relocations
+@@ -208,6 +208,8 @@ GEN-ALWAYS =
+ # the relocations of the object tcc writes
+ 219_hidden_direct.test: T1 = \
+     $(TCC) -c $1 -o $*.o && $(TCC) -DREADER -run $1 $*.o
++220_pragma_visibility.test: T1 = \
++    $(TCC) -c $1 -o $*.o && $(TCC) -DREADER -run $(SRC)/219_hidden_direct.c $*.o
+ 
+ # constructor/destructor
+ 108_constructor.test: NORUN = true

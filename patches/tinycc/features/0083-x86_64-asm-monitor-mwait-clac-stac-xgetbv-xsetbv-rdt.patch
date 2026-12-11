@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 17:08:05 +0200
+Subject: [PATCH] x86_64-asm: monitor, mwait, clac, stac, xgetbv, xsetbv,
+ rdtscp, monitorx, mwaitx
+
+The rest of the 0F 01 group that the Linux kernel uses.
+---
+ tests/tests2/159_x86_64_asm.c      | 11 ++++++++++-
+ tests/tests2/159_x86_64_asm.expect |  9 +++++++++
+ x86_64-asm.h                       |  9 +++++++++
+ 3 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index a77de18..a36a582 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -32,7 +32,16 @@
+     I(dseg4, "mov %ds:(%rbp),%rbx") \
+     I(shift1, "shl $1,%rax") \
+     I(shift2, "sar $1,%r9d") \
+-    I(vmmcall, "vmmcall")
++    I(vmmcall, "vmmcall") \
++    I(monitor, "monitor") \
++    I(mwait, "mwait") \
++    I(clac, "clac") \
++    I(stac, "stac") \
++    I(xgetbv, "xgetbv") \
++    I(xsetbv, "xsetbv") \
++    I(rdtscp, "rdtscp") \
++    I(monitorx, "monitorx") \
++    I(mwaitx, "mwaitx")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index f1a83cb..14205a3 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -22,3 +22,12 @@ mov %ds:(%rbp),%rbx: 3e 48 8b 5d 00
+ shl $1,%rax: 48 d1 e0
+ sar $1,%r9d: 41 d1 f9
+ vmmcall: 0f 01 d9
++monitor: 0f 01 c8
++mwait: 0f 01 c9
++clac: 0f 01 ca
++stac: 0f 01 cb
++xgetbv: 0f 01 d0
++xsetbv: 0f 01 d1
++rdtscp: 0f 01 f9
++monitorx: 0f 01 fa
++mwaitx: 0f 01 fb
+diff --git a/x86_64-asm.h b/x86_64-asm.h
+index 432e08f..bda1da2 100644
+--- a/x86_64-asm.h
++++ b/x86_64-asm.h
+@@ -45,7 +45,16 @@
+     DEF_ASM_OP0L(vmresume, 0xc3, 0, OPC_0F01)
+     DEF_ASM_OP0L(vmxoff, 0xc4, 0, OPC_0F01)
+     DEF_ASM_OP0L(vmmcall, 0xd9, 0, OPC_0F01)
++    DEF_ASM_OP0L(monitor, 0xc8, 0, OPC_0F01)
++    DEF_ASM_OP0L(mwait, 0xc9, 0, OPC_0F01)
++    DEF_ASM_OP0L(clac, 0xca, 0, OPC_0F01)
++    DEF_ASM_OP0L(stac, 0xcb, 0, OPC_0F01)
++    DEF_ASM_OP0L(xgetbv, 0xd0, 0, OPC_0F01)
++    DEF_ASM_OP0L(xsetbv, 0xd1, 0, OPC_0F01)
+     DEF_ASM_OP0L(swapgs, 0xf8, 0, OPC_0F01)
++    DEF_ASM_OP0L(rdtscp, 0xf9, 0, OPC_0F01)
++    DEF_ASM_OP0L(monitorx, 0xfa, 0, OPC_0F01)
++    DEF_ASM_OP0L(mwaitx, 0xfb, 0, OPC_0F01)
+ 
+      /* strings */
+ ALT(DEF_ASM_OP0L(cmpsb, 0xa6, 0, OPC_BWLX))

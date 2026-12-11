@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 16:10:27 +0200
+Subject: [PATCH] x86_64-gen: R_X86_64_REX_GOTPCRELX for the GOT loads
+
+tcc loads a GOT entry only with "mov sym@GOTPCREL(%rip),%reg" with a
+REX prefix, so the relocation can say so, as gcc's does.  GNU ld then
+turns the load into "lea sym(%rip),%reg" (or "mov $sym,%reg" in a
+non-PIE link) and needs no GOT entry; the Linux kernel's link asserts
+that it has no GOT.  tcc's own linker already takes the X variants.
+Not for Mach-O, whose output code looks for R_X86_64_GOTPCREL.
+
+The relocation reader of 219_hidden_direct tells it apart now.
+---
+ tests/tests2/219_hidden_direct.c          | 3 ++-
+ tests/tests2/219_hidden_direct.expect     | 4 ++--
+ tests/tests2/220_pragma_visibility.expect | 8 ++++----
+ x86_64-gen.c                              | 6 ++++++
+ 4 files changed, 14 insertions(+), 7 deletions(-)
+
+diff --git a/tests/tests2/219_hidden_direct.c b/tests/tests2/219_hidden_direct.c
+index 7144b7c..415e4df 100644
+--- a/tests/tests2/219_hidden_direct.c
++++ b/tests/tests2/219_hidden_direct.c
+@@ -34,7 +34,8 @@ int main(int argc, char **argv)
+                    : ELF64_ST_VISIBILITY(s->st_other) == STV_INTERNAL ? "internal"
+                    : ELF64_ST_VISIBILITY(s->st_other) == STV_PROTECTED ? "protected"
+                    : "default",
+-                   t == R_X86_64_PC32 ? "direct" : t == R_X86_64_GOTPCREL ? "got" : "other");
++                   t == R_X86_64_PC32 ? "direct" : t == R_X86_64_GOTPCREL ? "got"
++                   : t == R_X86_64_REX_GOTPCRELX ? "gotx" : "other");
+         }
+     }
+     return 0;
+diff --git a/tests/tests2/219_hidden_direct.expect b/tests/tests2/219_hidden_direct.expect
+index 956e142..fda1621 100644
+--- a/tests/tests2/219_hidden_direct.expect
++++ b/tests/tests2/219_hidden_direct.expect
+@@ -1,6 +1,6 @@
+-def default got
++def default gotx
+ hid hidden direct
+ in internal direct
+-pro protected got
++pro protected gotx
+ hid hidden direct
+ hid hidden direct
+diff --git a/tests/tests2/220_pragma_visibility.expect b/tests/tests2/220_pragma_visibility.expect
+index 4c6d224..e142b62 100644
+--- a/tests/tests2/220_pragma_visibility.expect
++++ b/tests/tests2/220_pragma_visibility.expect
+@@ -1,8 +1,8 @@
+ a hidden direct
+ b hidden direct
+-c default got
+-d default got
++c default gotx
++d default gotx
+ e hidden direct
+ f hidden other
+-g default got
+-h default got
++g default gotx
++h default gotx
+diff --git a/x86_64-gen.c b/x86_64-gen.c
+index 1a393c1..63354e7 100644
+--- a/x86_64-gen.c
++++ b/x86_64-gen.c
+@@ -297,7 +297,13 @@ static void gen_gotpcrel(int r, Sym *sym, int c)
+         cur_text_section->data[ind-1]
+         );
+ #endif
++#ifdef TCC_TARGET_MACHO
+     greloca(cur_text_section, sym, ind, R_X86_64_GOTPCREL, -4);
++#else
++    /* always "mov sym@GOTPCREL(%rip),%reg" with a REX prefix: GNU ld may
++       then turn it into "lea sym(%rip),%reg" and drop the GOT entry */
++    greloca(cur_text_section, sym, ind, R_X86_64_REX_GOTPCRELX, -4);
++#endif
+     gen_le32(0);
+     if (c) {
+         /* we use add c, %xxx for displacement */

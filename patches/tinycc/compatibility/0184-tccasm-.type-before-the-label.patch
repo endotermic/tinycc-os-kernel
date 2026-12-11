@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 18:10:43 +0200
+Subject: [PATCH] tccasm: .type before the label
+
+".type name, @object" before "name:", as gcc writes it, was lost when
+the symbol had no ELF symbol yet: only a function type was kept, in
+the C type.  The ELF symbol is made then, as a label would.
+---
+ tccasm.c                            | 8 ++++++--
+ tests/tests2/262_asm_symbols.c      | 4 +++-
+ tests/tests2/262_asm_symbols.expect | 2 ++
+ 3 files changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/tccasm.c b/tccasm.c
+index 1cd84d4..bcd483d 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -1885,8 +1885,12 @@ static void asm_parse_directive(TCCState *s1, int global)
+                     sym->type.t |= VT_ASM_FUNC;
+                 st_type = STT_FUNC;
+             set_st_type:
+-                if (sym->c) {
+-                    ElfSym *esym = elfsym(sym);
++                {
++                    /* also before the label */
++                    ElfSym *esym;
++                    if (!sym->c)
++                        put_extern_sym2(sym, SHN_UNDEF, 0, 0, 1);
++                    esym = elfsym(sym);
+                     esym->st_info = ELFW(ST_INFO)(ELFW(ST_BIND)(esym->st_info), st_type);
+                 }
+             } else if (!strcmp(newtype, "object") || !strcmp(newtype, "STT_OBJECT")) {
+diff --git a/tests/tests2/262_asm_symbols.c b/tests/tests2/262_asm_symbols.c
+index 406e90e..82d45c1 100644
+--- a/tests/tests2/262_asm_symbols.c
++++ b/tests/tests2/262_asm_symbols.c
+@@ -62,7 +62,9 @@ __asm__(".comm s_c1, 1\n.comm s_c3, 3\n.comm s_c24, 24\n.comm s_c100, 100\n"
+         ".local s_cl\n.comm s_cl, 6, 4\n.lcomm s_l1, 5\n.lcomm s_l2, 2\n"
+         ".data\n.globl s_g\n.local s_g\ns_g: .byte 1\n"
+         "s_t1: s_t2: s_t3: s_t4: .byte 1\n.type s_t1 STT_FUNC\n.type s_t2,STT_OBJECT\n"
+-        ".type s_t3 @object\n.type s_t4 STT_FUNC\n.type s_t4, STT_NOTYPE\n.text");
++        ".type s_t3 @object\n.type s_t4 STT_FUNC\n.type s_t4, STT_NOTYPE\n"
++        ".type s_o1, @object\n.size s_o1, 2\ns_o1: .byte 1, 2\n"
++        ".globl s_o2\n.type s_o2, %object\ns_o2: .long 0\n.text");
+ 
+ int main(void)
+ {
+diff --git a/tests/tests2/262_asm_symbols.expect b/tests/tests2/262_asm_symbols.expect
+index 67293a5..5bdf81b 100644
+--- a/tests/tests2/262_asm_symbols.expect
++++ b/tests/tests2/262_asm_symbols.expect
+@@ -6,8 +6,10 @@ s_t1 func local size 0 in .data at 1
+ s_t2 object local size 0 in .data at 1
+ s_t3 object local size 0 in .data at 1
+ s_t4 notype local size 0 in .data at 1
++s_o1 object local size 2 in .data at 2
+ s_c1 object global size 1 common align 1
+ s_c3 object global size 3 common align 4
+ s_c24 object global size 24 common align 16
+ s_c100 object global size 100 common align 16
+ s_ca object global size 10 common align 32
++s_o2 object global size 0 in .data at 4

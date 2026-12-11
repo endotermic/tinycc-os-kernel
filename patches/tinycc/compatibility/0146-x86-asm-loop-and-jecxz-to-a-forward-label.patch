@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 13:41:20 +0200
+Subject: [PATCH] x86-asm: loop and jecxz to a forward label
+
+They have no long form: "invalid displacement".  A label not yet
+defined or in another section gets an 8-bit pc-relative relocation.
+---
+ i386-asm.c                               | 21 +++++++++++++++--
+ tests/tests2/241_asm_rel8_forward.c      | 29 ++++++++++++++++++++++++
+ tests/tests2/241_asm_rel8_forward.expect |  1 +
+ tests/tests2/Makefile                    |  2 +-
+ 4 files changed, 50 insertions(+), 3 deletions(-)
+ create mode 100644 tests/tests2/241_asm_rel8_forward.c
+ create mode 100644 tests/tests2/241_asm_rel8_forward.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 15a585d..167ed78 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -619,6 +619,19 @@ static void gen_rel16(Sym *sym, int pcrel, int v)
+     gen_le16(v);
+ }
+ 
++/* the rel8 of a loop or jecxz to a label not yet defined or in another
++   section */
++static void gen_rel8(Sym *sym, int v)
++{
++#ifdef TCC_TARGET_X86_64
++    greloca(cur_text_section, sym, ind, R_X86_64_PC8, v - 1);
++    v = 1;
++#else
++    greloc(cur_text_section, sym, ind, R_386_PC8);
++#endif
++    g(v - 1);
++}
++
+ /* a 16-bit value of 16-bit code: an address or a displacement */
+ static void gen_expr16(ExprValue *pe)
+ {
+@@ -892,7 +905,7 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+     int op_type[MAX_OPERANDS]; /* decoded op type */
+     int alltypes;   /* OR of all operand types */
+     int autosize;
+-    int opsize, p66;
++    int opsize, p66, rel8 = 0;
+     int rex64;
+     /* the VEX form: the v mnemonic, the index, register and width of the
+        vvvv operand, the ymm and the zmm operands (zmm ones are ymm too),
+@@ -1588,6 +1601,8 @@ again:
+ 	        v = 0xe9;
+ 	    else if (v == 0x70) /* jcc */
+ 	        v += 0x0f10;
++	    else if (!esym || esym->st_shndx != cur_text_section->sh_num)
++	        rel8 = 1; /* loop or jecxz: no long form */
+ 	    else
+ 	        tcc_error("invalid displacement");
+         }
+@@ -1685,7 +1700,9 @@ again:
+ #endif
+ 	    } else if (pa->op_type[i] == OPT_DISP || pa->op_type[i] == OPT_DISP8) {
+                 /* rel16 in 16-bit code, unless calll or jmpl */
+-                if (CODE16 ? opsize != 2 : opsize == 1 && !CODE64)
++                if (rel8)
++                    gen_rel8(ops[i].e.sym, ops[i].e.v);
++                else if (CODE16 ? opsize != 2 : opsize == 1 && !CODE64)
+                     gen_disp16(&ops[i].e);
+                 else
+                     gen_disp32(&ops[i].e);
+diff --git a/tests/tests2/241_asm_rel8_forward.c b/tests/tests2/241_asm_rel8_forward.c
+new file mode 100644
+index 0000000..97999a3
+--- /dev/null
++++ b/tests/tests2/241_asm_rel8_forward.c
+@@ -0,0 +1,29 @@
++/* loop and jecxz have only a rel8 form: a forward label is a
++   relocation */
++#include <stdio.h>
++
++void pad(void)
++{
++    __asm__(".fill 300,1,0x90");
++}
++
++int jecxz(int n)
++{
++    int r = 1;
++    __asm__("jecxz 1f\n\tmovl $2,%0\n1:" : "+r"(r) : "c"(n));
++    return r;
++}
++
++int loop(int n)
++{
++    int r = 0;
++    __asm__("1: incl %0\n\tloop 2f\n\tjmp 3f\n2: jmp 1b\n3:"
++            : "+r"(r), "+c"(n));
++    return r;
++}
++
++int main(void)
++{
++    printf("%d %d %d %d\n", jecxz(0), jecxz(5), loop(1), loop(4));
++    return 0;
++}
+diff --git a/tests/tests2/241_asm_rel8_forward.expect b/tests/tests2/241_asm_rel8_forward.expect
+new file mode 100644
+index 0000000..e8d7cd8
+--- /dev/null
++++ b/tests/tests2/241_asm_rel8_forward.expect
+@@ -0,0 +1 @@
++1 2 1 4
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 544ca3f..865863c 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -38,7 +38,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
+- SKIP += 234_asm_word_sym.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test # x86 asm
++ SKIP += 234_asm_word_sym.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test # x86 asm
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf
+  SKIP += 225_asm_flag_output.test # x86 asm

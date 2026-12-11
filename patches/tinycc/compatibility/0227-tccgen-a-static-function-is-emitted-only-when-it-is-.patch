@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 09:54:09 +0200
+Subject: [PATCH] tccgen: a static function is emitted only when it is used
+
+    static int unused(int x) { return undefined_fn(x); }
+
+made the link fail although nothing calls unused().  gcc -O2 drops a
+static function nothing refers to, and code relies on that: helpers
+called only from code that is not compiled in a configuration.
+
+Static functions are now saved like static inline ones and emitted at
+the end of the unit when referenced, unless an attribute needs them
+(used, constructor, destructor).  The target of an alias counts as
+referenced.  __attribute__((used)) was ignored; it is a FuncAttr bit
+now.
+---
+ tcc.h                                 |  4 +++-
+ tccgen.c                              | 25 ++++++++++++++++----
+ tests/tests2/290_static_unused.c      | 33 +++++++++++++++++++++++++++
+ tests/tests2/290_static_unused.expect |  3 +++
+ tests/tests2/Makefile                 |  4 ++--
+ 5 files changed, 61 insertions(+), 8 deletions(-)
+ create mode 100644 tests/tests2/290_static_unused.c
+ create mode 100644 tests/tests2/290_static_unused.expect
+
+diff --git a/tcc.h b/tcc.h
+index fd965c9..a3d08e5 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -529,7 +529,8 @@ struct FuncAttr {
+     func_stdcall : 1, /* regparm(n) with stdcall: the callee pops */
+     func_noregparm : 1, /* regparm(0): not -mregparm either */
+     func_cdecl  : 1, /* cdecl: not -mrtd either */
+-    xxxx        : 12;
++    func_used   : 1, /* attribute((used)) */
++    xxxx        : 11;
+ };
+ 
+ /* symbol management */
+@@ -697,6 +698,7 @@ typedef struct InlineFunc {
+     TokenString *func_str;
+     Sym *sym;
+     struct Section *sec;
++    char is_static; /* not inline: emitted only if used */
+     char filename[1];
+ } InlineFunc;
+ 
+diff --git a/tccgen.c b/tccgen.c
+index 8f356d6..75a9f90 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -489,6 +489,12 @@ ST_FUNC int tccgen_compile(TCCState *s1)
+     parse_flags = PARSE_FLAG_PREPROCESS | PARSE_FLAG_TOK_NUM | PARSE_FLAG_TOK_STR;
+     next();
+     decl(VT_CONST);
++    /* the target of an alias is used */
++    for (n = 0; n < nb_pending_aliases; n++) {
++        Sym *s = sym_find(pending_aliases[n]->target);
++        if (s && !s->c)
++            put_extern_sym(s, NULL, 0, 0);
++    }
+     gen_inline_functions(s1);
+     for (n = 0; n < nb_pending_aliases; n++)
+         put_alias(pending_aliases[n]->v, pending_aliases[n]->target, 1);
+@@ -1315,6 +1321,8 @@ static void merge_funcattr(struct FuncAttr *fa, struct FuncAttr *fa1)
+       fa->func_noregparm = 1;
+     if (fa1->func_cdecl)
+       fa->func_cdecl = 1;
++    if (fa1->func_used)
++      fa->func_used = 1;
+ }
+ 
+ /* Merge attributes.  */
+@@ -4540,10 +4548,10 @@ redo:
+             break;
+         case TOK_USED1:
+         case TOK_USED2:
++            ad->f.func_used = 1;
++            break;
+         case TOK_UNUSED1:
+         case TOK_UNUSED2:
+-            /* currently, no need to handle it because tcc does not
+-               track used/unused objects */
+             break;
+         case TOK_CONST1:
+         case TOK_CONST2:
+@@ -9734,7 +9742,7 @@ static void gen_inline_functions(TCCState *s)
+         for (i = 0; i < s->nb_inline_fns; ++i) {
+             fn = s->inline_fns[i];
+             sym = fn->sym;
+-            if (sym && (sym->c || !(sym->type.t & VT_INLINE))) {
++            if (sym && (sym->c || (!fn->is_static && !(sym->type.t & VT_INLINE)))) {
+                 /* the function was used or forced (and then not internal):
+                    generate its code and convert it to a normal function */
+                 fn->sym = NULL;
+@@ -9813,6 +9821,7 @@ static int decl(int l)
+     CType type, btype;
+     Sym *sym, *sa;
+     Section *sec;
++    struct FuncAttr *f;
+     AttributeDef ad, adbase;
+ 
+     while (1) {
+@@ -9951,13 +9960,19 @@ static int decl(int l)
+ 
+                 /* static inline functions are just recorded as a kind
+                    of macro. Their code will be emitted at the end of
+-                   the compilation unit only if they are used */
+-                if (sym->type.t & VT_INLINE) {
++                   the compilation unit only if they are used.  So are
++                   other static functions, unless an attribute needs
++                   them. */
++                f = &sym->type.ref->f;
++                if ((sym->type.t & VT_INLINE)
++                    || ((sym->type.t & VT_STATIC)
++                        && !f->func_used && !f->func_ctor && !f->func_dtor)) {
+                     struct InlineFunc *fn;
+                     fn = tcc_malloc(sizeof *fn + strlen(file->filename));
+                     strcpy(fn->filename, file->filename);
+                     fn->sym = sym;
+                     fn->sec = sec;
++                    fn->is_static = !(sym->type.t & VT_INLINE);
+                     dynarray_add(&tcc_state->inline_fns,
+ 				 &tcc_state->nb_inline_fns, fn);
+                     skip_or_save_block(&fn->func_str);
+diff --git a/tests/tests2/290_static_unused.c b/tests/tests2/290_static_unused.c
+new file mode 100644
+index 0000000..5088b4f
+--- /dev/null
++++ b/tests/tests2/290_static_unused.c
+@@ -0,0 +1,33 @@
++/* a static function nothing refers to is not emitted, so what it names
++   need not exist */
++#include <stdio.h>
++
++extern int undefined_fn(int);
++
++static int unused(int x) { return undefined_fn(x); }
++static void unused2(void) { unused(1); }
++
++static int via_table(int x) { return x + 1; }
++static int (*const table[])(int) = { via_table };
++
++static int later(int x);
++int call_later(int x) { return later(x); }
++static int later(int x) { return x * 2; }
++
++static void __attribute__((constructor)) init(void) { printf("constructor\n"); }
++
++static int impl(void) { return 5; }
++int pub(void) __attribute__((alias("impl")));
++int pub2(void) __attribute__((alias("impl2")));
++static int impl2(void) { return 6; }
++
++/* kept by the attribute: its section is not empty */
++extern char __start_t290[], __stop_t290[];
++static __attribute__((used, section("t290"))) void kept(void) {}
++
++int main(void)
++{
++    printf("%d %d %d %d\n", table[0](1), call_later(4), pub(), pub2());
++    printf("%d\n", __stop_t290 > __start_t290);
++    return 0;
++}
+diff --git a/tests/tests2/290_static_unused.expect b/tests/tests2/290_static_unused.expect
+new file mode 100644
+index 0000000..95b470d
+--- /dev/null
++++ b/tests/tests2/290_static_unused.expect
+@@ -0,0 +1,3 @@
++constructor
++2 8 5 6
++1
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 04aaff1..49d43f6 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -90,7 +90,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 212_builtin_trap.test # fork
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+- SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test 289_inline_section.test
++ SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test 289_inline_section.test 290_static_unused.test
+  SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 278_x86_64_quad_pcrel.test 279_asm_set_alias.test 281_i386_asm_quad.test # ELF sections
+  SKIP += 257_int128.test # no __int128
+ endif
+@@ -106,7 +106,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
+  SKIP += 266_x86_64_reloc32.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+- SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test 289_inline_section.test
++ SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test 289_inline_section.test 290_static_unused.test
+  SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 278_x86_64_quad_pcrel.test 279_asm_set_alias.test 281_i386_asm_quad.test # ELF sections
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+ endif

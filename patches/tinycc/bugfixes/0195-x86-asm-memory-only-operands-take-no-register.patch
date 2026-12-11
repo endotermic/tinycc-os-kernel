@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 18:46:19 +0200
+Subject: [PATCH] x86 asm: memory-only operands take no register
+
+A memory-only operand (OPT_EA alone: fldcw, invlpg, lgdt, clflush,
+lea, xsave, fistp, ...) took an 8-bit register, as OPT_REG8 is 0, and
+gave another instruction:
+
+    fldcw %al      d9 e8 (fld1)
+    invlpg %sil    40 0f 01 fe
+
+GNU as refuses them ("operand type mismatch").  OPT_EA alone is now a
+memory operand only; the byte register or memory operands of movsb*,
+movzb* and setcc, which were written OPT_REG8 | OPT_EA, are
+OPT_REGB | OPT_EA.
+---
+ i386-asm.c                             |  8 ++++++++
+ i386-asm.h                             | 12 ++++++------
+ tests/tests2/240_x86_asm_errors.c      |  9 +++++++++
+ tests/tests2/240_x86_asm_errors.expect |  9 +++++++++
+ 4 files changed, 32 insertions(+), 6 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 8db1d98..37f5edd 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -130,6 +130,8 @@ enum {
+     OPT_DISP,   /* Like OPT_ADDR, but emitted as displacement (for jumps) */
+     OPT_DISP8,  /* Like OPT_ADDR, but only 8bit (short jumps) */
+     OPT_VEC,    /* SSE | YMM */
++    OPT_REGB,   /* REG8, with OPT_EA: OPT_REG8 | OPT_EA would be OPT_EA,
++                   which is a memory operand only */
+     /* can be ored with any OPT_xxx */
+     OPT_EA = 0x80
+ };
+@@ -1253,6 +1255,12 @@ again:
+             op1 = pa->op_type[i];
+             op2 = op1 & ~OPT_EA;
+             switch(op2) {
++            case OPT_REG8:
++                v = op1 & OPT_EA ? 0 : OP_REG8;
++                break;
++            case OPT_REGB:
++                v = OP_REG8;
++                break;
+             case OPT_IM:
+                 v = OP_IM8 | OP_IM16 | OP_IM32;
+                 break;
+diff --git a/i386-asm.h b/i386-asm.h
+index 7cd80e5..be9399d 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -177,13 +177,13 @@ ALT(DEF_ASM_OP2(movw, 0x0f21, 0, OPC_MODRM | OPC_WLX, OPT_DB, OPT_REG64))
+ ALT(DEF_ASM_OP2(movw, 0x0f22, 0, OPC_MODRM | OPC_WLX, OPT_REG64, OPT_CR))
+ ALT(DEF_ASM_OP2(movw, 0x0f23, 0, OPC_MODRM | OPC_WLX, OPT_REG64, OPT_DB))
+ 
+-ALT(DEF_ASM_OP2(movsbw, 0x660fbe, 0, OPC_MODRM, OPT_REG8 | OPT_EA, OPT_REG16))
+-ALT(DEF_ASM_OP2(movsbl, 0x0fbe, 0, OPC_MODRM, OPT_REG8 | OPT_EA, OPT_REG32))
+-ALT(DEF_ASM_OP2(movsbq, 0x0fbe, 0, OPC_MODRM | OPC_ONLY64, OPT_REG8 | OPT_EA, OPT_REGW))
++ALT(DEF_ASM_OP2(movsbw, 0x660fbe, 0, OPC_MODRM, OPT_REGB | OPT_EA, OPT_REG16))
++ALT(DEF_ASM_OP2(movsbl, 0x0fbe, 0, OPC_MODRM, OPT_REGB | OPT_EA, OPT_REG32))
++ALT(DEF_ASM_OP2(movsbq, 0x0fbe, 0, OPC_MODRM | OPC_ONLY64, OPT_REGB | OPT_EA, OPT_REGW))
+ ALT(DEF_ASM_OP2(movswl, 0x0fbf, 0, OPC_MODRM, OPT_REG16 | OPT_EA, OPT_REG32))
+ ALT(DEF_ASM_OP2(movswq, 0x0fbf, 0, OPC_MODRM | OPC_ONLY64, OPT_REG16 | OPT_EA, OPT_REG))
+ ALT(DEF_ASM_OP2(movslq, 0x63, 0, OPC_MODRM | OPC_ONLY64, OPT_REG32 | OPT_EA, OPT_REG))
+-ALT(DEF_ASM_OP2(movzbw, 0x0fb6, 0, OPC_MODRM | OPC_WLX, OPT_REG8 | OPT_EA, OPT_REGW))
++ALT(DEF_ASM_OP2(movzbw, 0x0fb6, 0, OPC_MODRM | OPC_WLX, OPT_REGB | OPT_EA, OPT_REGW))
+ ALT(DEF_ASM_OP2(movzwl, 0x0fb7, 0, OPC_MODRM, OPT_REG16 | OPT_EA, OPT_REG32))
+ ALT(DEF_ASM_OP2(movzwq, 0x0fb7, 0, OPC_MODRM | OPC_ONLY64, OPT_REG16 | OPT_EA, OPT_REG))
+ 
+@@ -305,8 +305,8 @@ ALT(DEF_ASM_OP1(ljmpw, 0x66ff, 5, OPC_MODRM | OPC_ONLY64, OPT_EA))
+ ALT(DEF_ASM_OP1(ljmpl, 0xff, 5, OPC_MODRM | OPC_ONLY64, OPT_EA))
+ 
+ ALT(DEF_ASM_OP1(int, 0xcd, 0, 0, OPT_IM8))
+-ALT(DEF_ASM_OP1(seto, 0x0f90, 0, OPC_MODRM | OPC_TEST, OPT_REG8 | OPT_EA))
+-ALT(DEF_ASM_OP1(setob, 0x0f90, 0, OPC_MODRM | OPC_TEST, OPT_REG8 | OPT_EA))
++ALT(DEF_ASM_OP1(seto, 0x0f90, 0, OPC_MODRM | OPC_TEST, OPT_REGB | OPT_EA))
++ALT(DEF_ASM_OP1(setob, 0x0f90, 0, OPC_MODRM | OPC_TEST, OPT_REGB | OPT_EA))
+     DEF_ASM_OP2(enter, 0xc8, 0, 0, OPT_IM16, OPT_IM8)
+     DEF_ASM_OP0(leave, 0xc9)
+     DEF_ASM_OP0(ret, 0xc3)
+diff --git a/tests/tests2/240_x86_asm_errors.c b/tests/tests2/240_x86_asm_errors.c
+index f6769cf..b8ebdf0 100644
+--- a/tests/tests2/240_x86_asm_errors.c
++++ b/tests/tests2/240_x86_asm_errors.c
+@@ -197,4 +197,13 @@ __asm__(".byte %eax");
+ 
+ #elif defined test_reg_cmp_lt
+ __asm__(".if %eax < %ebx\n.endif");
++
++#elif defined test_mem_only_fldcw
++__asm__("fldcw %al"); /* was fld1 */
++
++#elif defined test_mem_only_invlpg
++__asm__("invlpg %cl");
++
++#elif defined test_mem_only_lea
++__asm__("lea %al, %ecx");
+ #endif
+diff --git a/tests/tests2/240_x86_asm_errors.expect b/tests/tests2/240_x86_asm_errors.expect
+index 26399a8..15913eb 100644
+--- a/tests/tests2/240_x86_asm_errors.expect
++++ b/tests/tests2/240_x86_asm_errors.expect
+@@ -99,3 +99,12 @@
+ 
+ [test_reg_cmp_lt]
+ 240_x86_asm_errors.c:198: error: invalid operation with register
++
++[test_mem_only_fldcw]
++240_x86_asm_errors.c:201: error: bad operand with opcode 'fldcw'
++
++[test_mem_only_invlpg]
++240_x86_asm_errors.c:204: error: bad operand with opcode 'invlpg'
++
++[test_mem_only_lea]
++240_x86_asm_errors.c:207: error: bad operand with opcode 'lea'

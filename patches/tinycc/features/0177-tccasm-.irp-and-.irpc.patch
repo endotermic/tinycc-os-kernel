@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 17:41:22 +0200
+Subject: [PATCH] tccasm: .irp and .irpc
+
+As GNU as: the block up to .endr is assembled for each value, or for
+each character, with "\param" replaced.  .rept now keeps its block as
+text too, so that blocks nest: .rept collected the tokens up to the
+first .endr.
+---
+ tccasm.c                                 | 81 ++++++++++++++++++------
+ tcctok.h                                 |  2 +
+ tests/tests2/258_asm_macros.c            | 11 +++-
+ tests/tests2/258_asm_macros.expect       |  4 ++
+ tests/tests2/259_asm_macro_errors.c      |  6 ++
+ tests/tests2/259_asm_macro_errors.expect | 10 ++-
+ 6 files changed, 92 insertions(+), 22 deletions(-)
+
+diff --git a/tccasm.c b/tccasm.c
+index aa060b6..c61ac15 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -790,7 +790,9 @@ static void asm_line_text(CString *cs)
+ 
+ static int asm_block_begins(int t, int end)
+ {
+-    return t == TOK_ASMDIR_macro;
++    if (end == TOK_ASMDIR_endm)
++        return t == TOK_ASMDIR_macro;
++    return t == TOK_ASMDIR_rept || t == TOK_ASMDIR_irp || t == TOK_ASMDIR_irpc;
+ }
+ 
+ /* the text of the next lines up to the directive 'end' (of this block,
+@@ -923,7 +925,7 @@ static void asm_subst(CString *out, const char *p,
+ }
+ 
+ /* assemble an expansion */
+-static void asm_expand(TCCState *s1, CString *cs, int global)
++static void asm_expand(TCCState *s1, const char *str, int len, int global)
+ {
+     const int *saved_macro_ptr = macro_ptr;
+     int saved_tok = tok, saved_if_depth = asm_macro_if_depth;
+@@ -931,8 +933,8 @@ static void asm_expand(TCCState *s1, CString *cs, int global)
+     asm_macro_if_depth = asm_if_depth;
+     if (++asm_macro_level > 100)
+         tcc_error("macros nested too deeply");
+-    tcc_open_bf(s1, ":macro:", cs->size);
+-    memcpy(file->buffer, cs->data, cs->size);
++    tcc_open_bf(s1, ":macro:", len);
++    memcpy(file->buffer, str, len);
+     macro_ptr = NULL;
+     tcc_assemble_internal(s1, 0, global);
+     tcc_close();
+@@ -1072,7 +1074,7 @@ static void asm_macro_call(TCCState *s1, AsmMacro *m, int global)
+     asm_macro_count++;
+     cstr_free(&line);
+     cstr_free(&rest);
+-    asm_expand(s1, &ex, global);
++    asm_expand(s1, ex.data, ex.size, global);
+     cstr_free(&ex);
+ }
+ 
+@@ -1321,26 +1323,67 @@ static void asm_parse_directive(TCCState *s1, int global)
+     case TOK_ASMDIR_rept:
+         {
+             int repeat;
+-            TokenString *init_str;
++            CString body;
+             next();
+             repeat = asm_int_expr(s1);
+-            init_str = tok_str_alloc();
+-            while (next(), tok != TOK_ASMDIR_endr) {
+-                if (tok == CH_EOF)
+-                    tcc_error("we at end of file, .endr not found");
+-                tok_str_add_tok(init_str);
+-            }
+-            tok_str_add(init_str, TOK_EOF);
+-            begin_macro(init_str, 1);
+-            while (repeat-- > 0) {
+-                tcc_assemble_internal(s1, (parse_flags & PARSE_FLAG_PREPROCESS),
+-				      global);
+-                macro_ptr = init_str->str;
++            cstr_new(&body);
++            asm_block_text(&body, TOK_ASMDIR_endr);
++            while (repeat-- > 0)
++                asm_expand(s1, body.data, body.size - 1, global);
++            cstr_free(&body);
++            next();
++            break;
++        }
++    case TOK_ASMDIR_irp:
++    case TOK_ASMDIR_irpc:
++        {
++            /* .irp param, value...: the block for each value;
++               .irpc param, chars: for each character */
++            char *vals[ASM_MAX_ARGS], *p, *q, ch[2];
++            const char *v;
++            CString line, body, ex;
++            int param, i;
++            tok1 = tok;
++            next();
++            if (tok < TOK_IDENT)
++                expect("parameter");
++            param = tok;
++            next();
++            cstr_new(&line);
++            asm_line_text(&line);
++            cstr_new(&body);
++            asm_block_text(&body, TOK_ASMDIR_endr);
++            p = line.data;
++            while (*p == ' ')
++                p++;
++            if (*p == ',')
++                p++;
++            if (tok1 == TOK_ASMDIR_irp) {
++                n = asm_split_args(p, vals, NULL, ASM_MAX_ARGS);
++            } else {
++                for (n = 0, q = p; *q; q++)
++                    if (*q != ' ' && *q != '"')
++                        p[n++] = *q;
++                p[n] = 0;
+             }
+-            end_macro();
++            i = 0;
++            do {
++                if (tok1 == TOK_ASMDIR_irpc)
++                    ch[0] = p[i], ch[1] = 0, v = ch;
++                else
++                    v = i < n ? vals[i] : "";
++                cstr_new(&ex);
++                asm_subst(&ex, body.data, 1, &param, &v);
++                asm_expand(s1, ex.data, ex.size, global);
++                cstr_free(&ex);
++            } while (++i < n);
++            cstr_free(&line);
++            cstr_free(&body);
+             next();
+             break;
+         }
++    case TOK_ASMDIR_endr:
++        tcc_error(".endr without .rept, .irp or .irpc");
+     case TOK_ASMDIR_if:
+     case TOK_ASMDIR_ifeq:
+     case TOK_ASMDIR_ifne:
+diff --git a/tcctok.h b/tcctok.h
+index 7a8d7c7..3616e72 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -445,6 +445,8 @@
+  DEF_ASMDIR(fill)
+  DEF_ASMDIR(rept)
+  DEF_ASMDIR(endr)
++ DEF_ASMDIR(irp)
++ DEF_ASMDIR(irpc)
+  DEF_ASMDIR(if)         /* the .if directives in a row */
+  DEF_ASMDIR(ifeq)
+  DEF_ASMDIR(ifne)
+diff --git a/tests/tests2/258_asm_macros.c b/tests/tests2/258_asm_macros.c
+index 916f580..9e94a4f 100644
+--- a/tests/tests2/258_asm_macros.c
++++ b/tests/tests2/258_asm_macros.c
+@@ -60,7 +60,16 @@
+              IFS(".ifnes \"a\",\"b\"") IFS(".ifeqs \"a,b\",\"a,b\"")) \
+     I(ifb, IFS(".ifb") IFS(".ifb  ") IFS(".ifnb x") IFS(".ifb ,") IFS(".ifnb")) \
+     I(mifb, ".macro m_opt a, b\n.ifb \\b\n.byte \\a\n.else\n.byte \\a, \\b\n.endif\n" \
+-            ".ifc \\a,1\n.byte 0x11\n.endif\n.endm\nm_opt 1\nm_opt 2, 3")
++            ".ifc \\a,1\n.byte 0x11\n.endif\n.endm\nm_opt 1\nm_opt 2, 3") \
++    I(irp, ".irp r, 1, 2, 3\n.byte \\r\n.endr\n.irp r 4 5\n.byte \\r\n.endr\n" \
++           ".irp r, 1+1, 2 3\n.byte \\r\n.endr\n.irp r\n.byte 7\\r\n.endr") \
++    I(irpc, ".irpc c, 123\n.byte \\c\n.endr\n.irpc c 4 5\n.byte 0\\c\n.endr\n" \
++            ".irpc c, \"67\"\n.byte 0\\c\n.endr") \
++    I(rept, ".rept 2\n.irp r, 1, 2\n.byte \\r\n.endr\n.endr\n" \
++            ".irp a, 1, 2\n.irp b, 3, 4\n.byte \\a\\b\n.endr\n.endr\n" \
++            ".rept 2\n.rept 2\n.byte 9\n.endr\n.byte 8\n.endr\n.rept 0\n.byte 7\n.endr") \
++    I(mrept, ".macro m_rept n, v\n.rept \\n\n.byte \\v\n.endr\n" \
++             ".irp r, \\v, \\n\n.byte \\r + 0x10\n.endr\n.endm\nm_rept 3, 5")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ ITEMS
+diff --git a/tests/tests2/258_asm_macros.expect b/tests/tests2/258_asm_macros.expect
+index 2d6154b..a559707 100644
+--- a/tests/tests2/258_asm_macros.expect
++++ b/tests/tests2/258_asm_macros.expect
+@@ -26,3 +26,7 @@ ifc: 01 01 00 01 00 00 01 00 00 01 01
+ ifeqs: 01 00 01 01
+ ifb: 01 01 01 00 00
+ mifb: 01 11 02 03
++irp: 01 02 03 04 05 02 02 03 07
++irpc: 01 02 03 04 05 06 07
++rept: 01 02 01 02 0d 0e 17 18 09 09 08 09 09 08
++mrept: 05 05 05 15 13
+diff --git a/tests/tests2/259_asm_macro_errors.c b/tests/tests2/259_asm_macro_errors.c
+index 685cfba..dee9e84 100644
+--- a/tests/tests2/259_asm_macro_errors.c
++++ b/tests/tests2/259_asm_macro_errors.c
+@@ -60,6 +60,12 @@ __asm__(".macro m r:vararg, b\n.endm");
+ #elif defined test_exitm_outside
+ __asm__(".exitm\n.error \"done\"");
+ 
++#elif defined test_endr_without_rept
++__asm__(".endr");
++
++#elif defined test_missing_endr
++__asm__(".irp r, 1\n.byte 1");
++
+ #elif defined test_purgem_undefined
+ __asm__(".purgem m\n.error \"done\"");
+ 
+diff --git a/tests/tests2/259_asm_macro_errors.expect b/tests/tests2/259_asm_macro_errors.expect
+index d5cb457..4769481 100644
+--- a/tests/tests2/259_asm_macro_errors.expect
++++ b/tests/tests2/259_asm_macro_errors.expect
+@@ -62,6 +62,12 @@ printed
+ 259_asm_macro_errors.c:61: warning: .exitm outside a macro ignored
+ 259_asm_macro_errors.c:61: error: done
+ 
++[test_endr_without_rept]
++259_asm_macro_errors.c:64: error: .endr without .rept, .irp or .irpc
++
++[test_missing_endr]
++259_asm_macro_errors.c:67: error: missing .endr
++
+ [test_purgem_undefined]
+-259_asm_macro_errors.c:64: warning: macro 'm' is not defined
+-259_asm_macro_errors.c:64: error: done
++259_asm_macro_errors.c:70: warning: macro 'm' is not defined
++259_asm_macro_errors.c:70: error: done

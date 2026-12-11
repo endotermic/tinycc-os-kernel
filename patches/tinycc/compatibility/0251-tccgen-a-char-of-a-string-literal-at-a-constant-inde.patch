@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 12:45:01 +0200
+Subject: [PATCH] tccgen: a char of a string literal at a constant index is a
+ constant
+
+    #define PARAM(c) (c[0] ? c : NULL)
+    static char *glob = PARAM(CONFIG_GLOB);  (CONFIG_GLOB "")
+
+failed with "initializer element is not constant": gcc folds the read
+of a string literal's char at a constant index.  kval() does it too,
+like a local of known value (not a constant expression of the
+language): a char lvalue at a constant offset inside an anonymous
+char array in the read-only data section is the byte there.  The
+lvalue stays where an address is wanted (&"abc"[1]).
+---
+ tccgen.c                             | 15 ++++++++++++++-
+ tests/tests2/314_string_index.c      | 26 ++++++++++++++++++++++++++
+ tests/tests2/314_string_index.expect |  1 +
+ 3 files changed, 41 insertions(+), 1 deletion(-)
+ create mode 100644 tests/tests2/314_string_index.c
+ create mode 100644 tests/tests2/314_string_index.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 5a08fb2..7cd3456 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -4538,10 +4538,12 @@ static void klabels_free(void)
+     kaddr = 0;
+ }
+ 
+-/* a read of a local with a known value is the value */
++/* a read of a local with a known value is the value, as is the read
++   of a char of a string literal at a constant index ("abc"[1]) */
+ ST_FUNC void kval(SValue *sv)
+ {
+     Sym *s = klocal(sv);
++    ElfSym *esym;
+     int i;
+     if (s && (i = known_find(&known, s)) >= 0) {
+         sv->r = VT_CONST | VT_NONCONST;
+@@ -4550,6 +4552,17 @@ ST_FUNC void kval(SValue *sv)
+         sv->sym = known.e[i].sym;
+         if (sv->sym)
+             sv->r |= VT_SYM;
++    } else if ((sv->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == (VT_CONST | VT_LVAL | VT_SYM)
++               && (sv->type.t & (VT_BTYPE | VT_VOLATILE)) == VT_BYTE
++               && (s = sv->sym)->v >= SYM_FIRST_ANOM
++               && (s->type.t & VT_ARRAY)
++               && (pointed_type(&s->type)->t & VT_BTYPE) == VT_BYTE
++               && (esym = elfsym(s)) && esym->st_shndx == rodata_section->sh_num
++               && (uint64_t)sv->c.i < esym->st_size) {
++        i = rodata_section->data[esym->st_value + sv->c.i];
++        sv->r = VT_CONST | VT_NONCONST;
++        sv->r2 = VT_CONST;
++        sv->c.i = sv->type.t & VT_UNSIGNED ? (unsigned char)i : (signed char)i;
+     }
+ }
+ 
+diff --git a/tests/tests2/314_string_index.c b/tests/tests2/314_string_index.c
+new file mode 100644
+index 0000000..af6653d
+--- /dev/null
++++ b/tests/tests2/314_string_index.c
+@@ -0,0 +1,26 @@
++/* a char of a string literal at a constant index is a constant, as with
++   gcc: a static initializer may test it, and a dead branch goes */
++#include <stdio.h>
++
++extern int undefined_fn(void);
++
++#define CONFIG_X ""
++#define CONFIG_Y "yes"
++#define PARAM(c) (c[0] ? c : NULL)
++
++static const char *px = PARAM(CONFIG_X), *py = PARAM(CONFIG_Y);
++static const char *pz = PARAM(CONFIG_X) ? "a" : "b";
++
++int main(void)
++{
++    int i = 1;
++    const char *s = "abc";
++
++    if (""[0])
++        undefined_fn();
++    if ("abc"[1] != 'b')
++        undefined_fn();
++    printf("%d %s %s %d %d %d %c\n", px == NULL, py, pz,
++           "abc"[3], "\xff"[0], s[i], *&"xyz"[2]);
++    return 0;
++}
+diff --git a/tests/tests2/314_string_index.expect b/tests/tests2/314_string_index.expect
+new file mode 100644
+index 0000000..98fde75
+--- /dev/null
++++ b/tests/tests2/314_string_index.expect
+@@ -0,0 +1 @@
++1 yes b 0 -1 98 z

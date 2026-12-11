@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 18:17:56 +0200
+Subject: [PATCH] x86-asm: jmp *%ax and call *%ax
+
+A 16-bit register as the target of an indirect jmp or call needs the
+operand size prefix, as GNU as emits it; tcc jumped through %eax.
+---
+ i386-asm.c                         | 3 +++
+ tests/tests2/159_x86_64_asm.c      | 5 ++++-
+ tests/tests2/159_x86_64_asm.expect | 3 +++
+ tests/tests2/232_i386_asm.c        | 6 +++++-
+ tests/tests2/232_i386_asm.expect   | 4 ++++
+ 5 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 1ed0cdd..71d2f5f 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1014,6 +1014,9 @@ again:
+ 	        && ops[i].type & OP_SSE)
+ 	        p66 = 1;
+     }
++    /* jmp/call *%ax */
++    if (pa->op_type[0] == OPT_INDIR && (ops[0].type & OP_REG16))
++        p66 = 1;
+     if (p66)
+         g(0x66);
+ 
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 0ea132d..ea4a0a5 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -134,7 +134,10 @@
+     I(arith1, "add $1,%rax") \
+     I(arith2, "sub $-1,%eax") \
+     I(arith3, "cmp $5,%ax") \
+-    I(arith4, "add $1,%al")
++    I(arith4, "add $1,%al") \
++    I(ind1, "jmp *%ax") \
++    I(ind2, "call *%ax") \
++    I(ind3, "jmp *%rax")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 5b0b303..52939dd 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -124,3 +124,6 @@ add $1,%rax: 48 83 c0 01
+ sub $-1,%eax: 83 e8 ff
+ cmp $5,%ax: 66 83 f8 05
+ add $1,%al: 04 01
++jmp *%ax: 66 ff e0
++call *%ax: 66 ff d0
++jmp *%rax: ff e0
+diff --git a/tests/tests2/232_i386_asm.c b/tests/tests2/232_i386_asm.c
+index 13177f2..8786f5c 100644
+--- a/tests/tests2/232_i386_asm.c
++++ b/tests/tests2/232_i386_asm.c
+@@ -13,7 +13,11 @@
+     I(push1, "pushw $0x1234") \
+     I(push2, "pushw $1") \
+     I(push3, "pushl $0x12345") \
+-    I(push4, "push $0x1234")
++    I(push4, "push $0x1234") \
++    I(ind1, "jmp *%ax") \
++    I(ind2, "call *%ax") \
++    I(ind3, "jmp *%eax") \
++    I(ind4, "call *(%eax)")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/232_i386_asm.expect b/tests/tests2/232_i386_asm.expect
+index 355badb..504d697 100644
+--- a/tests/tests2/232_i386_asm.expect
++++ b/tests/tests2/232_i386_asm.expect
+@@ -9,3 +9,7 @@ pushw $0x1234: 66 68 34 12
+ pushw $1: 66 6a 01
+ pushl $0x12345: 68 45 23 01 00
+ push $0x1234: 68 34 12 00 00
++jmp *%ax: 66 ff e0
++call *%ax: 66 ff d0
++jmp *%eax: ff e0
++call *(%eax): ff 10

@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 18:13:39 +0200
+Subject: [PATCH] tccasm: section type and flags by the name
+
+As GNU as: a new section gets the type and flags of its name (.text*
+ax, .data* wa, .rodata* a, .bss* nobits wa, .tdata*/.tbss* with T,
+.init_array* init_array wa, .note* note, ...), and the given flags are
+added to them; a name not known gets no flags.  tcc gave every section
+"a", and "x" to .init, .fini and names starting with .text.  The "T"
+flag is read too.
+---
+ tccasm.c                            | 59 ++++++++++++++++++++++++-----
+ tests/tests2/262_asm_symbols.c      | 10 ++++-
+ tests/tests2/262_asm_symbols.expect | 12 ++++++
+ 3 files changed, 71 insertions(+), 10 deletions(-)
+
+diff --git a/tccasm.c b/tccasm.c
+index d1c266d..878be4e 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -653,6 +653,47 @@ static int asm_is_local(int v)
+     return 0;
+ }
+ 
++/* the type and flags GNU as gives a section by its name; given flags
++   are added, a given type replaces the type */
++static int asm_section_defaults(const char *name, int *type)
++{
++    static const struct {
++        const char *name;
++        unsigned char how, type;
++        unsigned short flags;
++    } t[] = {
++        /* how: 0 the name, 1 also with a .suffix, 2 any suffix */
++        { ".text", 1, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR },
++        { ".init", 0, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR },
++        { ".fini", 0, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR },
++        { ".data", 1, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE },
++        { ".data1", 0, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE },
++        { ".rodata", 1, SHT_PROGBITS, SHF_ALLOC },
++        { ".rodata1", 0, SHT_PROGBITS, SHF_ALLOC },
++        { ".bss", 1, SHT_NOBITS, SHF_ALLOC | SHF_WRITE },
++        { ".gnu.linkonce.b.", 2, SHT_NOBITS, SHF_ALLOC | SHF_WRITE },
++        { ".tdata", 1, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS },
++        { ".tbss", 1, SHT_NOBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS },
++        { ".init_array", 1, SHT_INIT_ARRAY, SHF_ALLOC | SHF_WRITE },
++        { ".fini_array", 1, SHT_FINI_ARRAY, SHF_ALLOC | SHF_WRITE },
++        { ".preinit_array", 1, SHT_PREINIT_ARRAY, SHF_ALLOC | SHF_WRITE },
++        { ".note", 2, SHT_NOTE, 0 },
++    };
++    int i, n;
++
++    for (i = 0; i < countof(t); i++) {
++        n = strlen(t[i].name);
++        if (strncmp(name, t[i].name, n))
++            continue;
++        if (name[n] == 0 || t[i].how == 2 || (t[i].how == 1 && name[n] == '.')) {
++            *type = t[i].type;
++            return t[i].flags;
++        }
++    }
++    *type = SHT_PROGBITS;
++    return 0;
++}
++
+ /* .comm name, size[, align]: a common symbol, or .bss space if the name
+    was made .local; .lcomm name, size: .bss space.  The alignment is by
+    default the size rounded up to a power of two, at most 16 (GNU as). */
+@@ -1911,7 +1952,7 @@ static void asm_parse_directive(TCCState *s1, int global)
+         {
+             char sname[256];
+ 	    int old_nb_section = s1->nb_sections;
+-            int flags = SHF_ALLOC, entsize = 0, type = SHT_PROGBITS;
++            int flags, entsize = 0, type;
+ 
+ 	    tok1 = tok;
+             /* XXX: support more options */
+@@ -1924,6 +1965,7 @@ static void asm_parse_directive(TCCState *s1, int global)
+                     pstrcat(sname, sizeof(sname), get_tok_str(tok, NULL));
+                 next();
+             }
++            flags = asm_section_defaults(sname, &type);
+             if (tok == ',') {
+                 const char *p;
+                 /* skip section options */
+@@ -1931,6 +1973,8 @@ static void asm_parse_directive(TCCState *s1, int global)
+                 if (tok != TOK_STR)
+                     expect("string constant");
+                 for (p = tokc.str.data; *p; ++p) {
++                    if (*p == 'a')
++                        flags |= SHF_ALLOC;
+                     if (*p == 'w')
+                         flags |= SHF_WRITE;
+                     if (*p == 'x')
+@@ -1939,6 +1983,8 @@ static void asm_parse_directive(TCCState *s1, int global)
+                         flags |= SHF_MERGE;
+                     if (*p == 'S')
+                         flags |= SHF_STRINGS;
++                    if (*p == 'T')
++                        flags |= SHF_TLS;
+                 }
+                 next();
+                 if (tok == ',') {
+@@ -1956,7 +2002,9 @@ static void asm_parse_directive(TCCState *s1, int global)
+                         type = SHT_FINI_ARRAY;
+                     else if (!strcmp(p, "preinit_array"))
+                         type = SHT_PREINIT_ARRAY;
+-                    else if (strcmp(p, "progbits"))
++                    else if (!strcmp(p, "progbits"))
++                        type = SHT_PROGBITS;
++                    else
+                         tcc_error("unknown section type '%s'", p);
+                     next();
+                     if (tok == ',') { /* "aM",@progbits,<entsize> */
+@@ -1975,13 +2023,6 @@ static void asm_parse_directive(TCCState *s1, int global)
+ 	       sets alignment to PTR_SIZE.  The assembler behaves different. */
+ 	    if (old_nb_section != s1->nb_sections) {
+ 	        cur_text_section->sh_addralign = 1;
+-                /* Make .init and .fini sections executable by default.
+-                   GAS does so, too, and musl relies on it. */
+-                if (!strcmp(sname, ".init")
+-                 || !strcmp(sname, ".fini")
+-                 || !strncmp(sname, ".text", 5) /* for i386 linux kernel */
+-                    )
+-                    flags |= SHF_EXECINSTR;
+ 	        cur_text_section->sh_flags = flags;
+ 	        cur_text_section->sh_entsize = entsize;
+ 	        cur_text_section->sh_type = type;
+diff --git a/tests/tests2/262_asm_symbols.c b/tests/tests2/262_asm_symbols.c
+index af52025..2f7e165 100644
+--- a/tests/tests2/262_asm_symbols.c
++++ b/tests/tests2/262_asm_symbols.c
+@@ -82,7 +82,15 @@ __asm__(".comm s_c1, 1\n.comm s_c3, 3\n.comm s_c24, 24\n.comm s_c100, 100\n"
+         ".section .nb.t262,\"aw\",@nobits\n.skip 8\n"
+         ".section .note.t262,\"a\",@note\n.long 1\n"
+         ".section .ia.t262,\"aw\",%init_array\n.long 0\n"
+-        ".section .pb.t262,\"a\",\"progbits\"\n.byte 1\n.text");
++        ".section .pb.t262,\"a\",\"progbits\"\n.byte 1\n"
++        /* the type and flags by the name, as GNU as */
++        ".section .foo.t262\n.byte 1\n.section .text.x.t262\n.byte 1\n"
++        ".section .data.x.t262,\"a\"\n.byte 1\n.section .bss.x.t262\n.skip 1\n"
++        ".section .rodata.x.t262\n.byte 1\n.section .tbss.x.t262\n.skip 1\n"
++        ".section .tdata.x.t262\n.byte 1\n.section .init_array.5.t262\n.long 0\n"
++        ".section .note.x.t262\n.long 0\n.section .foo.n.t262,\"aw\",@nobits\n.skip 1\n"
++        ".section .init.text.t262\n.byte 1\n.section .tl.t262,\"awT\",@nobits\n.skip 1\n"
++        ".text");
+ 
+ int main(void)
+ {
+diff --git a/tests/tests2/262_asm_symbols.expect b/tests/tests2/262_asm_symbols.expect
+index 325de40..24c70a0 100644
+--- a/tests/tests2/262_asm_symbols.expect
++++ b/tests/tests2/262_asm_symbols.expect
+@@ -2,6 +2,18 @@
+ .note.t262 type 7 flags a entsize 0
+ .ia.t262 type 14 flags wa entsize ptr
+ .pb.t262 type 1 flags a entsize 0
++.foo.t262 type 1 flags  entsize 0
++.text.x.t262 type 1 flags ax entsize 0
++.data.x.t262 type 1 flags wa entsize 0
++.bss.x.t262 type 8 flags wa entsize 0
++.rodata.x.t262 type 1 flags a entsize 0
++.tbss.x.t262 type 8 flags waT entsize 0
++.tdata.x.t262 type 1 flags waT entsize 0
++.init_array.5.t262 type 14 flags wa entsize ptr
++.note.x.t262 type 7 flags  entsize 0
++.foo.n.t262 type 8 flags wa entsize 0
++.init.text.t262 type 1 flags  entsize 0
++.tl.t262 type 8 flags waT entsize 0
+ s_cl object local size 6 in .bss at 0
+ s_l1 object local size 5 in .bss at 8
+ s_l2 object local size 2 in .bss at 14

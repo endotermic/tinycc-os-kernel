@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 22:21:00 +0200
+Subject: [PATCH] i386-gen: the prologue's sub $frame, %esp shortened or
+ removed
+
+The frame size is known only at the end of the function, so the
+prologue reserves "sub $imm32, %esp" (6 bytes).  It is now recorded
+with the jumps, and relax_function() writes "sub $imm8, %esp" (3
+bytes) when the frame fits a byte, or removes it for a frame of 0.
+The __chkstk prologue of a large PE frame stays as it is.
+
+The i386 code of tcc.c is 0.9% smaller, the kernel's real-mode setup
+1.7%.
+---
+ i386-gen.c                         | 47 +++++++++++++++++++++++-------
+ tests/tests2/283_i386_relax.c      | 45 +++++++++++++++++++++++++++-
+ tests/tests2/283_i386_relax.expect |  8 +++++
+ 3 files changed, 88 insertions(+), 12 deletions(-)
+
+diff --git a/i386-gen.c b/i386-gen.c
+index 43aa201..b2408c9 100644
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -971,12 +971,13 @@ ST_FUNC void gfunc_call(int nb_args)
+    relax_function() shortens those whose displacement fits once the
+    jumps before them have shrunk, moves the code, and patches the
+    displacements and the relocations and symbols of the function.  The
+-   short jumps of gjmp_addr() are recorded too, for their displacements.
+-   tccdbg.c and label_pop() map their addresses with gen_relax_map().
+-   Not done for a function with an asm statement (the assembler resolves
+-   displacements of its own) or with bounds checking (offsets patched
+-   later). */
+-enum { RJ_JMP, RJ_JCC, RJ_SHORT };
++   short jumps of gjmp_addr() are recorded too, for their displacements,
++   and the prologue's "sub $frame, %esp", whose immediate, known only at
++   the end, usually fits a byte or is 0.  tccdbg.c and label_pop() map
++   their addresses with gen_relax_map().  Not done for a function with
++   an asm statement (the assembler resolves displacements of its own) or
++   with bounds checking (offsets patched later). */
++enum { RJ_JMP, RJ_JCC, RJ_SHORT, RJ_SUB };
+ typedef struct RelaxJump {
+     int pos;    /* offset of the instruction (prefix included) */
+     int len;    /* its length */
+@@ -1095,7 +1096,7 @@ static void rj_saved(void)
+     relax_saved = k;
+ }
+ 
+-static void relax_function(void)
++static void relax_function(int frame)
+ {
+     int i, n = nb_rjumps, changed, disp, start = func_ind, end = ind;
+     int src, dst, seg, k;
+@@ -1110,6 +1111,17 @@ static void relax_function(void)
+         return;
+     for (i = 0; i < n; i++) {
+         rj = &rjumps[i];
++        if (rj->kind == RJ_SUB) {
++#ifdef TCC_TARGET_PE
++            if (frame >= 4096)
++                continue; /* the __chkstk prologue */
++#endif
++            if (frame == 0)
++                rj->nlen = 0;
++            else if (frame == (signed char)frame)
++                rj->nlen = 3 + M16; /* sub $imm8, %esp */
++            continue;
++        }
+         if (rj->kind == RJ_SHORT)
+             rj->target = rj->pos + 2 + (signed char)d[rj->pos + 1];
+         else
+@@ -1126,7 +1138,7 @@ static void relax_function(void)
+         rj_saved();
+         for (i = 0; i < n; i++) {
+             rj = &rjumps[i];
+-            if (rj->kind == RJ_SHORT || rj->nlen == 2)
++            if (rj->kind == RJ_SHORT || rj->kind == RJ_SUB || rj->nlen == 2)
+                 continue;
+             rj->nlen = 2;
+             disp = rj_disp(rj);
+@@ -1146,12 +1158,23 @@ static void relax_function(void)
+         memmove(d + dst, d + src, seg);
+         dst += seg;
+         src = rj->pos + rj->len;
+-        disp = rj_disp(rj);
+         k = dst;
+-        if (rj->nlen == 2) {
++        if (rj->kind == RJ_SUB) {
++            if (rj->nlen == rj->len) {
++                memmove(d + k, d + rj->pos, rj->len);
++            } else if (rj->nlen) {
++                if (M16)
++                    d[k++] = 0x66;
++                d[k++] = 0x83; /* sub $imm8, %esp */
++                d[k++] = 0xec;
++                d[k++] = frame;
++            }
++        } else if (rj->nlen == 2) {
++            disp = rj_disp(rj);
+             d[k++] = rj->kind == RJ_JCC ? rj->cc - 0x10 : 0xeb;
+             d[k++] = disp;
+         } else {
++            disp = rj_disp(rj);
+             if (M16)
+                 d[k++] = 0x66;
+             if (rj->kind == RJ_JCC)
+@@ -1224,6 +1247,8 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
+     param_index = 0;
+ 
+     rj_reset();
++    /* the sub after push %ebp; mov %esp, %ebp */
++    rj_add(ind + 3 + 2 * M16, 6 + M16, RJ_SUB, 0);
+     ind += FUNC_PROLOG_SIZE;
+     func_sub_sp_offset = ind;
+     /* if the function returns a structure, then add an
+@@ -1345,7 +1370,7 @@ ST_FUNC void gfunc_epilog(void)
+     if (SAVE_EBX)
+         o(0x53); /* push ebx */
+     ind = saved_ind;
+-    relax_function();
++    relax_function(v);
+ }
+ 
+ /* generate a jump to a label */
+diff --git a/tests/tests2/283_i386_relax.c b/tests/tests2/283_i386_relax.c
+index f73f58a..6a2fd5a 100644
+--- a/tests/tests2/283_i386_relax.c
++++ b/tests/tests2/283_i386_relax.c
+@@ -1,7 +1,8 @@
+ /* the jumps of a function relaxed to rel8 when it is complete (i386):
+    blocks of every size near the 127-byte limit, forward and backward,
+    chains of jumps, labels whose address is taken, relocations and
+-   symbols after shrunk jumps, a switch; the results compared with gcc's,
++   symbols after shrunk jumps, a switch, and the prologue's
++   "sub $frame, %esp" for frames of 0, near 128 and large; the results compared with gcc's,
+    and the forms of the code */
+ #include <stdio.h>
+ 
+@@ -130,11 +131,51 @@ static int relocs_after_jumps(int x)
+     return s + k;
+ }
+ 
++static int leaf_nolocals(int a, int b) { return a * b + 1; }
++static int frame_n(int a, int n)
++{
++    /* 124 and 128 bytes of locals, around the 8-bit immediate */
++    char b124[124 - 2 * sizeof(int)];
++    int i, s = 0;
++    for (i = 0; i < (int)sizeof b124; i++) b124[i] = a + i;
++    for (i = 0; i < n && i < (int)sizeof b124; i++) s += b124[i];
++    return s;
++}
++static int frame_128(int a)
++{
++    char b[128 - 2 * sizeof(int)];
++    int i, s = 0;
++    for (i = 0; i < (int)sizeof b; i++) b[i] = a ^ i;
++    for (i = 0; i < (int)sizeof b; i += 7) s += b[i];
++    return s;
++}
++static int frame_big(int a)
++{
++    char buf[3000];
++    int i;
++    for (i = 0; i < 3000; i++) buf[i] = a + i;
++    return buf[2999] + buf[0] + buf[1500];
++}
++static int frame_vla(int n)
++{
++    int v[n], i, s = 0;
++    for (i = 0; i < n; i++) v[i] = i * i;
++    for (i = 0; i < n; i++) s += v[i];
++    return s;
++}
++static int spill(int a, int b, int c, int d, int e, int f, int g, int h)
++{
++    return a * b + c * d + e * f + g * h + (a * b * c + d * e * f) * (g + h)
++        + leaf_nolocals(a, b) * leaf_nolocals(c, d);
++}
++
+ static int form_branch(int x) { if (x) x = 3; else x = 4; return x; }
++static int form_leaf(int x) { return x + 1; }
+ 
+ static void forms(void)
+ {
+     printf("near jumps: %d\n", NEAR_JUMPS(form_branch));
++    printf("sub $0, %%esp: %d\n", COUNT(form_leaf, "\x81\xec", "\xff\xff") + COUNT(form_leaf, "\x83\xec", "\xff\xff"));
+ }
+ 
+ int main(void)
+@@ -154,5 +195,7 @@ int main(void)
+                computed(i & 7));
+     P(label_addrs(0)); P(label_addrs(2));
+     P(relocs_after_jumps(0)); P(relocs_after_jumps(2)); P(relocs_after_jumps(5));
++    P(leaf_nolocals(6, 7)); P(frame_n(3, 200)); P(frame_128(5)); P(frame_big(2));
++    P(frame_vla(10)); P(spill(1, 2, 3, 4, 5, 6, 7, 8)); P(spill(8, 7, 6, 5, 4, 3, 2, 1));
+     return 0;
+ }
+diff --git a/tests/tests2/283_i386_relax.expect b/tests/tests2/283_i386_relax.expect
+index 0b61bbb..9bc2dac 100644
+--- a/tests/tests2/283_i386_relax.expect
++++ b/tests/tests2/283_i386_relax.expect
+@@ -1,4 +1,5 @@
+ near jumps: 0
++sub $0, %esp: 0
+ blk 0: 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7
+ blk 1: 10 13 15 18 19 22 23 26 26 29 29 32 39 42 48 48 61 99 196
+ loop_sizes(0): 11
+@@ -21,3 +22,10 @@ two
+ relocs_after_jumps(2): 635
+ two
+ relocs_after_jumps(5): 6466
++leaf_nolocals(6, 7): 43
++frame_n(3, 200): 7018
++frame_128(5): 1071
++frame_big(2): -103
++frame_vla(10): 285
++spill(1, 2, 3, 4, 5, 6, 7, 8): 2029
++spill(8, 7, 6, 5, 4, 3, 2, 1): 3055

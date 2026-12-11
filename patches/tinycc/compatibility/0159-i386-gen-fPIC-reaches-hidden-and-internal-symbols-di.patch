@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 16:02:23 +0200
+Subject: [PATCH] i386-gen: -fPIC reaches hidden and internal symbols directly
+
+Such a symbol is defined in the same module, so like a static one it is
+reached relative to the code, not through the GOT, and called without
+the PLT, as gcc does and as x86_64 does.
+---
+ i386-gen.c                       | 18 +++++++++++++-----
+ tests/tests2/250_i386_pic.c      |  5 +++--
+ tests/tests2/250_i386_pic.expect |  5 +++--
+ 3 files changed, 19 insertions(+), 9 deletions(-)
+
+diff --git a/i386-gen.c b/i386-gen.c
+index e8ae911..ca21088 100644
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -120,6 +120,14 @@ static int func_ret_sub;
+ #define PIC (tcc_state->pic && !M16)
+ #endif
+ 
++/* static and hidden/internal symbols are defined in the module: reached
++   relative to the code, as with gcc */
++static int sym_is_local(Sym *s)
++{
++    return (s->type.t & VT_STATIC)
++        || s->a.visibility == STV_HIDDEN || s->a.visibility == STV_INTERNAL;
++}
++
+ static void o66(void)
+ {
+     if (M16)
+@@ -298,7 +306,7 @@ static void gen_modrm(int opc, int op_r2, int r, Sym *sym, int c)
+         greloc(cur_text_section, sym, ind - 4, R_386_TLS_LE);
+ #endif
+     } else if (PIC && (r & (VT_VALMASK|VT_SYM)) == (VT_CONST|VT_SYM)) {
+-        int is_got = (op_r2 & TREG_MEM) && !(sym->type.t & VT_STATIC);
++        int is_got = (op_r2 & TREG_MEM) && !sym_is_local(sym);
+         int here = ind;
+         get_pc_thunk(TREG_EBX, is_got);
+         o(opc);
+@@ -351,7 +359,7 @@ ST_FUNC void load(int r, SValue *sv)
+ 
+     /* we use indirect access via got */
+     if (PIC && (fr & (VT_VALMASK|VT_SYM|VT_LVAL)) == (VT_CONST|VT_SYM|VT_LVAL)
+-        && !(sv->sym->type.t & (VT_STATIC|VT_TLS))) {
++        && !sym_is_local(sv->sym) && !(sv->sym->type.t & VT_TLS)) {
+         /* use the result register as a temporal register */
+         int tr = r | TREG_MEM;
+         if (is_float(ft)) {
+@@ -408,7 +416,7 @@ ST_FUNC void load(int r, SValue *sv)
+             greloc(cur_text_section, sv->sym, ind - 4, R_386_TLS_LE);
+ #endif
+         } else if (PIC && (fr & (VT_VALMASK|VT_SYM)) == (VT_CONST|VT_SYM)) {
+-            if (sv->sym->type.t & VT_STATIC) {
++            if (sym_is_local(sv->sym)) {
+                 get_pc_thunk(r, 0);
+                 o(0x808d | REG_VALUE(r) * 0x900); /* lea $xx(r), r */
+                 gen_addrpc32(fr, sv->sym, fc + 6);
+@@ -483,7 +491,7 @@ ST_FUNC void store(int r, SValue *v)
+ 
+     /* we need to access the variable via got */
+     if (PIC && (v->r & (VT_VALMASK|VT_SYM)) == (VT_CONST|VT_SYM)
+-        && !(v->sym->type.t & (VT_STATIC|VT_TLS))) {
++        && !sym_is_local(v->sym) && !(v->sym->type.t & VT_TLS)) {
+ 	get_pc_thunk(TREG_EBX, 1);
+ 	o(0x9b8b); /* mov xx(%ebx),%ebx */
+ 	gen_gotpcrel(TREG_EBX, v->sym, v->c.i);
+@@ -525,7 +533,7 @@ static void gcall_or_jmp(int is_jmp)
+     int r;
+     if ((vtop->r & (VT_VALMASK|VT_LVAL|VT_SYM)) == (VT_CONST|VT_SYM)) {
+         /* constant and relocation case */
+-	if (PIC && !(vtop->sym->type.t & VT_STATIC)) {
++	if (PIC && !sym_is_local(vtop->sym)) {
+ 	    get_pc_thunk(TREG_EBX, 1);
+             oad(0xe8 + is_jmp, vtop->c.i - 4); /* call/jmp im */
+             greloc(cur_text_section, vtop->sym, ind - 4, R_386_PLT32);
+diff --git a/tests/tests2/250_i386_pic.c b/tests/tests2/250_i386_pic.c
+index 8d62335..9df42ea 100644
+--- a/tests/tests2/250_i386_pic.c
++++ b/tests/tests2/250_i386_pic.c
+@@ -8,7 +8,7 @@
+ int main(int argc, char **argv)
+ {
+     static const char *names[] = {
+-        "gi", "si", "hi", "add", "mul", "printf", NULL };
++        "gi", "si", "hi", "add", "mul", "hadd", "printf", NULL };
+     static const char *kinds[] = {
+         "absolute", "pc-relative", "got", "plt", "gotoff" };
+     FILE *f = fopen(argv[1], "rb");
+@@ -70,6 +70,7 @@ static const char *str = "hello";
+ 
+ int add(int a, int b) { return a + b; }
+ static int mul(int a, int b) { return a * b; }
++__attribute__((visibility("hidden"))) int hadd(int a, int b) { return a + b; }
+ int (*fp)(int, int) = add;
+ 
+ int main(void)
+@@ -81,7 +82,7 @@ int main(void)
+     gll <<= 3;
+     gd = gd * 2 + gi;
+     printf("%d %d %d %lld %g %s %d\n", gi, fp(2, 3), f(4, 5), gll, gd, str, t.a[4]);
+-    printf("%d %d\n", add(si, hi), mul(gi, 2));
++    printf("%d %d %d\n", add(si, hi), mul(gi, 2), hadd(gi, 1));
+     return 0;
+ }
+ #endif
+diff --git a/tests/tests2/250_i386_pic.expect b/tests/tests2/250_i386_pic.expect
+index 85ac08c..30dd0a8 100644
+--- a/tests/tests2/250_i386_pic.expect
++++ b/tests/tests2/250_i386_pic.expect
+@@ -1,8 +1,9 @@
+ gi: got
+ si: pc-relative
+-hi: got
++hi: pc-relative
+ add: plt
+ mul: pc-relative
++hadd: pc-relative
+ printf: plt
+ 21 5 20 39093746760 23.5 hello 5
+-16 42
++16 42 22

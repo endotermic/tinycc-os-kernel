@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 11:34:31 +0200
+Subject: [PATCH] x86_64-asm: %a of a symbol is relative to %rip
+
+    asm("testb $1, %a0" : : "i"(&flag));
+
+printed "testb $1, flag", an absolute 32-bit address: out of range
+with tcc -run or a shared object, and wrong for code that runs before
+it is mapped where it was linked.  gcc prints "flag(%rip)" for the
+address of a symbol on x86-64; tcc does the same.
+---
+ i386-asm.c                                 |  3 ++-
+ tests/tests2/299_asm_modifier_a_sym.c      | 17 +++++++++++++++++
+ tests/tests2/299_asm_modifier_a_sym.expect |  1 +
+ tests/tests2/Makefile                      |  2 +-
+ 4 files changed, 21 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/299_asm_modifier_a_sym.c
+ create mode 100644 tests/tests2/299_asm_modifier_a_sym.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 61c3e33..5a2802c 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -2564,7 +2564,8 @@ ST_FUNC void subst_asm_operand(CString *add_str,
+         cstr_printf(add_str, "%lld", (long long)val);
+     no_offset:;
+ #ifdef TCC_TARGET_X86_64
+-        if (r & VT_LVAL)
++        /* %a of a symbol, its address: rip-relative, as with gcc */
++        if ((r & VT_LVAL) || (modifier == 'a' && (r & VT_SYM)))
+             cstr_cat(add_str, "(%rip)", -1);
+ #endif
+     } else if ((r & VT_VALMASK) == VT_LOCAL) {
+diff --git a/tests/tests2/299_asm_modifier_a_sym.c b/tests/tests2/299_asm_modifier_a_sym.c
+new file mode 100644
+index 0000000..8e06d5d
+--- /dev/null
++++ b/tests/tests2/299_asm_modifier_a_sym.c
+@@ -0,0 +1,17 @@
++/* %a of a symbol on x86-64 is its address relative to %rip, as with
++   gcc: the code works wherever it is loaded */
++#include <stdio.h>
++
++char x = 5, y[4] = { 0, 0, 1 };
++
++int main(void)
++{
++    char *p = &x;
++    unsigned char c = 1;
++#ifdef __x86_64__
++    asm("lea %a1, %0" : "=r"(p) : "i"(&x));
++    asm("testb $1, %a1\n\tsetnz %0" : "=qm"(c) : "i"(&y[2]));
++#endif
++    printf("%d %d\n", p == &x, c);
++    return 0;
++}
+diff --git a/tests/tests2/299_asm_modifier_a_sym.expect b/tests/tests2/299_asm_modifier_a_sym.expect
+new file mode 100644
+index 0000000..2fb73a0
+--- /dev/null
++++ b/tests/tests2/299_asm_modifier_a_sym.expect
+@@ -0,0 +1 @@
++1 1
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 5cc311e..7de871f 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -45,7 +45,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 184_asm_binary_const.test # x86 asm
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+- SKIP += 191_asm_modifier_a.test 297_asm_constraint_range.test 298_asm_default_size.test # x86 asm
++ SKIP += 191_asm_modifier_a.test 297_asm_constraint_range.test 298_asm_default_size.test 299_asm_modifier_a_sym.test # x86 asm
+  SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 279_asm_set_alias.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test 286_asm_dead_code.test # x86 asm
+  SKIP += 255_output_asm.test 256_output_asm_text.test # -S on x86 only
+  SKIP += 192_shift_by_one.test # x86 code

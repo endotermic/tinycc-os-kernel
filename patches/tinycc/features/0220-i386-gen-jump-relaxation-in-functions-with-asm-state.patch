@@ -1,0 +1,384 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 22:28:19 +0200
+Subject: [PATCH] i386-gen: jump relaxation in functions with asm statements
+
+A function with an asm statement was not relaxed.  The code of an asm
+statement moves with the rest of the function, though, and its labels
+are symbols and its references to them relocations, which
+relax_function() moves like the compiler's own.  It now scans all
+symbols of such a function, since a global label of the asm may have
+been created before the function.
+
+What would go wrong is an address of the function's section that the
+assembler puts into the code itself: a branch resolved to a defined
+label or function of the section (asm_branch_sym()), the difference of
+two labels, a label subtracted to make a value pc-relative, "." (the
+section symbol with the current offset), an alignment and .org.
+tccasm.c and i386-asm.c report those with gen_relax_asm_fixed(), and
+such a function is left as it is.  A table entry in another section,
+as ".long 1b - ." in the kernel's exception tables, is a relocation
+against the label and is moved.
+
+tcc_debug_line_state() also keeps the count of recorded line events
+for the assembler's passes.
+
+The kernel's real-mode setup is 1.4% smaller.
+---
+ i386-asm.c                             |   7 +-
+ i386-gen.c                             |  29 ++++--
+ tcc.h                                  |   2 +
+ tccasm.c                               |   9 +-
+ tccdbg.c                               |   2 +-
+ tests/tests2/284_i386_relax_asm.c      | 128 +++++++++++++++++++++++++
+ tests/tests2/284_i386_relax_asm.expect |   5 +
+ tests/tests2/Makefile                  |   2 +-
+ 8 files changed, 172 insertions(+), 12 deletions(-)
+ create mode 100644 tests/tests2/284_i386_relax_asm.c
+ create mode 100644 tests/tests2/284_i386_relax_asm.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 4495b59..faae1f4 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -640,7 +640,10 @@ static ElfSym *asm_branch_sym(Sym *sym, int jump)
+     if (!esym || esym->st_shndx != cur_text_section->sh_num)
+         return NULL;
+     bind = ELFW(ST_BIND)(esym->st_info);
+-    return bind == STB_LOCAL || (jump && bind == STB_GLOBAL) ? esym : NULL;
++    if (bind != STB_LOCAL && !(jump && bind == STB_GLOBAL))
++        return NULL;
++    gen_relax_asm_fixed(esym->st_shndx); /* a displacement in the code */
++    return esym;
+ }
+ 
+ /* XXX: unify with C code output ? */
+@@ -2662,7 +2665,7 @@ ST_FUNC void asm_gen_code(ASMOperand *operands, int nb_operands,
+ #endif
+ 
+ #ifdef TCC_TARGET_I386
+-    gen_relax_asm(); /* the function is not relaxed */
++    gen_relax_asm();
+ #endif
+     /* mark all used registers */
+     memcpy(regs_allocated, clobber_regs, sizeof(regs_allocated));
+diff --git a/i386-gen.c b/i386-gen.c
+index 44d5d8a..defb59b 100644
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -974,8 +974,12 @@ ST_FUNC void gfunc_call(int nb_args)
+    symbols of the function.  The short jumps of gjmp_addr() are recorded too, for their displacements,
+    and the prologue's "sub $frame, %esp", whose immediate, known only at
+    the end, usually fits a byte or is 0.  tccdbg.c and label_pop() map
+-   their addresses with gen_relax_map().  Not done for a function with
+-   an asm statement (the assembler resolves displacements of its own) or
++   their addresses with gen_relax_map().  The code of an asm statement
++   moves with the rest, and the symbols and relocations of its labels
++   with it; when the assembler instead puts an address of the function's
++   section into the code (a branch resolved to a defined label, the
++   difference of two labels, ".", an alignment, .org), it says so with
++   gen_relax_asm_fixed() and the function is not relaxed.  Nor is one
+    with bounds checking (offsets patched later). */
+ enum { RJ_JMP, RJ_JCC, RJ_SHORT, RJ_SUB };
+ typedef struct RelaxJump {
+@@ -991,6 +995,8 @@ typedef struct RelaxJump {
+ static RelaxJump *rjumps;
+ static int nb_rjumps, nb_rjumps_alloc;
+ static int relax_off;          /* no relaxation for this function */
++static int relax_asm;          /* it has an asm statement */
++static Section *relax_sec;     /* its section, while it is compiled */
+ static int relax_rel, relax_sym; /* the relocations and symbols before it */
+ static int relax_start, relax_end, relax_saved; /* the last function */
+ 
+@@ -999,7 +1005,8 @@ static void rj_reset(void)
+     Section *sr = cur_text_section->reloc;
+     nb_rjumps = 0;
+     relax_saved = 0;
+-    relax_off = 0;
++    relax_off = relax_asm = 0;
++    relax_sec = cur_text_section;
+ #ifdef CONFIG_TCC_BCHECK
+     if (tcc_state->do_bounds_check)
+         relax_off = 1;
+@@ -1069,11 +1076,18 @@ ST_FUNC int gen_relax_map(int off)
+     return rj_map2(off, rj_index(off));
+ }
+ 
+-/* an asm statement in the function: the assembler resolves
+-   displacements of its own, the function is not relaxed */
++/* an asm statement in the function: its labels may be symbols that
++   were created before the function */
+ ST_FUNC void gen_relax_asm(void)
+ {
+-    relax_off = 1;
++    relax_asm = 1;
++}
++
++/* the assembler put an address of section sh_num into the code */
++ST_FUNC void gen_relax_asm_fixed(int sh_num)
++{
++    if (relax_sec && relax_sec->sh_num == sh_num)
++        relax_off = 1;
+ }
+ 
+ /* the bytes relaxation saved in the last function */
+@@ -1107,6 +1121,7 @@ static void relax_function(int frame)
+     ElfW(Sym) *sym;
+ 
+     relax_start = start, relax_end = end, relax_saved = 0;
++    relax_sec = NULL;
+     if (relax_off || n == 0)
+         return;
+     for (i = 0; i < n; i++) {
+@@ -1201,7 +1216,7 @@ static void relax_function(int frame)
+         for (rel = (ElfW_Rel *)(sr->data + relax_rel);
+              rel < (ElfW_Rel *)(sr->data + sr->data_offset); rel++)
+             rel->r_offset = gen_relax_map(rel->r_offset);
+-    for (sym = (ElfW(Sym) *)(symtab_section->data + relax_sym);
++    for (sym = (ElfW(Sym) *)(symtab_section->data + (relax_asm ? 0 : relax_sym));
+          sym < (ElfW(Sym) *)(symtab_section->data + symtab_section->data_offset); sym++)
+         if (sym->st_shndx == cur_text_section->sh_num)
+             sym->st_value = gen_relax_map(sym->st_value);
+diff --git a/tcc.h b/tcc.h
+index c662416..f175780 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -1694,9 +1694,11 @@ ST_FUNC int gen_relax_map(int off);
+ ST_FUNC int gen_relax_saved(void);
+ ST_FUNC void gen_relax_free(void);
+ ST_FUNC void gen_relax_asm(void);
++ST_FUNC void gen_relax_asm_fixed(int sh_num);
+ #else
+ #define gen_relax_map(off) (off)
+ #define gen_relax_saved() 0
++#define gen_relax_asm_fixed(sh_num)
+ #endif
+ ST_FUNC void gen_opi(int op);
+ ST_FUNC void gen_opf(int op);
+diff --git a/tccasm.c b/tccasm.c
+index e5d9b90..8b6c15d 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -333,6 +333,7 @@ static void asm_expr_unary(TCCState *s1, ExprValue *pe)
+         pe->v = ind;
+         pe->sym = asm_section_sym(s1, cur_text_section);
+         pe->pcrel = 0;
++        gen_relax_asm_fixed(cur_text_section->sh_num);
+         next();
+         break;
+     default:
+@@ -507,6 +508,7 @@ static inline void asm_expr_sum(TCCState *s1, ExprValue *pe)
+ 		    int f1 = asm_sym_frag(pe->sym), f2 = asm_sym_frag(e2.sym);
+ 		    pe->v += (int)(esym1->st_value - esym2->st_value);
+ 		    pe->sym = NULL;
++		    gen_relax_asm_fixed(esym1->st_shndx);
+ 		    if (f1 && f2 && f1 != f2)
+ 		        pe->late = 1; /* a jump or an alignment between */
+ 		} else if (asm_pass_resolve(pe, &e2)) {
+@@ -518,6 +520,7 @@ static inline void asm_expr_sum(TCCState *s1, ExprValue *pe)
+ 		       this actually makes the value PC-relative.  */
+ 		    pe->v += (int)(0 - v2);
+ 		    pe->pcrel = 1;
++		    gen_relax_asm_fixed(sh2);
+ 		    e2.sym = NULL;
+ 		} else {
+ cannot_relocate:
+@@ -1399,6 +1402,7 @@ static int asm_pass_resolve(ExprValue *pe, ExprValue *e2)
+         && s1 == s2) {
+         pe->v += v1 - v2;
+         pe->sym = NULL;
++        gen_relax_asm_fixed(s1);
+         return 1;
+     }
+     if (asm_pass.pass == 1) {
+@@ -1981,8 +1985,10 @@ static void asm_parse_directive1(TCCState *s1, int global)
+                 tcc_error("alignment must be a positive power of two");
+             offset = (ind + n - 1) & -n;
+             size = offset - ind;
+-            if (n > 1)
++            if (n > 1) {
+                 asm_frag_mark(sec); /* of variable size for GNU as */
++                gen_relax_asm_fixed(sec->sh_num);
++            }
+             /* the section must have a compatible alignment */
+             if (sec->sh_addralign < n)
+                 sec->sh_addralign = n;
+@@ -2433,6 +2439,7 @@ static void asm_parse_directive1(TCCState *s1, int global)
+                 n = ind;
+             }
+             asm_frag_mark(cur_text_section);
++            gen_relax_asm_fixed(cur_text_section->sh_num);
+             c = 0;
+             size = n - ind;
+             goto zero_pad;
+diff --git a/tccdbg.c b/tccdbg.c
+index 8b3effa..99f707c 100644
+--- a/tccdbg.c
++++ b/tccdbg.c
+@@ -1574,7 +1574,7 @@ ST_FUNC void tcc_debug_line_state(TCCState *s1, int *state, int restore)
+ {
+     int *v[] = { &last_line_num, &new_file, &dwarf_line.line_size,
+                  &dwarf_line.cur_file, &dwarf_line.last_file,
+-                 &dwarf_line.last_pc, &dwarf_line.last_line };
++                 &dwarf_line.last_pc, &dwarf_line.last_line, &line_evs.n };
+     int i;
+ 
+     if (!s1->do_debug)
+diff --git a/tests/tests2/284_i386_relax_asm.c b/tests/tests2/284_i386_relax_asm.c
+new file mode 100644
+index 0000000..01c67c8
+--- /dev/null
++++ b/tests/tests2/284_i386_relax_asm.c
+@@ -0,0 +1,128 @@
++/* jump relaxation (i386) in functions with asm statements: the code of
++   the asm moves with the rest, the addresses of its labels in tables
++   (absolute, and pc-relative as in the kernel's exception tables) are
++   moved with it; a branch to a label of an earlier asm statement, a call
++   resolved to an earlier function, an alignment and "." in the code keep
++   the function as it is; and the forms of the code */
++#include <stdio.h>
++
++/* how often the 'n' bytes 'pat' (bits under 'mask') occur in the code
++   of fn, up to its leave; ret: the form of the code (i386 tcc) */
++static int count(void *fn, const char *pat, const char *mask, int n)
++{
++    unsigned char *p = fn;
++    int i, j, c = 0;
++
++    for (i = 0; i < 256 && !(p[i] == 0xc9 && p[i + 1] == 0xc3); i++) {
++        for (j = 0; j < n && (p[i + j] & mask[j]) == (unsigned char)pat[j]; j++)
++            ;
++        c += j == n;
++    }
++    return c;
++}
++#define COUNT(fn, pat, mask) count((void *)fn, pat, mask, sizeof pat - 1)
++#define NEAR_JUMPS(fn) (COUNT(fn, "\x0f\x80", "\xff\xf0") + COUNT(fn, "\xe9", "\xff"))
++
++#define S1 s += k; k ^= s >> 3;
++#define S2 S1 S1
++#define S4 S2 S2
++#define S8 S4 S4
++
++/* no address in the code: relaxed */
++static int plain(int x)
++{
++    int s = 0, k = x, r;
++    if (x > 1) { S8 S4 } else { S2 }
++    __asm__ __volatile__("movl %1, %0\n\taddl $3, %0" : "=r"(r) : "r"(x));
++    if (x > 2) { S4 } else { S8 }
++    return s + k + r;
++}
++
++/* the address of an asm label in a table, used to jump to it */
++static int table_abs(int x)
++{
++    int s = 0, k = x, r = 0;
++    if (x > 1) { S8 S4 } else { S2 }
++    __asm__ __volatile__(
++        "jmp 2f\n"
++        "1: movl $42, %0\n"
++        "jmp 3f\n"
++        "2:\n"
++        ".pushsection .data\n"
++        "tbl_abs: .long 1b\n"
++        ".popsection\n"
++        "jmp *tbl_abs\n"
++        "3:\n" : "=r"(r));
++    if (x > 2) { S4 } else { S8 }
++    return s + k + r;
++}
++
++/* .long 1b - . in another section, as an exception table entry */
++static int table_rel(int x)
++{
++    int s = 0, k = x, r = 0;
++    if (x > 1) { S8 S4 } else { S2 }
++    __asm__ __volatile__(
++        "jmp 2f\n"
++        "1: movl $17, %0\n"
++        "jmp 3f\n"
++        "2:\n"
++        ".pushsection .data\n"
++        "tbl_rel: .long 1b - .\n"
++        ".popsection\n"
++        "movl $tbl_rel, %%ecx\n"
++        "addl (%%ecx), %%ecx\n"
++        "jmp *%%ecx\n"
++        "3:\n" : "=r"(r) : : "ecx");
++    if (x > 2) { S4 } else { S8 }
++    return s + k + r;
++}
++
++/* a branch to a label of an earlier asm statement */
++static int two_asms(int x)
++{
++    int s = 0, k = x, r = 0;
++    __asm__ __volatile__("jmp 2f\n1: movl $5, %0\njmp 3f\n2:\n" : "+r"(r));
++    if (x > 1) { S8 S4 } else { S2 }
++    __asm__ __volatile__("jmp 1b\n3:\n" : "+r"(r));
++    if (x > 2) { S4 } else { S8 }
++    return s + k + r;
++}
++
++/* a call to an earlier function, resolved without a relocation */
++static int seven(void) { return 7; }
++static int call_earlier(int x)
++{
++    int s = 0, k = x, r;
++    if (x > 1) { S8 S4 } else { S2 }
++    __asm__ __volatile__("call seven" : "=a"(r) : : "ecx", "edx", "memory");
++    if (x > 2) { S4 } else { S8 }
++    return s + k + r;
++}
++
++/* an alignment and "." in the code */
++static int align_dot(int x)
++{
++    int s = 0, k = x, r;
++    if (x > 1) { S8 S4 } else { S2 }
++    __asm__ __volatile__(".p2align 4\n1: movl $., %0\n\tsubl $1b, %0" : "=r"(r));
++    if (x > 2) { S4 } else { S8 }
++    return s + k + r;
++}
++
++static int form_asm(int x) { if (x) x = 3; else x = 4; __asm__ __volatile__("nop"); return x; }
++
++static void forms(void)
++{
++    printf("near jumps around asm: %d\n", NEAR_JUMPS(form_asm));
++}
++
++int main(void)
++{
++    int i;
++    forms();
++    for (i = 0; i < 4; i++)
++        printf("%d: %d %d %d %d %d %d\n", i, plain(i), table_abs(i), table_rel(i),
++               two_asms(i), call_earlier(i), align_dot(i));
++    return 0;
++}
+diff --git a/tests/tests2/284_i386_relax_asm.expect b/tests/tests2/284_i386_relax_asm.expect
+new file mode 100644
+index 0000000..d334e71
+--- /dev/null
++++ b/tests/tests2/284_i386_relax_asm.expect
+@@ -0,0 +1,5 @@
++near jumps around asm: 0
++0: 3 42 17 5 7 0
++1: 13 51 26 14 16 9
++2: 55 92 67 55 57 50
++3: 34 70 45 33 35 28
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 795128a..22e470f 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -18,7 +18,7 @@ ifeq (,$(filter i386,$(ARCH)))
+  SKIP += 186_i386_regparm_stdcall.test 187_i386_regparm_ptr_call.test
+  SKIP += 229_i386_regparm.test 230_i386_mregparm.test 231_i386_mrtd.test 232_i386_asm.test 233_i386_code16.test 235_i386_code16gcc.test
+  SKIP += 250_i386_pic.test 251_i386_asm_got.test 270_i386_asm_nops.test 281_i386_asm_quad.test
+- SKIP += 282_i386_codesize.test 283_i386_relax.test
++ SKIP += 282_i386_codesize.test 283_i386_relax.test 284_i386_relax_asm.test
+ endif
+ ifneq (,$(filter i386,$(ARCH)))
+  SKIP += 268_func_conv_ignored.test # other targets

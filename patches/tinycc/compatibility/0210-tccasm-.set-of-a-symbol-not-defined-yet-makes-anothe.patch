@@ -1,0 +1,321 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 21:29:06 +0200
+Subject: [PATCH] tccasm: .set of a symbol not defined yet makes another name
+ of it
+
+        .long a
+        .set a, b + 4
+        .long a
+
+tcc gave the second .long the absolute value 4 and no relocation, and
+the first a relocation against a, which was then an absolute symbol
+of 4; GNU as gives both a relocation against b + 4.  The Linux
+kernel's x86 boot header has ".set pecompat_fstart, setup_size", a
+symbol of the linker script, used before the .set.
+
+As with GNU as, a is now another name of b + 4 when b is not defined
+at the .set: a reference to a is one to b + 4, and the relocations
+made before the .set are moved to b at the end of the file.  There a
+gets the value of b + 4 if b has been defined meanwhile; otherwise it
+is not written, as with GNU as.  A .set of a defined value ends the
+alias; a reference before the first .set takes the first value.
+---
+ tcc.h                                 |  1 +
+ tccasm.c                              | 99 ++++++++++++++++++++++++++-
+ tccelf.c                              |  6 ++
+ tests/tests2/279_asm_set_alias.c      | 46 +++++++++++++
+ tests/tests2/279_asm_set_alias.expect |  7 ++
+ tests/tests2/Makefile                 |  6 +-
+ 6 files changed, 159 insertions(+), 6 deletions(-)
+ create mode 100644 tests/tests2/279_asm_set_alias.c
+ create mode 100644 tests/tests2/279_asm_set_alias.expect
+
+diff --git a/tcc.h b/tcc.h
+index 4192512..7553df9 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -1816,6 +1816,7 @@ ST_FUNC int asm_pass_jump(Sym *sym, int addend, int end, int *disp);
+ ST_FUNC int asm_pass_defer(void);
+ ST_FUNC int asm_pass_call(Sym *sym, int *value);
+ ST_FUNC void asm_frag_mark(Section *sec);
++ST_FUNC void asm_end_aliases(TCCState *s1, ElfSym *syms, int first_sym, char *drop);
+ ST_FUNC void asm_opcode(TCCState *s1, int opcode);
+ ST_FUNC int asm_parse_regvar(int t);
+ ST_FUNC void asm_compute_constraints(ASMOperand *operands, int nb_operands, int nb_outputs, const uint8_t *clobber_regs, int *pout_reg);
+diff --git a/tccasm.c b/tccasm.c
+index ed6e4b5..df9f5fc 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -171,6 +171,41 @@ static const char *asm_int_suffix(const char *p)
+     }
+ }
+ 
++/* ".set a, b + 4" with b not defined (yet): as with GNU as, a is
++   another name of b + 4, also when b is defined later.  A reference to
++   a after the .set is one to b + 4; relocations against a made before
++   it are moved to b at the end of the file (asm_end_aliases()).  The
++   table is kept by ELF symbol index; an entry with no target (a
++   redefinition) ends the alias.  As with GNU as, a reference before
++   the first .set takes the first value. */
++typedef struct AsmAlias { int sym, target; addr_t off; Sym *tsym; } AsmAlias;
++static AsmAlias *asm_aliases;
++static int nb_asm_aliases;
++
++static void asm_alias_set(int sym, Sym *tsym, addr_t off)
++{
++    AsmAlias *a;
++    if (!tsym && !nb_asm_aliases)
++        return;
++    if ((nb_asm_aliases & 15) == 0)
++        asm_aliases = tcc_realloc(asm_aliases,
++            (nb_asm_aliases + 16) * sizeof *asm_aliases);
++    a = &asm_aliases[nb_asm_aliases++];
++    a->sym = sym, a->target = tsym ? tsym->c : 0, a->off = off, a->tsym = tsym;
++}
++
++/* the last entry of a symbol, or its first */
++static AsmAlias *asm_alias_find(int sym, int first)
++{
++    int i, n = nb_asm_aliases;
++    for (i = 0; i < n; i++) {
++        AsmAlias *a = &asm_aliases[first ? i : n - 1 - i];
++        if (a->sym == sym)
++            return a->target ? a : NULL;
++    }
++    return NULL;
++}
++
+ /* GNU as computes a difference of two labels while it reads only when
+    both are defined and no item of variable size is between them: a jmp
+    or jcc that it relaxes, an alignment, a .org.  The others it knows
+@@ -306,14 +341,23 @@ static void asm_expr_unary(TCCState *s1, ExprValue *pe)
+             /* label case : if the label was not found, add one */
+ 	    sym = get_asm_sym(tok, NULL);
+ 	    esym = elfsym(sym);
++            pe->v = 0;
++            if (esym && nb_asm_aliases) {
++                AsmAlias *al = asm_alias_find(sym->c, 0);
++                if (al) {
++                    /* ".set a, b + 4" with b undefined then: b + 4 */
++                    pe->v = al->off;
++                    sym = al->tsym;
++                    esym = elfsym(sym);
++                }
++            }
+             if (esym && esym->st_shndx == SHN_ABS) {
+                 /* if absolute symbol, no need to put a symbol value */
+-                pe->v = esym->st_value;
++                pe->v += esym->st_value;
+                 pe->sym = NULL;
+ 		pe->pcrel = 0;
+                 pe->late = asm_sym_frag(sym) < 0; /* ".set d, b - a" */
+             } else {
+-                pe->v = 0;
+                 pe->sym = sym;
+ 		pe->pcrel = 0;
+             }
+@@ -689,6 +733,50 @@ static void set_reg_alias(int v, int reg)
+ 
+ /* Set the value of LABEL to that of some expression (possibly
+    involving other symbols).  LABEL can be overwritten later still.  */
++/* at the end of the file, before its symbols are written: an alias gets
++   the value of its target, or is dropped if that is not defined, and
++   the relocations against it are moved to the target */
++ST_FUNC void asm_end_aliases(TCCState *s1, ElfSym *syms, int first_sym, char *drop)
++{
++    Section *symtab = s1->symtab;
++    ElfSym *a, *t;
++    AsmAlias *al;
++    int i;
++
++    for (i = 0; i < nb_asm_aliases; i++) {
++        al = &asm_aliases[i];
++        if (al != asm_alias_find(al->sym, 0))
++            continue;
++        a = &syms[al->sym - first_sym];
++        t = al->target < first_sym ? (ElfSym *)symtab->data + al->target
++            : &syms[al->target - first_sym];
++        if (t->st_shndx == SHN_UNDEF)
++            drop[al->sym - first_sym] = 1;
++        else
++            a->st_shndx = t->st_shndx, a->st_value = t->st_value + al->off;
++    }
++    for (i = 1; nb_asm_aliases && i < s1->nb_sections; i++) {
++        Section *sr = s1->sections[i];
++        ElfW_Rel *rel;
++        if (sr->sh_type != SHT_RELX || sr->link != symtab)
++            continue;
++        for_each_elem(sr, 0, rel, ElfW_Rel) {
++            int type = ELFW(R_TYPE)(rel->r_info);
++            int si = ELFW(R_SYM)(rel->r_info);
++            if (si < first_sym || !(al = asm_alias_find(si, 1)))
++                continue;
++            rel->r_info = ELFW(R_INFO)(al->target, type);
++#if SHT_RELX == SHT_RELA
++            rel->r_addend += al->off;
++#else
++            add32le(s1->sections[sr->sh_info]->data + rel->r_offset, al->off);
++#endif
++        }
++    }
++    tcc_free(asm_aliases);
++    asm_aliases = NULL, nb_asm_aliases = 0;
++}
++
+ static Sym* set_symbol(TCCState *s1, int label)
+ {
+     long n;
+@@ -713,11 +801,14 @@ static Sym* set_symbol(TCCState *s1, int label)
+ #endif
+     asm_expr(s1, &e);
+     n = e.v;
++    if (e.sym && !elfsym(e.sym))
++        put_extern_sym2(e.sym, SHN_UNDEF, 0, 0, 1);
+     esym = elfsym(e.sym);
+     if (esym)
+ 	n += esym->st_value;
+     sym = asm_new_label1(s1, label, 2, esym ? esym->st_shndx : SHN_ABS, n);
+     elfsym(sym)->st_other |= ST_ASM_SET;
++    asm_alias_set(sym->c, esym && esym->st_shndx == SHN_UNDEF ? e.sym : NULL, n);
+     /* where its value is: the item of the label, or a late difference */
+     asm_set_frag(sym, e.late ? -1 : e.sym ? asm_sym_frag(e.sym) : 0);
+     return sym;
+@@ -1086,7 +1177,7 @@ static struct {
+     char *str;          /* an input file in memory, as at the start */
+     /* the state at the start, for the next pass */
+     unsigned long *offsets, *data_ends, *frags;
+-    int nb_sections, nb_syms, ind, macro_count, dbg[8];
++    int nb_sections, nb_syms, ind, macro_count, nb_aliases, dbg[8];
+     Section *text, *last_text;
+ #if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
+     int seg_size, code16gcc;
+@@ -1356,6 +1447,7 @@ static void asm_pass_start(TCCState *s1)
+     asm_pass.text = cur_text_section;
+     asm_pass.last_text = last_text_section;
+     asm_pass.macro_count = asm_macro_count;
++    asm_pass.nb_aliases = nb_asm_aliases;
+     asm_pass.macros = asm_macros;
+     tcc_debug_line_state(s1, asm_pass.dbg, 0);
+ #if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
+@@ -1410,6 +1502,7 @@ static void asm_pass_rollback(TCCState *s1)
+     last_text_section = asm_pass.last_text;
+     /* the same names from \@ */
+     asm_macro_count = asm_pass.macro_count;
++    nb_asm_aliases = asm_pass.nb_aliases;
+     tcc_debug_line_state(s1, asm_pass.dbg, 1);
+ #if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
+     s1->seg_size = asm_pass.seg_size;
+diff --git a/tccelf.c b/tccelf.c
+index 41ea658..8a1e017 100644
+--- a/tccelf.c
++++ b/tccelf.c
+@@ -236,6 +236,12 @@ ST_FUNC void tccelf_end_file(TCCState *s1)
+     tr = tcc_mallocz(nb_syms * sizeof *tr);
+     secsym = tcc_mallocz(s1->nb_sections * sizeof *secsym);
+     label = asm_local_labels(s1, syms, nb_syms, first_sym);
++#ifdef CONFIG_TCC_ASM
++    /* ".set a, b" with b not defined then: relocations against b */
++    if (!label)
++        label = tcc_mallocz(nb_syms);
++    asm_end_aliases(s1, syms, first_sym, label);
++#endif
+ 
+     for (i = 0; i < nb_syms; ++i) {
+         ElfSym *sym = syms + i;
+diff --git a/tests/tests2/279_asm_set_alias.c b/tests/tests2/279_asm_set_alias.c
+new file mode 100644
+index 0000000..c2b964f
+--- /dev/null
++++ b/tests/tests2/279_asm_set_alias.c
+@@ -0,0 +1,46 @@
++/* ".set a, b + 4" with b not defined then: a is another name of b + 4,
++   as with GNU as, also for a reference before the .set and when b is
++   defined later */
++#include <stdio.h>
++
++#ifdef __x86_64__
++# define PTR ".quad "
++#else
++# define PTR ".long "
++#endif
++
++extern int *p279[6];
++extern char *pf279[2];
++
++/* referenced before the asm: undefined there */
++int g279(int x) { return printf("%d\n", x); }
++
++__asm__(".pushsection .data.t279,\"aw\",@progbits\n"
++        "p279: " PTR "a279\n"           /* before the .set */
++        ".set a279, v279 + 4\n"
++        PTR "a279\n"                    /* after it */
++        ".set c279, a279 + 4\n"
++        PTR "c279\n"                    /* an alias of an alias */
++        PTR "d279\n"
++        ".set d279, a279 - 4\n"
++        PTR "e279\n"
++        ".set e279, v279\n"             /* the first .set counts before */
++        PTR "e279\n"
++        ".set e279, 0\n"                /* not an alias any more */
++        "pf279: " PTR "f279, f279\n"
++        ".set f279, printf\n"           /* a symbol of another file */
++        ".popsection");
++
++int v279[3] = { 1, 2, 3 };              /* defined after the .set */
++
++int main(void)
++{
++    g279(*p279[0]);
++    g279(*p279[1]);
++    g279(*p279[2]);
++    g279(*p279[3]);
++    g279(*p279[4]);
++    g279(*p279[5]);
++    g279(pf279[0] == (char *)printf && pf279[1] == (char *)printf);
++    return 0;
++}
+diff --git a/tests/tests2/279_asm_set_alias.expect b/tests/tests2/279_asm_set_alias.expect
+new file mode 100644
+index 0000000..3eddabb
+--- /dev/null
++++ b/tests/tests2/279_asm_set_alias.expect
+@@ -0,0 +1,7 @@
++2
++2
++3
++1
++1
++1
++1
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 8b1d44d..c84b601 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -45,7 +45,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
+- SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test # x86 asm
++ SKIP += 234_asm_word_sym.test 267_asm_label_decl.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 279_asm_set_alias.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test 247_asm_local_label_reloc.test 252_asm_visibility.test 254_asm_plt_gotpcrel.test # x86 asm
+  SKIP += 255_output_asm.test 256_output_asm_text.test # -S on x86 only
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf
+@@ -90,7 +90,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 212_builtin_trap.test # fork
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+  SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
+- SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 278_x86_64_quad_pcrel.test # ELF sections
++ SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 278_x86_64_quad_pcrel.test 279_asm_set_alias.test # ELF sections
+  SKIP += 257_int128.test # no __int128
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+@@ -106,7 +106,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 266_x86_64_reloc32.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
+- SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 278_x86_64_quad_pcrel.test # ELF sections
++ SKIP += 265_dwarf_line_end.test 269_asm_nops.test 271_asm_later_labels.test 273_asm_jump_relax.test 274_asm_late_diff.test 275_asm_org_fill.test 276_asm_branch_reloc.test 277_asm_file_strings.test 278_x86_64_quad_pcrel.test 279_asm_set_alias.test # ELF sections
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+ endif
+ ifeq ($(CONFIG_pie),yes)

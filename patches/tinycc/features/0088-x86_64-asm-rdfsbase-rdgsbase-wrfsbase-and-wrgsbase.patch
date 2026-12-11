@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 17:09:39 +0200
+Subject: [PATCH] x86_64-asm: rdfsbase, rdgsbase, wrfsbase and wrgsbase
+
+F3 0F AE /0 to /3 on a 32 or 64-bit register.
+---
+ tests/tests2/159_x86_64_asm.c      | 8 +++++++-
+ tests/tests2/159_x86_64_asm.expect | 6 ++++++
+ x86_64-asm.h                       | 8 ++++++++
+ 3 files changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 06b6be7..50c1a3a 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -65,7 +65,13 @@
+     I(xsavec, "xsavec (%rdx)") \
+     I(xsavec64, "xsavec64 (%r12)") \
+     I(xsaves, "xsaves (%rbx)") \
+-    I(xsaves64, "xsaves64 (%rbx)")
++    I(xsaves64, "xsaves64 (%rbx)") \
++    I(rdfsbase1, "rdfsbase %eax") \
++    I(rdfsbase2, "rdfsbase %r8") \
++    I(rdgsbase, "rdgsbase %rcx") \
++    I(wrfsbase, "wrfsbase %r15") \
++    I(wrgsbase1, "wrgsbase %edx") \
++    I(wrgsbase2, "wrgsbase %rdx")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index a00ece0..70d30ee 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -55,3 +55,9 @@ xsavec (%rdx): 0f c7 22
+ xsavec64 (%r12): 49 0f c7 24 24
+ xsaves (%rbx): 0f c7 2b
+ xsaves64 (%rbx): 48 0f c7 2b
++rdfsbase %eax: f3 0f ae c0
++rdfsbase %r8: f3 49 0f ae c0
++rdgsbase %rcx: f3 48 0f ae c9
++wrfsbase %r15: f3 49 0f ae d7
++wrgsbase %edx: f3 0f ae da
++wrgsbase %rdx: f3 48 0f ae da
+diff --git a/x86_64-asm.h b/x86_64-asm.h
+index 4e63a12..f13d0b1 100644
+--- a/x86_64-asm.h
++++ b/x86_64-asm.h
+@@ -389,6 +389,14 @@ ALT(DEF_ASM_OP1(fstsw, 0xdd, 7, OPC_MODRM | OPC_FWAIT, OPT_EA ))
+        problem with TCC, we don't use extended registers.  */
+     DEF_ASM_OP1(fxsaveq, 0x0fae, 0, OPC_MODRM | OPC_48, OPT_EA )
+     DEF_ASM_OP1(fxrstorq, 0x0fae, 1, OPC_MODRM | OPC_48, OPT_EA )
++    DEF_ASM_OP1(rdfsbase, 0xf30fae, 0, OPC_MODRM, OPT_REG32)
++ALT(DEF_ASM_OP1(rdfsbase, 0xf30fae, 0, OPC_MODRM | OPC_48, OPT_REG64))
++    DEF_ASM_OP1(rdgsbase, 0xf30fae, 1, OPC_MODRM, OPT_REG32)
++ALT(DEF_ASM_OP1(rdgsbase, 0xf30fae, 1, OPC_MODRM | OPC_48, OPT_REG64))
++    DEF_ASM_OP1(wrfsbase, 0xf30fae, 2, OPC_MODRM, OPT_REG32)
++ALT(DEF_ASM_OP1(wrfsbase, 0xf30fae, 2, OPC_MODRM | OPC_48, OPT_REG64))
++    DEF_ASM_OP1(wrgsbase, 0xf30fae, 3, OPC_MODRM, OPT_REG32)
++ALT(DEF_ASM_OP1(wrgsbase, 0xf30fae, 3, OPC_MODRM | OPC_48, OPT_REG64))
+     DEF_ASM_OP1(xsave, 0x0fae, 4, OPC_MODRM, OPT_EA)
+     DEF_ASM_OP1(xsave64, 0x0fae, 4, OPC_MODRM | OPC_48, OPT_EA)
+     DEF_ASM_OP1(xrstor, 0x0fae, 5, OPC_MODRM, OPT_EA)

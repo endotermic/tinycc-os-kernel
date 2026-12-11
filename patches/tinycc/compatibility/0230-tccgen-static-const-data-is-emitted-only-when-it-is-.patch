@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 10:09:38 +0200
+Subject: [PATCH] tccgen: static const data is emitted only when it is used
+
+    static const struct ops ops = { undefined_fn };
+
+made the link fail although nothing uses ops.  gcc drops it, and code
+relies on that: a table of functions some of which exist only in
+another configuration, passed only to a stub that does nothing.
+
+At file scope a static const object of complete type, declared the
+first time and without attributes that need it (section, used, alias,
+asm label), now keeps its initializer as tokens and is emitted with
+the static functions at the end of the unit, when something refers
+to it.
+---
+ tccgen.c                                   | 46 ++++++++++++++++++++--
+ tests/tests2/293_unused_static_data.c      | 33 ++++++++++++++++
+ tests/tests2/293_unused_static_data.expect |  3 ++
+ 3 files changed, 79 insertions(+), 3 deletions(-)
+ create mode 100644 tests/tests2/293_unused_static_data.c
+ create mode 100644 tests/tests2/293_unused_static_data.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 9553204..a7147e7 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -9832,8 +9832,17 @@ static void gen_inline_functions(TCCState *s)
+                 tccpp_putfile(fn->filename);
+                 begin_macro(fn->func_str, 1);
+                 next();
+-                cur_text_section = fn->sec;
+-                gen_function(sym);
++                if ((sym->type.t & VT_BTYPE) == VT_FUNC) {
++                    cur_text_section = fn->sec;
++                    gen_function(sym);
++                } else {
++                    /* data (see defer_data()) */
++                    AttributeDef ad = {0};
++                    CType type = sym->type;
++                    ad.a = sym->a;
++                    type.t &= ~VT_EXTERN;
++                    decl_initializer_alloc(&type, &ad, sym->r, 1, sym->v, VT_CONST);
++                }
+                 end_macro();
+ 
+                 inline_generated = 1;
+@@ -9843,6 +9852,35 @@ static void gen_inline_functions(TCCState *s)
+     tcc_close();
+ }
+ 
++/* "static const T x = ...;" at file scope is emitted only when used,
++   like a static function: gcc drops it otherwise, and code relies on it (a
++   table of functions that exist only in another configuration).  Only for
++   a complete type, as the first declaration, without attributes that need
++   it. */
++static int defer_data(CType *type, AttributeDef *ad, int r, int v)
++{
++    CType *tp = type, t;
++    struct InlineFunc *fn;
++    int align;
++
++    while ((tp->t & (VT_BTYPE|VT_ARRAY)) == (VT_PTR|VT_ARRAY))
++        tp = &tp->ref->type;
++    if (!(type->t & VT_STATIC) || (type->t & VT_TLS)
++        || (tp->t & (VT_CONSTANT | VT_VOLATILE)) != VT_CONSTANT
++        || ad->section || ad->f.func_used || ad->alias_target || ad->asm_label
++        || sym_find(v) || type_size(type, &align) < 0)
++        return 0;
++    t = *type;
++    t.t |= VT_EXTERN;
++    fn = tcc_mallocz(sizeof *fn + strlen(file->filename));
++    strcpy(fn->filename, file->filename);
++    fn->sym = external_sym(v, &t, r, ad);
++    fn->is_static = 1;
++    dynarray_add(&tcc_state->inline_fns, &tcc_state->nb_inline_fns, fn);
++    skip_or_save_block(&fn->func_str);
++    return 1;
++}
++
+ static void free_inline_functions(TCCState *s)
+ {
+     int i;
+@@ -10170,7 +10208,9 @@ static int decl(int l)
+                         else if (l == VT_CONST)
+                             /* uninitialized global variables may be overridden */
+                             type.t |= VT_EXTERN;
+-                        decl_initializer_alloc(&type, &ad, r, has_init, v, l);
++                        if (!(has_init && l == VT_CONST
++                              && defer_data(&type, &ad, r, v)))
++                            decl_initializer_alloc(&type, &ad, r, has_init, v, l);
+                     }
+ 
+                     if (ad.alias_target && l == VT_CONST) {
+diff --git a/tests/tests2/293_unused_static_data.c b/tests/tests2/293_unused_static_data.c
+new file mode 100644
+index 0000000..47dfd2a
+--- /dev/null
++++ b/tests/tests2/293_unused_static_data.c
+@@ -0,0 +1,33 @@
++/* "static const" data that nothing uses is not emitted, so what its
++   initializer names need not exist */
++#include <stdio.h>
++#include <stdint.h>
++
++extern int undefined_fn(void);
++extern int undefined_var;
++
++struct ops { int (*fn)(void); const char *name; };
++
++static const struct ops unused = { undefined_fn, "unused" };
++static const struct ops unused_tab[2] = { { undefined_fn }, { 0, "x" } };
++static const struct ops sized = { undefined_fn }; /* only in sizeof */
++static const int *const unused_ptr = &undefined_var;
++
++static int one(void) { return 1; }
++static const struct ops used = { one, "used" };
++static const struct ops *const chain[1] = { &used }; /* used through chain */
++static const struct ops only_chain = { one, "chain" };
++static const struct ops *const chain2[1] = { &only_chain };
++static const char str[6] = { "hello" };
++static const struct { int n; int a[]; } flex = { 3, { 7, 8, 9 } };
++static const int aligned[2] __attribute__((aligned(64))) = { 1, 2 };
++
++static const struct ops *get(void) { return chain2[0]; }
++
++int main(void)
++{
++    printf("%d %s\n", chain[0]->fn(), chain[0]->name);
++    printf("%s %s %d\n", get()->name, str, sizeof(sized) == sizeof(struct ops));
++    printf("%d %d %d\n", flex.n, flex.a[2], (int)((uintptr_t)aligned % 64));
++    return 0;
++}
+diff --git a/tests/tests2/293_unused_static_data.expect b/tests/tests2/293_unused_static_data.expect
+new file mode 100644
+index 0000000..40e41f6
+--- /dev/null
++++ b/tests/tests2/293_unused_static_data.expect
+@@ -0,0 +1,3 @@
++1 used
++chain hello 1
++3 9 0

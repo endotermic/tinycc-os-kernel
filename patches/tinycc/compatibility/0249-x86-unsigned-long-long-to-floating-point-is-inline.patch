@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 12:41:28 +0200
+Subject: [PATCH] x86: unsigned long long to floating point is inline
+
+    double f(unsigned long long x) { return x; }
+
+called __floatundidf (__floatundisf for float, __floatundixf for long
+double), which freestanding code such as the Linux kernel does not
+have (amdgpu's display code converts u64 to double).  The x87 long
+double holds any unsigned long long exactly: hi * 2^32 + lo is
+computed as one, then rounded once to the type, as gcc's code does.
+---
+ tccgen.c                             | 41 +++++++++++++++++++++++++-
+ tests/tests2/312_u64_to_float.c      | 44 ++++++++++++++++++++++++++++
+ tests/tests2/312_u64_to_float.expect | 15 ++++++++++
+ tests/tests2/Makefile                |  2 +-
+ 4 files changed, 100 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/312_u64_to_float.c
+ create mode 100644 tests/tests2/312_u64_to_float.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 68be5b5..aef211d 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -3691,12 +3691,51 @@ op_err:
+ #if defined TCC_TARGET_ARM64 || defined TCC_TARGET_RISCV64 || defined TCC_TARGET_ARM
+ #define gen_cvt_itof1 gen_cvt_itof
+ #else
++#if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
++/* the constant 2^n of the floating point type t */
++static void vpush_pow2(int t, int n)
++{
++    CType ct;
++    CValue cv;
++    ct.t = t;
++    ct.ref = NULL;
++    if (t == VT_LDOUBLE)
++        cv.ld = ldexp(1.0, n);
++    else
++        cv.d = ldexp(1.0, n);
++    vsetc(&ct, VT_CONST, &cv);
++}
++#if LDOUBLE_SIZE != 8
++/* the x87 long double holds any unsigned long long exactly */
++#define CVT_U64_X87
++#endif
++#endif
++
+ /* generic itof for unsigned long long case */
+ static void gen_cvt_itof1(int t)
+ {
+     if ((vtop->type.t & (VT_BTYPE | VT_UNSIGNED)) == 
+         (VT_LLONG | VT_UNSIGNED)) {
+-
++#ifdef CVT_U64_X87
++        /* inline, as with gcc: hi * 2^32 + lo as a long double, exact,
++           then one rounding to t */
++        gv_dup();
++        vpush64(VT_LLONG | VT_UNSIGNED, 0xffffffff);
++        gen_op('&');                    /* x lo */
++        vswap();
++        vpushi(32);
++        gen_op(TOK_SHR);                /* lo hi */
++        gen_cast_s(VT_LLONG);
++        gen_cast_s(VT_LDOUBLE);
++        vpush_pow2(VT_LDOUBLE, 32);
++        gen_op('*');
++        vswap();
++        gen_cast_s(VT_LLONG);
++        gen_cast_s(VT_LDOUBLE);
++        gen_op('+');
++        gen_cast_s(t);
++        return;
++#endif
+         if (t == VT_FLOAT)
+             vpush_helper_func(TOK___floatundisf);
+ #if LDOUBLE_SIZE != 8
+diff --git a/tests/tests2/312_u64_to_float.c b/tests/tests2/312_u64_to_float.c
+new file mode 100644
+index 0000000..970072e
+--- /dev/null
++++ b/tests/tests2/312_u64_to_float.c
+@@ -0,0 +1,44 @@
++/* unsigned long long to floating point is inline on x86, as with gcc:
++   the helpers are not called; one rounding */
++#include <stdlib.h>
++#include <stdio.h>
++#include <string.h>
++
++float __floatundisf(unsigned long long a) { abort(); return 0; }
++double __floatundidf(unsigned long long a) { abort(); return 0; }
++long double __floatundixf(unsigned long long a) { abort(); return 0; }
++
++static void put(unsigned long long x, int last)
++{
++    char b[17];
++    int i;
++    for (i = 15; i >= 0; i--, x >>= 4)
++        b[i] = "0123456789abcdef"[x & 15];
++    b[16] = last ? '\n' : ' ';
++    fwrite(b, 1, 17, stdout);
++}
++
++static volatile unsigned long long v[] = {
++    0, 1, 0x7fffffff, 0xffffffff, 0x100000001ULL, 0x7fffffffffffffffULL,
++    0x8000000000000000ULL, 0x8000008000000000ULL, 0x8000018000000000ULL,
++    0x80000000000004ffULL, 0x8000000000000c00ULL, 0xfffffffffffff7ffULL,
++    0xffffff7fffffffffULL, 0xffffffffffffffffULL, 0x123456789abcdef1ULL,
++};
++
++int main(void)
++{
++    unsigned i;
++
++    for (i = 0; i < sizeof v / sizeof v[0]; i++) {
++        unsigned long long x = v[i], dbits, lbits;
++        volatile float f = x;
++        volatile double d = x;
++        volatile long double ld = x;
++        unsigned fbits;
++        memcpy(&fbits, (void *)&f, 4);
++        memcpy(&dbits, (void *)&d, 8);
++        memcpy(&lbits, (void *)&ld, 8); /* the x87 mantissa */
++        put(fbits, 0), put(dbits, 0), put(lbits, 1);
++    }
++    return 0;
++}
+diff --git a/tests/tests2/312_u64_to_float.expect b/tests/tests2/312_u64_to_float.expect
+new file mode 100644
+index 0000000..c1ec1db
+--- /dev/null
++++ b/tests/tests2/312_u64_to_float.expect
+@@ -0,0 +1,15 @@
++0000000000000000 0000000000000000 0000000000000000
++000000003f800000 3ff0000000000000 8000000000000000
++000000004f000000 41dfffffffc00000 fffffffe00000000
++000000004f800000 41efffffffe00000 ffffffff00000000
++000000004f800000 41f0000000100000 8000000080000000
++000000005f000000 43e0000000000000 fffffffffffffffe
++000000005f000000 43e0000000000000 8000000000000000
++000000005f000000 43e0000010000000 8000008000000000
++000000005f000002 43e0000030000000 8000018000000000
++000000005f000000 43e0000000000001 80000000000004ff
++000000005f000000 43e0000000000002 8000000000000c00
++000000005f800000 43efffffffffffff fffffffffffff7ff
++000000005f7fffff 43effffff0000000 ffffff7fffffffff
++000000005f800000 43f0000000000000 ffffffffffffffff
++000000005d91a2b4 43b23456789abcdf 91a2b3c4d5e6f788
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 323eb84..3b67703 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -50,7 +50,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 255_output_asm.test 256_output_asm_text.test # -S on x86 only
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf
+- SKIP += 308_inline_memcpy.test # x86 code
++ SKIP += 308_inline_memcpy.test 312_u64_to_float.test # x86 code
+  SKIP += 225_asm_flag_output.test # x86 asm
+  SKIP += 227_asm_x87.test # x86 asm
+  SKIP += 228_asm_constraint_X.test # x86 asm

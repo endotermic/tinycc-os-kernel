@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 17:09:33 +0200
+Subject: [PATCH] x86_64-asm: xsave, xrstor, xsaveopt, xsavec, xsaves, xrstors
+
+With their 64-bit forms, which have REX.W as fxsaveq.
+---
+ tests/tests2/159_x86_64_asm.c      | 14 +++++++++++++-
+ tests/tests2/159_x86_64_asm.expect | 12 ++++++++++++
+ x86_64-asm.h                       | 12 ++++++++++++
+ 3 files changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 931c6b7..06b6be7 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -53,7 +53,19 @@
+     I(invpcid1, "invpcid (%rax),%rcx") \
+     I(invpcid2, "invpcid 8(%r9),%r10") \
+     I(clflushopt, "clflushopt (%rdi)") \
+-    I(clwb, "clwb 64(%r8)")
++    I(clwb, "clwb 64(%r8)") \
++    I(xsave, "xsave (%rdi)") \
++    I(xsave64, "xsave64 (%r9)") \
++    I(xrstor, "xrstor 8(%rsi)") \
++    I(xrstor64, "xrstor64 (%rdi)") \
++    I(xsaveopt, "xsaveopt (%rax)") \
++    I(xsaveopt64, "xsaveopt64 (%rax)") \
++    I(xrstors, "xrstors (%rcx)") \
++    I(xrstors64, "xrstors64 (%rcx)") \
++    I(xsavec, "xsavec (%rdx)") \
++    I(xsavec64, "xsavec64 (%r12)") \
++    I(xsaves, "xsaves (%rbx)") \
++    I(xsaves64, "xsaves64 (%rbx)")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 01d9f1b..a00ece0 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -43,3 +43,15 @@ invpcid (%rax),%rcx: 66 0f 38 82 08
+ invpcid 8(%r9),%r10: 66 45 0f 38 82 51 08
+ clflushopt (%rdi): 66 0f ae 3f
+ clwb 64(%r8): 66 41 0f ae 70 40
++xsave (%rdi): 0f ae 27
++xsave64 (%r9): 49 0f ae 21
++xrstor 8(%rsi): 0f ae 6e 08
++xrstor64 (%rdi): 48 0f ae 2f
++xsaveopt (%rax): 0f ae 30
++xsaveopt64 (%rax): 48 0f ae 30
++xrstors (%rcx): 0f c7 19
++xrstors64 (%rcx): 48 0f c7 19
++xsavec (%rdx): 0f c7 22
++xsavec64 (%r12): 49 0f c7 24 24
++xsaves (%rbx): 0f c7 2b
++xsaves64 (%rbx): 48 0f c7 2b
+diff --git a/x86_64-asm.h b/x86_64-asm.h
+index eb146e0..4e63a12 100644
+--- a/x86_64-asm.h
++++ b/x86_64-asm.h
+@@ -389,6 +389,18 @@ ALT(DEF_ASM_OP1(fstsw, 0xdd, 7, OPC_MODRM | OPC_FWAIT, OPT_EA ))
+        problem with TCC, we don't use extended registers.  */
+     DEF_ASM_OP1(fxsaveq, 0x0fae, 0, OPC_MODRM | OPC_48, OPT_EA )
+     DEF_ASM_OP1(fxrstorq, 0x0fae, 1, OPC_MODRM | OPC_48, OPT_EA )
++    DEF_ASM_OP1(xsave, 0x0fae, 4, OPC_MODRM, OPT_EA)
++    DEF_ASM_OP1(xsave64, 0x0fae, 4, OPC_MODRM | OPC_48, OPT_EA)
++    DEF_ASM_OP1(xrstor, 0x0fae, 5, OPC_MODRM, OPT_EA)
++    DEF_ASM_OP1(xrstor64, 0x0fae, 5, OPC_MODRM | OPC_48, OPT_EA)
++    DEF_ASM_OP1(xsaveopt, 0x0fae, 6, OPC_MODRM, OPT_EA)
++    DEF_ASM_OP1(xsaveopt64, 0x0fae, 6, OPC_MODRM | OPC_48, OPT_EA)
++    DEF_ASM_OP1(xrstors, 0x0fc7, 3, OPC_MODRM, OPT_EA)
++    DEF_ASM_OP1(xrstors64, 0x0fc7, 3, OPC_MODRM | OPC_48, OPT_EA)
++    DEF_ASM_OP1(xsavec, 0x0fc7, 4, OPC_MODRM, OPT_EA)
++    DEF_ASM_OP1(xsavec64, 0x0fc7, 4, OPC_MODRM | OPC_48, OPT_EA)
++    DEF_ASM_OP1(xsaves, 0x0fc7, 5, OPC_MODRM, OPT_EA)
++    DEF_ASM_OP1(xsaves64, 0x0fc7, 5, OPC_MODRM | OPC_48, OPT_EA)
+ 
+     /* segments */
+     DEF_ASM_OP2(arpl, 0x63, 0, OPC_MODRM, OPT_REG16, OPT_REG16 | OPT_EA)

@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 14:46:33 +0200
+Subject: [PATCH] tccpp: __VA_OPT__
+
+C23's __VA_OPT__(...) gives its content when the variable argument
+has tokens after macro expansion, and nothing (a placemarker next to
+##) when it has none, as gcc.  Linux's xe driver uses it in
+IF_ARGS().  The expansion of an argument is now a function.
+---
+ tccpp.c                        | 70 ++++++++++++++++++++++++++++------
+ tcctok.h                       |  1 +
+ tests/tests2/202_va_opt.c      | 37 ++++++++++++++++++
+ tests/tests2/202_va_opt.expect | 10 +++++
+ 4 files changed, 106 insertions(+), 12 deletions(-)
+ create mode 100644 tests/tests2/202_va_opt.c
+ create mode 100644 tests/tests2/202_va_opt.expect
+
+diff --git a/tccpp.c b/tccpp.c
+index d29977d..c7f1b73 100644
+--- a/tccpp.c
++++ b/tccpp.c
+@@ -2988,6 +2988,23 @@ static int macro_subst(
+ 
+ /* substitute arguments in replacement lists in macro_str by the values in
+    args (field d) and return allocated string */
++/* the macro expansion of an argument */
++static const int *arg_expanded(Sym **nested_list, Sym *s)
++{
++    if (!s->e) {
++        /* Expand arguments tokens and store them.  In most
++           cases we could also re-expand each argument if
++           used multiple times, but not if the argument
++           contains the __COUNTER__ macro.  */
++        TokenString str2;
++        tok_str_new(&str2);
++        macro_subst(&str2, nested_list, s->d);
++        tok_str_add(&str2, TOK_EOF);
++        s->e = str2.str;
++    }
++    return s->e;
++}
++
+ static int *macro_arg_subst(Sym **nested_list, const int *macro_str, Sym *args)
+ {
+     int t, t0, t1, t2, n;
+@@ -3046,6 +3063,46 @@ static int *macro_arg_subst(Sym **nested_list, const int *macro_str, Sym *args)
+             } else {
+                 expect("macro parameter after '#'");
+             }
++        } else if (t == TOK___VA_OPT__ && args && args->type.t) {
++            /* __VA_OPT__(...): the content if the variable argument
++               has tokens after expansion, else nothing */
++            const int *p, *q;
++            int *opt, depth = 0;
++            do t = *macro_str++; while (t == ' ');
++            if (t != '(')
++                expect("'(' after __VA_OPT__");
++            for (p = q = macro_str;; q = p) {
++                TOK_GET(&t2, &p, &cval);
++                if (!t2)
++                    expect("')'");
++                if (t2 == '(')
++                    ++depth;
++                else if (t2 == ')' && depth-- == 0)
++                    break;
++            }
++            n = q - macro_str;
++            opt = tal_realloc(&tokstr_alloc, NULL, (n + 1) * sizeof(int));
++            memcpy(opt, macro_str, n * sizeof(int));
++            opt[n] = 0;
++            macro_str = p;
++            st = arg_expanded(nested_list, args);
++            while (*st == ' ' || *st == TOK_PLCHLDR)
++                ++st;
++            if (*st != TOK_EOF) {
++                int *sub = macro_arg_subst(nested_list, opt, args);
++                for (st = sub; *st; ) {
++                    TOK_GET(&t2, &st, &cval);
++                    tok_str_add2(&str, t2, &cval);
++                }
++                tok_str_free_str(sub);
++            } else {
++                /* a placemarker for a ## next to it */
++                for (n = 0; macro_str[n] == ' '; ++n)
++                    ;
++                if (t1 == TOK_PPJOIN || macro_str[n] == TOK_PPJOIN)
++                    tok_str_add(&str, TOK_PLCHLDR);
++            }
++            tok_str_free_str(opt);
+         } else if (t >= TOK_IDENT) {
+             s = sym_find2(args, t);
+             if (s) {
+@@ -3076,18 +3133,7 @@ static int *macro_arg_subst(Sym **nested_list, const int *macro_str, Sym *args)
+                     }
+                 } else {
+             add_var:
+-		    if (!s->e) {
+-			/* Expand arguments tokens and store them.  In most
+-			   cases we could also re-expand each argument if
+-			   used multiple times, but not if the argument
+-			   contains the __COUNTER__ macro.  */
+-			TokenString str2;
+-			tok_str_new(&str2);
+-			macro_subst(&str2, nested_list, st);
+-			tok_str_add(&str2, TOK_EOF);
+-			s->e = str2.str;
+-		    }
+-		    st = s->e;
++                    st = arg_expanded(nested_list, s);
+                 }
+                 while (*st != TOK_EOF) {
+                     TOK_GET(&t2, &st, &cval);
+diff --git a/tcctok.h b/tcctok.h
+index 5752dd2..382f9e8 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -94,6 +94,7 @@
+      DEF(TOK___TIME__, "__TIME__")
+      DEF(TOK___FUNCTION__, "__FUNCTION__")
+      DEF(TOK___VA_ARGS__, "__VA_ARGS__")
++     DEF(TOK___VA_OPT__, "__VA_OPT__")
+      DEF(TOK___COUNTER__, "__COUNTER__")
+      DEF(TOK___HAS_INCLUDE, "__has_include")
+      DEF(TOK___HAS_INCLUDE_NEXT, "__has_include_next")
+diff --git a/tests/tests2/202_va_opt.c b/tests/tests2/202_va_opt.c
+new file mode 100644
+index 0000000..aac06bc
+--- /dev/null
++++ b/tests/tests2/202_va_opt.c
+@@ -0,0 +1,37 @@
++/* __VA_OPT__: the content if the variable argument has tokens after
++   macro expansion, else nothing (a placemarker next to ##) */
++#include <stdio.h>
++#define FIRST_ARG(a, ...) a
++#define IF_ARGS(then, else, ...) FIRST_ARG(__VA_OPT__(then,) else)
++#define F(fmt, ...) printf(fmt __VA_OPT__(,) __VA_ARGS__)
++#define CAT(a, ...) a ## __VA_OPT__(_x)
++#define CATL(a, ...) __VA_OPT__(a) ## a
++#define CALL(f, ...) f(0 __VA_OPT__(, __VA_ARGS__))
++#define NEST(...) __VA_OPT__((1 + (2)) * __VA_ARGS__)
++#define STR(...) #__VA_ARGS__
++#define XSTR(...) STR(__VA_ARGS__)
++#define EMPTY
++#define NAMED(fmt, args...) printf(fmt __VA_OPT__(,) args)
++/* emptiness after expansion */
++#define __FIRST(x, ...) x
++#define FIRST(args...) __FIRST(args)
++#define __DROP_FIRST(x, args...) args
++#define DROP_FIRST(args...) __DROP_FIRST(args)
++#define foo 1, 2
++static int sum(int a, ...) { return a; }
++int main(void)
++{
++    int v = 7, v_x = 9, vv = 4;
++    printf("%d %d\n", IF_ARGS(1, 2), IF_ARGS(1, 2, z));
++    F("plain\n");
++    F("%d %s\n", 3, "args");
++    printf("%d %d %d %d\n", CAT(v), CAT(v, y), CATL(v), CATL(v, y));
++    printf("%d %d\n", CALL(sum), CALL(sum, 5));
++    printf("%d %s\n", NEST(4), STR(NEST()));
++    NAMED("named %d\n", 11);
++    NAMED("named none\n");
++    printf("%d %d %d %d\n", IF_ARGS(1, 2, foo), IF_ARGS(1, 2, DROP_FIRST(FIRST(foo))),
++           IF_ARGS(1, 2, EMPTY), IF_ARGS(1, 2, EMPTY x));
++    printf("[%s] [%s]\n", XSTR(IF_ARGS(a, b)), XSTR(F("x" EMPTY)));
++    return 0;
++}
+diff --git a/tests/tests2/202_va_opt.expect b/tests/tests2/202_va_opt.expect
+new file mode 100644
+index 0000000..1bebd87
+--- /dev/null
++++ b/tests/tests2/202_va_opt.expect
+@@ -0,0 +1,10 @@
++2 1
++plain
++3 args
++7 9 7 4
++0 0
++12 NEST()
++named 11
++named none
++1 2 2 1
++[b] [printf("x" )]

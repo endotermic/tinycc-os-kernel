@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 17:26:34 +0200
+Subject: [PATCH] x86_64-asm: the SHA instructions
+
+sha1rnds4, sha1nexte, sha1msg1, sha1msg2, sha256rnds2, sha256msg1 and
+sha256msg2, for the SHA1 and SHA256 code of busybox.  sha256rnds2 may
+have its implicit %xmm0 written, as the blends.
+---
+ i386-asm.c                         |  3 ++-
+ tests/tests2/159_x86_64_asm.c      | 13 ++++++++++++-
+ tests/tests2/159_x86_64_asm.expect | 11 +++++++++++
+ x86_64-asm.h                       |  9 +++++++++
+ 4 files changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 740936a..aa00fb9 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -774,7 +774,8 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+ #ifdef TCC_TARGET_X86_64
+     /* the implicit %xmm0 operand may be written */
+     if ((opcode == TOK_ASM_pblendvb || opcode == TOK_ASM_blendvps
+-         || opcode == TOK_ASM_blendvpd) && nb_ops == 3) {
++         || opcode == TOK_ASM_blendvpd || opcode == TOK_ASM_sha256rnds2)
++        && nb_ops == 3) {
+         if (!(ops[0].type & OP_SSE) || ops[0].reg != 0)
+             tcc_error("the first operand of '%s' must be %%xmm0",
+                       get_tok_str(opcode, NULL));
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 62c4874..f3b6adb 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -111,7 +111,18 @@
+     I(pblendvb2, "pblendvb %xmm0,%xmm6,%xmm9") \
+     I(pblendvb3, "pblendvb 16(%rax),%xmm2") \
+     I(blendvps, "blendvps %xmm3,%xmm4") \
+-    I(blendvpd, "blendvpd %xmm0,8(%rsi),%xmm5")
++    I(blendvpd, "blendvpd %xmm0,8(%rsi),%xmm5") \
++    I(sha1rnds4a, "sha1rnds4 $0,%xmm1,%xmm2") \
++    I(sha1rnds4b, "sha1rnds4 $3,%xmm10,%xmm2") \
++    I(sha1nexte1, "sha1nexte %xmm3,%xmm1") \
++    I(sha1nexte2, "sha1nexte 8(%rsi),%xmm1") \
++    I(sha1msg1, "sha1msg1 %xmm4,%xmm3") \
++    I(sha1msg2, "sha1msg2 %xmm6,%xmm3") \
++    I(sha256rnds2a, "sha256rnds2 %xmm0,%xmm1,%xmm2") \
++    I(sha256rnds2b, "sha256rnds2 %xmm1,%xmm2") \
++    I(sha256rnds2c, "sha256rnds2 %xmm0,%xmm9,%xmm12") \
++    I(sha256msg1, "sha256msg1 %xmm4,%xmm3") \
++    I(sha256msg2, "sha256msg2 %xmm6,%xmm3")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 163394b..2ff6989 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -101,3 +101,14 @@ pblendvb %xmm0,%xmm6,%xmm9: 66 44 0f 38 10 ce
+ pblendvb 16(%rax),%xmm2: 66 0f 38 10 50 10
+ blendvps %xmm3,%xmm4: 66 0f 38 14 e3
+ blendvpd %xmm0,8(%rsi),%xmm5: 66 0f 38 15 6e 08
++sha1rnds4 $0,%xmm1,%xmm2: 0f 3a cc d1 00
++sha1rnds4 $3,%xmm10,%xmm2: 41 0f 3a cc d2 03
++sha1nexte %xmm3,%xmm1: 0f 38 c8 cb
++sha1nexte 8(%rsi),%xmm1: 0f 38 c8 4e 08
++sha1msg1 %xmm4,%xmm3: 0f 38 c9 dc
++sha1msg2 %xmm6,%xmm3: 0f 38 ca de
++sha256rnds2 %xmm0,%xmm1,%xmm2: 0f 38 cb d1
++sha256rnds2 %xmm1,%xmm2: 0f 38 cb d1
++sha256rnds2 %xmm0,%xmm9,%xmm12: 45 0f 38 cb e1
++sha256msg1 %xmm4,%xmm3: 0f 38 cc dc
++sha256msg2 %xmm6,%xmm3: 0f 38 cd de
+diff --git a/x86_64-asm.h b/x86_64-asm.h
+index 6a4559a..358dba5 100644
+--- a/x86_64-asm.h
++++ b/x86_64-asm.h
+@@ -593,6 +593,15 @@ ALT(DEF_ASM_OP2(cvtsd2si, 0xf20f2d, 0, OPC_MODRM | OPC_48, OPT_EA | OPT_SSE, OPT
+     DEF_ASM_OP2(blendvps, 0x6614, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
+     DEF_ASM_OP2(blendvpd, 0x6615, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
+ 
++    /* sha; sha256rnds2 also with %xmm0 written */
++    DEF_ASM_OP3(sha1rnds4, 0xcc, 0, OPC_MODRM | OPC_0F3A, OPT_IM8, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(sha1nexte, 0xc8, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(sha1msg1, 0xc9, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(sha1msg2, 0xca, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(sha256rnds2, 0xcb, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(sha256msg1, 0xcc, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++    DEF_ASM_OP2(sha256msg2, 0xcd, 0, OPC_MODRM | OPC_0F38, OPT_EA | OPT_SSE, OPT_SSE)
++
+     /* movnti should only accept REG32 and REG64, we accept more */
+     DEF_ASM_OP2(movnti, 0x0fc3, 0, OPC_MODRM, OPT_REG, OPT_EA)
+     DEF_ASM_OP2(movntil, 0x0fc3, 0, OPC_MODRM, OPT_REG32, OPT_EA)

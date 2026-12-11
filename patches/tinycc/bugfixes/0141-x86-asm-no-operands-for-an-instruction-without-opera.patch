@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 13:28:53 +0200
+Subject: [PATCH] x86-asm: no operands for an instruction without operands
+
+When no table form fitted, an instruction that also has a form without
+operands was assembled as that form: ret $0x10000 became ret, nop %eax
+a one-byte nop.  An error now.
+---
+ i386-asm.c                             |  3 +++
+ tests/tests2/240_x86_asm_errors.c      | 12 ++++++++++++
+ tests/tests2/240_x86_asm_errors.expect |  6 ++++++
+ 3 files changed, 21 insertions(+)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index b4d50a5..9719839 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1174,6 +1174,9 @@ again:
+                       : "unknown opcode '%s'", get_tok_str(vex, NULL));
+         } else if (opcode >= TOK_ASM_first && opcode <= TOK_ASM_last) {
+             int b;
++            if (nb_ops)
++                tcc_error("bad operand with opcode '%s'",
++                          get_tok_str(opcode, NULL));
+             b = op0_codes[opcode - TOK_ASM_first];
+             /* a 0x66 in the table: a 16-bit operation (cbtw) */
+             v = (b >> 8) == 0x66 ? 1 : mnemonic_size(opcode);
+diff --git a/tests/tests2/240_x86_asm_errors.c b/tests/tests2/240_x86_asm_errors.c
+index 7de7308..03e1d67 100644
+--- a/tests/tests2/240_x86_asm_errors.c
++++ b/tests/tests2/240_x86_asm_errors.c
+@@ -179,4 +179,16 @@ void f(void)
+ {
+     __asm__("vpbroadcastq %eax,%zmm1");
+ }
++
++#elif defined test_op0_operand
++void f(void)
++{
++    __asm__("ret $0x10000");
++}
++
++#elif defined test_op0_operand2
++void f(void)
++{
++    __asm__("hlt $1");
++}
+ #endif
+diff --git a/tests/tests2/240_x86_asm_errors.expect b/tests/tests2/240_x86_asm_errors.expect
+index 991052d..c86277a 100644
+--- a/tests/tests2/240_x86_asm_errors.expect
++++ b/tests/tests2/240_x86_asm_errors.expect
+@@ -87,3 +87,9 @@
+ 
+ [test_avx512_vpbroadcastq_r32]
+ 240_x86_asm_errors.c:179: error: bad operand with opcode 'vpbroadcastq'
++
++[test_op0_operand]
++240_x86_asm_errors.c:185: error: bad operand with opcode 'ret'
++
++[test_op0_operand2]
++240_x86_asm_errors.c:191: error: bad operand with opcode 'hlt'

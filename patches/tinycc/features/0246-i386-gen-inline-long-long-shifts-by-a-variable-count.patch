@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 12:31:45 +0200
+Subject: [PATCH] i386-gen: inline long long shifts by a variable count
+
+    unsigned long long f(unsigned long long x, int n) { return x << n; }
+
+called __ashldi3 (and x >> n __lshrdi3 or __ashrdi3), which
+freestanding code such as the Linux kernel's 32-bit vDSO does not
+have.  gen_shift64() is gcc's sequence, as gen_shift128() on x86_64:
+shld/shrd and shl/shr/sar by %cl, then the test of bit 5 of the
+count.
+---
+ i386-gen.c                           | 28 ++++++++++++++++++
+ tcc.h                                |  3 ++
+ tccgen.c                             |  4 ++-
+ tests/tests2/309_i386_shift64.c      | 44 ++++++++++++++++++++++++++++
+ tests/tests2/309_i386_shift64.expect |  6 ++++
+ tests/tests2/Makefile                |  2 +-
+ 6 files changed, 85 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/309_i386_shift64.c
+ create mode 100644 tests/tests2/309_i386_shift64.expect
+
+diff --git a/i386-gen.c b/i386-gen.c
+index dae0594..f7e6294 100644
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -689,6 +689,34 @@ static void gcall_or_jmp(int is_jmp)
+     }
+ }
+ 
++/* long long shift by a variable count (vtop), inline as with gcc */
++ST_FUNC void gen_shift64(int op)
++{
++    gv2(RC_IRET, RC_ECX);
++    if (op == TOK_SHL) {
++        o66(), o(0xc2a50f);     /* shld %cl,%eax,%edx */
++        o66(), o(0xe0d3);       /* shl %cl,%eax */
++        o(0x20c1f6);            /* test $32,%cl */
++        o(0x74), g(M16 ? 6 : 4);/* je 1f */
++        o66(), o(0xc289);       /* mov %eax,%edx */
++        o66(), o(0xc031);       /* xor %eax,%eax */
++    } else {
++        o66(), o(0xd0ad0f);     /* shrd %cl,%edx,%eax */
++        o66(), o(op == TOK_SHR ? 0xead3 : 0xfad3); /* shr/sar %cl,%edx */
++        o(0x20c1f6);            /* test $32,%cl */
++        if (op == TOK_SHR) {
++            o(0x74), g(M16 ? 6 : 4);
++            o66(), o(0xd089);   /* mov %edx,%eax */
++            o66(), o(0xd231);   /* xor %edx,%edx */
++        } else {
++            o(0x74), g(M16 ? 7 : 5);
++            o66(), o(0xd089);   /* mov %edx,%eax */
++            o66(), o(0x1ffac1); /* sar $31,%edx */
++        }
++    }
++    vtop--;                     /* 1: */
++}
++
+ /* __builtin_clz (kind 0), ctz (1) and ffs (3) of vtop, inline; a long
+    long value is scanned in two halves, in %edx:%eax */
+ ST_FUNC void gen_bitscan_op(int kind, int bits)
+diff --git a/tcc.h b/tcc.h
+index 8a27332..ddda738 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -1766,6 +1766,9 @@ ST_FUNC void gen_bitscan_op(int kind, int bits);
+ ST_FUNC void gen_cvt_csti(int t);
+ ST_FUNC void gen_increment_tcov (SValue *sv);
+ #endif
++#ifdef TCC_TARGET_I386
++ST_FUNC void gen_shift64(int op);
++#endif
+ 
+ /* ------------ x86_64-gen.c ------------ */
+ #ifdef TCC_TARGET_X86_64
+diff --git a/tccgen.c b/tccgen.c
+index f173fe8..cfb7663 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -2463,8 +2463,10 @@ static void gen_opw(int op)
+ #ifdef TCC_HAS_INT128
+             gen_shift128(op);
+             break;
++#elif defined TCC_TARGET_I386
++            gen_shift64(op);
++            break;
+ #endif
+-            /* XXX: should provide a faster fallback on x86 ? */
+             switch(op) {
+             case TOK_SAR:
+                 func = TOK___ashrdi3;
+diff --git a/tests/tests2/309_i386_shift64.c b/tests/tests2/309_i386_shift64.c
+new file mode 100644
+index 0000000..63c0d15
+--- /dev/null
++++ b/tests/tests2/309_i386_shift64.c
+@@ -0,0 +1,44 @@
++/* a long long shifted by a variable count is inline on i386, as with
++   gcc: the helpers are not called */
++#include <stdlib.h>
++#include <stdio.h>
++
++long long __ashldi3(long long a, int b) { abort(); return 0; }
++long long __ashrdi3(long long a, int b) { abort(); return 0; }
++unsigned long long __lshrdi3(unsigned long long a, int b) { abort(); return 0; }
++
++static volatile unsigned long long v[] = {
++    1, 0x80000000, 0x0123456789abcdefULL, 0x8000000000000001ULL, ~0ULL,
++};
++static volatile int counts[] = { 0, 1, 5, 31, 32, 33, 40, 63 };
++
++/* not printf: a libc built by tcc may call the helpers */
++static void put(unsigned long long x, int last)
++{
++    char b[17];
++    int i;
++    for (i = 15; i >= 0; i--, x >>= 4)
++        b[i] = "0123456789abcdef"[x & 15];
++    b[16] = last ? '\n' : ' ';
++    fwrite(b, 1, 17, stdout);
++}
++
++int main(void)
++{
++    unsigned i, j, h = 0;
++
++    for (i = 0; i < sizeof v / sizeof v[0]; i++)
++        for (j = 0; j < sizeof counts / sizeof counts[0]; j++) {
++            unsigned long long x = v[i];
++            int n = counts[j];
++            unsigned long long a = x << n, b = x >> n;
++            long long c = (long long)x >> n;
++            h = h * 31 + (unsigned)(a ^ a >> 32);
++            h = h * 31 + (unsigned)(b ^ b >> 32);
++            h = h * 31 + (unsigned)(c ^ c >> 32);
++            if (j == 4)
++                put(a, 0), put(b, 0), put(c, 1);
++        }
++    put(h, 1);
++    return 0;
++}
+diff --git a/tests/tests2/309_i386_shift64.expect b/tests/tests2/309_i386_shift64.expect
+new file mode 100644
+index 0000000..3aa6e68
+--- /dev/null
++++ b/tests/tests2/309_i386_shift64.expect
+@@ -0,0 +1,6 @@
++0000000100000000 0000000000000000 0000000000000000
++8000000000000000 0000000000000000 0000000000000000
++89abcdef00000000 0000000001234567 0000000001234567
++0000000100000000 0000000080000000 ffffffff80000000
++ffffffff00000000 00000000ffffffff ffffffffffffffff
++000000003db01791
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index def8e1a..5151faa 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -18,7 +18,7 @@ ifeq (,$(filter i386,$(ARCH)))
+  SKIP += 186_i386_regparm_stdcall.test 187_i386_regparm_ptr_call.test
+  SKIP += 229_i386_regparm.test 230_i386_mregparm.test 231_i386_mrtd.test 232_i386_asm.test 233_i386_code16.test 235_i386_code16gcc.test
+  SKIP += 250_i386_pic.test 251_i386_asm_got.test 270_i386_asm_nops.test 281_i386_asm_quad.test
+- SKIP += 282_i386_codesize.test 283_i386_relax.test 284_i386_relax_asm.test 285_i386_m16_abs.test
++ SKIP += 282_i386_codesize.test 283_i386_relax.test 284_i386_relax_asm.test 285_i386_m16_abs.test 309_i386_shift64.test
+ endif
+ ifneq (,$(filter i386,$(ARCH)))
+  SKIP += 268_func_conv_ignored.test # other targets

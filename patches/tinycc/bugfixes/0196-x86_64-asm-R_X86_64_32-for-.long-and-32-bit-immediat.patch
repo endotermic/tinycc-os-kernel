@@ -1,0 +1,179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 18:48:13 +0200
+Subject: [PATCH] x86_64 asm: R_X86_64_32 for .long and 32-bit immediates
+
+As GNU as: a 32-bit field the CPU does not sign-extend, ".long sym" and
+the immediate of a 32-bit operation ("movl $sym, %eax"), takes
+R_X86_64_32; R_X86_64_32S stays for addresses and the immediates of
+64-bit operations.  With R_X86_64_32S everywhere, a symbol between
+0x80000000 and 0xffffffff did not link: "relocation truncated to fit".
+---
+ i386-asm.c                             | 28 +++++++++++++++++---------
+ tests/tests2/266_x86_64_reloc32.c      | 15 ++++++++++++++
+ tests/tests2/266_x86_64_reloc32.expect |  1 +
+ tests/tests2/Makefile                  |  7 ++++++-
+ 4 files changed, 40 insertions(+), 11 deletions(-)
+ create mode 100644 tests/tests2/266_x86_64_reloc32.c
+ create mode 100644 tests/tests2/266_x86_64_reloc32.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 37f5edd..fa9be25 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -586,7 +586,10 @@ static void parse_operand(TCCState *s1, Operand *op)
+ static int asm_insn_ind = -1;
+ #endif
+ 
+-ST_FUNC void gen_expr32(ExprValue *pe)
++/* a 32-bit field; sext: the CPU sign-extends it (an address, the
++   immediate of a 64-bit operation), R_X86_64_32S, else R_X86_64_32
++   (".long sym", the immediate of a 32-bit operation), as GNU as */
++static void gen_expr32_ext(ExprValue *pe, int sext)
+ {
+     if (pe->pcrel)
+         /* If PC-relative, always set VT_SYM, even without symbol,
+@@ -611,12 +614,17 @@ ST_FUNC void gen_expr32(ExprValue *pe)
+     else if (pe->sym)
+         /* the whole 64-bit addend: $(sym - 0xffffffff80000000) */
+         greloca(cur_text_section, pe->sym, ind,
+-                CODE64 ? R_X86_64_32S : R_X86_64_32, pe->v), gen_le32(0);
++                CODE64 && sext ? R_X86_64_32S : R_X86_64_32, pe->v), gen_le32(0);
+ #endif
+     else
+ 	gen_addr32(pe->sym ? VT_SYM : 0, pe->sym, pe->v);
+ }
+ 
++ST_FUNC void gen_expr32(ExprValue *pe)
++{
++    gen_expr32_ext(pe, 0);
++}
++
+ /* XXX: unify with C code output ? */
+ static void gen_disp32(ExprValue *pe)
+ {
+@@ -755,7 +763,7 @@ static inline int asm_modrm(int reg, Operand *op)
+         } else {
+             g(0x05 + (reg << 3));
+         }
+-	gen_expr32(&op->e);
++	gen_expr32_ext(&op->e, 1);
+     } else if (op->reg == -2) {
+         ExprValue *pe = &op->e;
+         g(0x05 + (reg << 3));
+@@ -821,7 +829,7 @@ static inline int asm_modrm(int reg, Operand *op)
+         if (mod == 0x40) {
+             g((int64_t)op->e.v / disp8_n);
+         } else if (mod == 0x80 || op->reg == -1) {
+-	    gen_expr32(&op->e);
++	    gen_expr32_ext(&op->e, 1);
+         }
+     }
+     return 0;
+@@ -1048,7 +1056,7 @@ static void asm_opcode1(TCCState *s1, int opcode)
+     int autosize;
+     int opsize, p66, rel8 = 0, addr_prefix = 0;
+     int segs[MAX_OPERANDS]; /* the segment override of each operand */
+-    int rex64;
++    int rex64, sext;
+     /* the VEX form: the v mnemonic, the index, register and width of the
+        vvvv operand, the ymm and the zmm operands (zmm ones are ymm too),
+        VEX.L, the EVEX prefix */
+@@ -1820,7 +1828,7 @@ again:
+         if (CODE16 ? opsize != 2 : opsize == 1)
+             gen_expr16(&ops[1].e);
+         else
+-	    gen_expr32(&ops[1].e);
++	    gen_expr32_ext(&ops[1].e, 1);
+         if (ops[0].e.sym)
+             tcc_error("cannot relocate");
+         gen_le16(ops[0].e.v);
+@@ -1850,9 +1858,9 @@ again:
+                 && ops[i].e.sym)
+                 tcc_error("cannot relocate");
+             /* a 64-bit operation sign-extends its 32-bit immediate */
+-            if (v == OP_IM32 && !ops[i].e.sym
+-                && (rex64 || (CODE64 && (opcode == TOK_ASM_push
+-                                         || opcode == TOK_ASM_pushq)))
++            sext = !(v & OP_IM32) || rex64
++                || (CODE64 && (opcode == TOK_ASM_push || opcode == TOK_ASM_pushq));
++            if (v == OP_IM32 && !ops[i].e.sym && sext
+                 && ops[i].e.v != (int32_t)ops[i].e.v)
+                 tcc_error("operand out of range with opcode '%s'",
+                           get_tok_str(opcode, NULL));
+@@ -1880,7 +1888,7 @@ again:
+             } else if (pa->op_type[i] == OPT_ADDR && CODE16) {
+                 gen_expr16(&ops[i].e); /* moffs16 */
+             } else {
+-                gen_expr32(&ops[i].e);
++                gen_expr32_ext(&ops[i].e, sext);
+             }
+         }
+     }
+diff --git a/tests/tests2/266_x86_64_reloc32.c b/tests/tests2/266_x86_64_reloc32.c
+new file mode 100644
+index 0000000..46d6ff0
+--- /dev/null
++++ b/tests/tests2/266_x86_64_reloc32.c
+@@ -0,0 +1,15 @@
++#include <stdio.h>
++
++/* linked by $(CC) with big = 0x90000000, above 0x7fffffff: R_X86_64_32
++   takes it (".long", the immediate of a 32-bit operation, as GNU as),
++   R_X86_64_32S not */
++extern unsigned int d32[];
++unsigned int get(void);
++__asm__(".data\n.globl d32\nd32: .long big, big + 1\n"
++        ".text\n.globl get\nget: movl $big, %eax\nret\n");
++
++int main(void)
++{
++    printf("%x %x %x\n", d32[0], d32[1], get());
++    return 0;
++}
+diff --git a/tests/tests2/266_x86_64_reloc32.expect b/tests/tests2/266_x86_64_reloc32.expect
+new file mode 100644
+index 0000000..477667f
+--- /dev/null
++++ b/tests/tests2/266_x86_64_reloc32.expect
+@@ -0,0 +1 @@
++90000000 90000001 90000000
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 6734ef0..72467df 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -23,7 +23,7 @@ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 159_x86_64_asm.test # x86_64 asm
+  SKIP += 169_asm_const_operand.test # x86_64 asm
+  SKIP += 180_asm_imm_addend.test # x86_64 asm
+- SKIP += 176_x86_64_reloc8.test # x86_64 ELF objects
++ SKIP += 176_x86_64_reloc8.test 266_x86_64_reloc32.test # x86_64 ELF objects
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test # x86_64 ELF objects
+  SKIP += 248_x86_64_ms_abi.test 249_x86_64_mcmodel_large.test # x86_64 ELF
+  SKIP += 257_int128.test # x86_64 SysV
+@@ -81,6 +81,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 117_builtins.test # win32 port doesn't define __builtins
+  SKIP += 148_linker_symbols.test # ELF linker tests
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
++ SKIP += 266_x86_64_reloc32.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 212_builtin_trap.test # fork
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test
+@@ -98,6 +99,7 @@ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 144_tls.test 146_tls_extern.test # TLS runtime not supported on Mach-O
+  SKIP += 148_linker_symbols.test # ELF linker tests
+  SKIP += 176_x86_64_reloc8.test 177_section_flags.test 188_link_nobits_progbits.test
++ SKIP += 266_x86_64_reloc32.test
+  SKIP += 193_link_group.test 195_link_muldefs.test
+  SKIP += 215_section_align.test 262_asm_symbols.test 263_section_decl.test 264_eh_frame_r.test
+  SKIP += 265_dwarf_line_end.test # ELF sections
+@@ -234,6 +236,9 @@ GEN-ALWAYS =
+     sed -n 1p $*.d && rm -f $*.d $*.i )
+ 
+ # links an object made by the system assembler
++266_x86_64_reloc32.test: T1 = ( \
++    $(TCC) -c $1 -o $*.o && \
++    $(CC) -no-pie $*.o -Wl,--defsym=big=0x90000000 -o $*.exe && ./$*.exe && rm -f $*.o )
+ 176_x86_64_reloc8.test: T1 = \
+     $(CC) -c $(basename $(subst 176,176+,$1)).s -o $*+.o && \
+     $(TCC) $1 $*+.o -o $*.exe && ./$*.exe

@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 13:09:24 +0200
+Subject: [PATCH] tccelf: an output section has the flags of all its input
+ sections
+
+GNU as gives a ".section .myinit" without flags no SHF_ALLOC.  Linked
+before a C object with data in .myinit, the output section kept the
+flags of the first input and the data was left out of the image.
+GNU ld ORs the flags of the input sections.
+---
+ tccelf.c                              |  2 ++
+ tests/tests2/177+_section_flags.s     |  2 ++
+ tests/tests2/177_section_flags.c      | 12 ++++++++++++
+ tests/tests2/177_section_flags.expect |  1 +
+ tests/tests2/Makefile                 |  7 +++++--
+ 5 files changed, 22 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/177+_section_flags.s
+ create mode 100644 tests/tests2/177_section_flags.c
+ create mode 100644 tests/tests2/177_section_flags.expect
+
+diff --git a/tccelf.c b/tccelf.c
+index f63327a..bc5b43d 100644
+--- a/tccelf.c
++++ b/tccelf.c
+@@ -3435,6 +3435,8 @@ invalid:
+         s->sh_entsize = sh->sh_entsize;
+         sm_table[i].new_section = 1;
+     found:
++        /* as GNU ld, the flags of all input sections */
++        s->sh_flags |= sh->sh_flags & (SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR);
+         size = sh->sh_size;
+         /* align start of section */
+         offset = section_add(s, size, sh->sh_addralign);
+diff --git a/tests/tests2/177+_section_flags.s b/tests/tests2/177+_section_flags.s
+new file mode 100644
+index 0000000..1bc40c9
+--- /dev/null
++++ b/tests/tests2/177+_section_flags.s
+@@ -0,0 +1,2 @@
++/* assembled by the system assembler: a section without flags */
++	.section .myinit
+diff --git a/tests/tests2/177_section_flags.c b/tests/tests2/177_section_flags.c
+new file mode 100644
+index 0000000..e79c6e1
+--- /dev/null
++++ b/tests/tests2/177_section_flags.c
+@@ -0,0 +1,12 @@
++#include <stdio.h>
++
++/* linked after 177+_section_flags.s, whose .myinit has no flags:
++   the output section must still be allocated and writable */
++int v1 __attribute__((section(".myinit"))) = 42;
++
++int main(void)
++{
++    v1++;
++    printf("%d\n", v1);
++    return 0;
++}
+diff --git a/tests/tests2/177_section_flags.expect b/tests/tests2/177_section_flags.expect
+new file mode 100644
+index 0000000..920a139
+--- /dev/null
++++ b/tests/tests2/177_section_flags.expect
+@@ -0,0 +1 @@
++43
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index ee84a36..0e7d323 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -56,7 +56,7 @@ ifeq (-$(CONFIG_WIN32)-,-yes-)
+  SKIP += 114_bound_signal.test # No pthread support
+  SKIP += 117_builtins.test # win32 port doesn't define __builtins
+  SKIP += 148_linker_symbols.test # ELF linker tests
+- SKIP += 176_x86_64_reloc8.test
++ SKIP += 176_x86_64_reloc8.test 177_section_flags.test
+ endif
+ ifneq (,$(filter OpenBSD FreeBSD NetBSD DragonFly,$(TARGETOS)))
+  SKIP += 106_versym.test # no pthread_condattr_setpshared
+@@ -67,7 +67,7 @@ endif
+ ifeq ($(CONFIG_OSX),yes)
+  SKIP += 144_tls.test 146_tls_extern.test # TLS runtime not supported on Mach-O
+  SKIP += 148_linker_symbols.test # ELF linker tests
+- SKIP += 176_x86_64_reloc8.test
++ SKIP += 176_x86_64_reloc8.test 177_section_flags.test
+ endif
+ ifeq ($(CONFIG_pie),yes)
+  SKIP += 148_linker_symbols.test # PIE executables do not use copy relocations
+@@ -146,6 +146,9 @@ GEN-ALWAYS =
+ 176_x86_64_reloc8.test: T1 = \
+     $(CC) -c $(basename $(subst 176,176+,$1)).s -o $*+.o && \
+     $(TCC) $1 $*+.o -o $*.exe && ./$*.exe
++177_section_flags.test: T1 = \
++    $(CC) -c $(basename $(subst 177,177+,$1)).s -o $*+.o && \
++    $(TCC) -c $1 -o $*.o && $(TCC) $*+.o $*.o -o $*.exe && ./$*.exe
+ 
+ # constructor/destructor
+ 108_constructor.test: NORUN = true

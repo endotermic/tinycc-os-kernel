@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 15:00:43 +0200
+Subject: [PATCH] tccgen: global register variables on x86
+
+"register unsigned long current_stack_pointer asm("rsp");" at file
+scope (the kernel's) was a tentative definition of a global named rsp:
+every unit defined it in .bss and reads returned the memory.  It is now
+a static slot that a read first refreshes from the register; stores and
+asm operands use the slot, as with local register variables.
+---
+ tcc.h                                 |  2 +-
+ tccgen.c                              | 27 +++++++++++++++++++++++++
+ tests/tests2/246_global_regvar.c      | 29 +++++++++++++++++++++++++++
+ tests/tests2/246_global_regvar.expect |  3 +++
+ tests/tests2/Makefile                 |  5 ++++-
+ 5 files changed, 64 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/246_global_regvar.c
+ create mode 100644 tests/tests2/246_global_regvar.expect
+
+diff --git a/tcc.h b/tcc.h
+index d79dc7e..404298b 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -508,7 +508,7 @@ struct SymAttr {
+     addrtaken   : 1,
+     nodebug     : 1,
+     transparent : 1, /* transparent_union */
+-    xxxx        : 1; /* not used */
++    regvar      : 1; /* a global register variable */
+ };
+ 
+ /* function attributes or temporary attributes for parsing */
+diff --git a/tccgen.c b/tccgen.c
+index ebf4ef1..99d7a2f 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -1229,6 +1229,7 @@ static void merge_symattr(struct SymAttr *sa, struct SymAttr *sa1)
+     sa->dllexport |= sa1->dllexport;
+     sa->nodecorate |= sa1->nodecorate;
+     sa->dllimport |= sa1->dllimport;
++    sa->regvar |= sa1->regvar;
+ }
+ 
+ /* Merge function attributes.  */
+@@ -5144,6 +5145,9 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
+             typespec_found = 1;
+             break;
+         case TOK_REGISTER:
++            ad->a.regvar = 1;
++            next();
++            break;
+         case TOK_AUTO:
+         case TOK_RESTRICT1:
+         case TOK_RESTRICT2:
+@@ -6614,6 +6618,10 @@ special_math_val:
+                 vtop->r |= VT_LVAL;
+                 indir();
+             }
++#endif
++#if defined CONFIG_TCC_ASM && (defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64)
++            if (s->a.regvar && !nocode_wanted)
++                store(asm_parse_regvar(s->asm_label), vtop);
+ #endif
+         } else if (r == VT_CONST && IS_ENUM_VAL(s->type.t)) {
+             vtop->c.i = s->enum_val;
+@@ -9497,6 +9505,25 @@ static int decl(int l)
+                     if (tok == '=')
+                         has_init = 1;
+ 
++                    if (ad.a.regvar) {
++                        ad.a.regvar = 0;
++#if defined CONFIG_TCC_ASM && (defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64)
++                        if (l == VT_CONST && ad.asm_label) {
++                            /* "register long sp asm("rsp");": a static
++                               slot, read from the register when used */
++                            int bt = type.t & (VT_BTYPE | VT_ARRAY);
++                            if (asm_parse_regvar(ad.asm_label) < 0)
++                                tcc_error("invalid register name for '%s'",
++                                    get_tok_str(v, NULL));
++                            if (!is_integer_btype(bt) && bt != VT_PTR)
++                                tcc_error("data type of '%s' isn't suitable for a register",
++                                    get_tok_str(v, NULL));
++                            type.t = (type.t & ~VT_EXTERN) | VT_STATIC;
++                            ad.a.regvar = 1;
++                        }
++#endif
++                    }
++
+                     if (((type.t & VT_EXTERN) && (!has_init || l != VT_CONST))
+ 		        || (type.t & VT_BTYPE) == VT_FUNC
+                         /* as with GCC, uninitialized global arrays with no size
+diff --git a/tests/tests2/246_global_regvar.c b/tests/tests2/246_global_regvar.c
+new file mode 100644
+index 0000000..2fe3c55
+--- /dev/null
++++ b/tests/tests2/246_global_regvar.c
+@@ -0,0 +1,29 @@
++/* GCC global register variables: "register long sp asm("rsp")" was a
++   global named rsp in .bss, defined by every unit */
++#include <stdio.h>
++
++#ifdef __x86_64__
++register unsigned long sp asm("rsp");
++#else
++register unsigned long sp asm("esp");
++#endif
++
++#ifdef OTHER
++unsigned long other(void)
++{
++    return sp;
++}
++#else
++unsigned long other(void);
++
++int main(void)
++{
++    char c;
++    unsigned long s = sp;
++    printf("%d\n", (unsigned long)&c - s < 256);
++    printf("%d\n", other() < s);
++    __asm__("" : "+r"(sp));
++    printf("%d\n", sp == s);
++    return 0;
++}
++#endif
+diff --git a/tests/tests2/246_global_regvar.expect b/tests/tests2/246_global_regvar.expect
+new file mode 100644
+index 0000000..e8183f0
+--- /dev/null
++++ b/tests/tests2/246_global_regvar.expect
+@@ -0,0 +1,3 @@
++1
++1
++1
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 2477b97..8a4ba6f 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -38,7 +38,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
+  SKIP += 191_asm_modifier_a.test # x86 asm
+- SKIP += 234_asm_word_sym.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test # x86 asm
++ SKIP += 234_asm_word_sym.test 237_x86_code_modes.test 238_x86_sse.test 239_x86_vex.test 240_x86_asm_errors.test 241_asm_rel8_forward.test 244_asm_mem_input_copy.test 246_global_regvar.test # x86 asm
+  SKIP += 192_shift_by_one.test # x86 code
+  SKIP += 223_bitscan_inline.test # bsr/bsf
+  SKIP += 225_asm_flag_output.test # x86 asm
+@@ -183,6 +183,9 @@ GEN-ALWAYS =
+     $(TCC) -c $1 -o $*.o -MD -MF $*.d -Wp,-MT,obj/$*.o -MT $*.o && \
+     sed -n 1p $*.d && rm -f $*.d )
+ 
++246_global_regvar.test: T1 = ( \
++    $(TCC) -DOTHER -c $1 -o $*.o && $(TCC) $*.o -run $1 && rm -f $*.o )
++
+ # -E with -MD/-MMD: "file.o:" as with gcc, in a file named after -o or the source
+ 245_preprocess_md.test: T1 = ( \
+     $(TCC) -E $1 -o $*.i -MMD && \

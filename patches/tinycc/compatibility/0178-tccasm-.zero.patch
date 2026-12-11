@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 18:04:49 +0200
+Subject: [PATCH] tccasm: .zero
+
+As GNU as: that many zero bytes, like .skip.
+---
+ tccasm.c                               |  1 +
+ tcctok.h                               |  1 +
+ tests/tests2/260_asm_directives.c      | 34 ++++++++++++++++++++++++++
+ tests/tests2/260_asm_directives.expect |  1 +
+ 4 files changed, 37 insertions(+)
+ create mode 100644 tests/tests2/260_asm_directives.c
+ create mode 100644 tests/tests2/260_asm_directives.expect
+
+diff --git a/tccasm.c b/tccasm.c
+index c61ac15..1a134b1 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -1118,6 +1118,7 @@ static void asm_parse_directive(TCCState *s1, int global)
+     case TOK_ASMDIR_p2align:
+     case TOK_ASMDIR_skip:
+     case TOK_ASMDIR_space:
++    case TOK_ASMDIR_zero:
+         tok1 = tok;
+         next();
+         n = asm_int_expr(s1);
+diff --git a/tcctok.h b/tcctok.h
+index 3616e72..c410855 100644
+--- a/tcctok.h
++++ b/tcctok.h
+@@ -423,6 +423,7 @@
+  DEF_ASMDIR(set)
+  DEF_ASMDIR(skip)
+  DEF_ASMDIR(space)
++ DEF_ASMDIR(zero)
+  DEF_ASMDIR(string)
+  DEF_ASMDIR(asciz)
+  DEF_ASMDIR(ascii)
+diff --git a/tests/tests2/260_asm_directives.c b/tests/tests2/260_asm_directives.c
+new file mode 100644
+index 0000000..48e20f6
+--- /dev/null
++++ b/tests/tests2/260_asm_directives.c
+@@ -0,0 +1,34 @@
++/* the bytes of more GNU as directives, compared with GNU as */
++
++#include <stdio.h>
++
++#ifdef __leading_underscore
++# define _ "_"
++#else
++# define _
++#endif
++
++#define ITEMS \
++    I(zero, ".zero 3\n.byte 1\n.zero 1")
++
++#define I(n, s) extern unsigned char n[], n##_end[];
++ITEMS
++#undef I
++#define I(n, s) _#n ":\n" s "\n" _#n "_end:\n"
++__asm__(".data\n" ITEMS ".text\n");
++#undef I
++
++static void dump(const char *s, unsigned char *p, unsigned char *e)
++{
++    printf("%s:", s);
++    while (p < e)
++        printf(" %02x", *p++);
++    printf("\n");
++}
++
++int main(void)
++{
++#define I(n, s) dump(#n, n, n##_end);
++    ITEMS
++    return 0;
++}
+diff --git a/tests/tests2/260_asm_directives.expect b/tests/tests2/260_asm_directives.expect
+new file mode 100644
+index 0000000..57f594b
+--- /dev/null
++++ b/tests/tests2/260_asm_directives.expect
+@@ -0,0 +1 @@
++zero: 00 00 00 01 00

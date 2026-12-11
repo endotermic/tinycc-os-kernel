@@ -1,0 +1,292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 13:47:17 +0200
+Subject: [PATCH] x86-asm: the string instructions with their operands written
+ out
+
+GNU as takes "lodsb (%si), %al", "movsl %fs:(%esi), %es:(%edi)",
+"insb (%dx), (%di)" or "xlat (%bx)" (GRUB's cdboot.S: "bad operand
+with opcode lodsb").  The operands give only the size (from the
+accumulator), the address size (the 0x67 prefix) and the segment of the
+source; that of the destination can only be %es.  xlatb added.
+---
+ i386-asm.c                          | 103 +++++++++++++++++++++++++++-
+ i386-asm.h                          |   1 +
+ tests/tests2/159_x86_64_asm.c       |   6 +-
+ tests/tests2/159_x86_64_asm.expect  |   4 ++
+ tests/tests2/232_i386_asm.c         |  15 +++-
+ tests/tests2/232_i386_asm.expect    |  13 ++++
+ tests/tests2/233_i386_code16.c      |   7 +-
+ tests/tests2/233_i386_code16.expect |   5 ++
+ 8 files changed, 148 insertions(+), 6 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 8279abf..bb2c132 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -896,6 +896,83 @@ static void maybe_print_stats (void)
+     }
+ }
+ 
++/* the string instructions with their operands written out, as GNU as
++   takes them: the operands only give the operand size (the accumulator),
++   the address size and the segment of the source.  s is the source, d
++   the destination (%es), a the accumulator, which may be left out, x is
++   (%dx) */
++static const struct {
++    uint16_t tok;
++    char ops[3];
++} string_insns[] = {
++    { TOK_ASM_lodsb, "sa" }, { TOK_ASM_stosb, "ad" },
++    { TOK_ASM_movsb, "sd" }, { TOK_ASM_scasb, "da" },
++    { TOK_ASM_cmpsb, "ds" }, { TOK_ASM_insb, "xd" },
++    { TOK_ASM_outsb, "sx" }, { TOK_ASM_xlat, "s" },
++};
++
++/* the mnemonic without operands of a string instruction with operands,
++   0 for another instruction */
++static int string_insn(int opcode, Operand *ops, int nb_ops, int *segs,
++                       int *seg_prefix, int *addr_prefix)
++{
++    int n, t, nb, size = -1, w = 0, i, k;
++    const char *p;
++    char q[3];
++
++    for (n = 0; n < countof(string_insns); n++) {
++        t = string_insns[n].tok;
++        /* the forms with a size suffix */
++        nb = t == TOK_ASM_xlat ? 0 : t == TOK_ASM_insb || t == TOK_ASM_outsb ? 3 : 4;
++        if (opcode >= t && opcode <= t + (nb ? nb : 1 /* xlatb */))
++            break;
++    }
++    if (n == countof(string_insns))
++        return 0;
++    for (p = string_insns[n].ops, i = 0; *p; p++)
++        if (*p != 'a' || nb_ops == strlen(string_insns[n].ops))
++            q[i++] = *p;
++    if (nb_ops != i)
++        goto bad;
++    for (i = 0; i < nb_ops; i++) {
++        Operand *op = &ops[i];
++        if (q[i] == 'a') {
++            if (!(op->type & OP_REG) || op->reg != 0)
++                goto bad;
++            size = reg_to_size[op->type & OP_REG];
++        } else if (q[i] == 'x') {
++            if (op->type != OP_DX)
++                goto bad;
++        } else {
++            if (!(op->type & OP_EA) || (op->reg < 0 && op->reg2 < 0))
++                goto bad;
++            k = op->ea16 ? 1 : op->type & OP_EA32 ? 2 : 3;
++            if (w && k != w)
++                goto bad;
++            w = k;
++            if (q[i] == 'd') {
++                if (segs[i] && segs[i] != 0x26)
++                    goto bad;
++            } else if (segs[i] != 0x3e) {
++                *seg_prefix = segs[i];
++            }
++        }
++    }
++    *addr_prefix = w == 1 ? !CODE16 : w == 2 && (CODE16 || CODE64);
++    k = opcode - t;
++    if (!nb)
++        return t;
++    if (k < nb) {
++        if (size >= 0 && size != k)
++            goto bad;
++    } else {
++        k = size >= 0 ? size : CODE16 ? 1 : 2;
++    }
++    return t + k;
++bad:
++    tcc_error("bad operand with opcode '%s'", get_tok_str(opcode, NULL));
++}
++
+ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+ {
+     const ASMInstr *pa;
+@@ -905,7 +982,8 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+     int op_type[MAX_OPERANDS]; /* decoded op type */
+     int alltypes;   /* OR of all operand types */
+     int autosize;
+-    int opsize, p66, rel8 = 0;
++    int opsize, p66, rel8 = 0, addr_prefix = 0;
++    int segs[MAX_OPERANDS]; /* the segment override of each operand */
+     int rex64;
+     /* the VEX form: the v mnemonic, the index, register and width of the
+        vvvv operand, the ymm and the zmm operands (zmm ones are ymm too),
+@@ -949,10 +1027,11 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+             tcc_error("incorrect number of operands");
+         }
+         parse_operand(s1, pop);
++        segs[nb_ops] = 0;
+         if (tok == ':') {
+-           if (!(pop->type & OP_SEG) || seg_prefix)
++           if (!(pop->type & OP_SEG))
+                tcc_error("incorrect prefix");
+-           seg_prefix = segment_prefixes[pop->reg];
++           segs[nb_ops] = segment_prefixes[pop->reg];
+            i = pop->type & OP_INDIR; /* call *%gs:16 */
+            next();
+            parse_operand(s1, pop);
+@@ -986,6 +1065,18 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+     }
+     if (zero && !mask)
+         tcc_error("{z} without a mask register");
++    /* a string instruction with operands, else one segment override at
++       most */
++    if (nb_ops && (i = string_insn(opcode, ops, nb_ops, segs, &seg_prefix,
++                                   &addr_prefix)))
++        opcode = i, nb_ops = 0;
++    for (i = 0; i < nb_ops; i++) {
++        if (segs[i]) {
++            if (seg_prefix)
++                tcc_error("incorrect prefix");
++            seg_prefix = segs[i];
++        }
++    }
+     /* the implicit %xmm0 operand may be written */
+     if ((opcode == TOK_ASM_pblendvb || opcode == TOK_ASM_blendvps
+          || opcode == TOK_ASM_blendvpd || opcode == TOK_ASM_sha256rnds2)
+@@ -1195,6 +1286,10 @@ again:
+             v = (b >> 8) == 0x66 ? 1 : mnemonic_size(opcode);
+             if (v)
+                 b &= 0xff;
++            if (seg_prefix)
++                g(seg_prefix); /* xlat %es:(%bx) */
++            if (addr_prefix)
++                g(0x67);
+             gen_opsize(v);
+             if (b & 0xff00)
+                 g(b >> 8);
+@@ -1352,6 +1447,8 @@ again:
+         g(seg_prefix);
+     /* the address size prefix: 32-bit address registers in 64- or
+        16-bit code, 16-bit ones in 32-bit code */
++    if (addr_prefix)
++        g(0x67);
+     for(i = 0; i < nb_ops; i++) {
+         if (((ops[i].type & OP_EA32) && (CODE64 || CODE16))
+             || ((ops[i].type & OP_EA) && ops[i].ea16 && !CODE16)) {
+diff --git a/i386-asm.h b/i386-asm.h
+index 778181c..7cd80e5 100644
+--- a/i386-asm.h
++++ b/i386-asm.h
+@@ -48,6 +48,7 @@
+      DEF_ASM_OP0(nop, 0x90)
+      DEF_ASM_OP0(pause, 0xf390)
+      DEF_ASM_OP0(xlat, 0xd7)
++     DEF_ASM_OP0(xlatb, 0xd7)
+ 
+     DEF_ASM_OP0L(vmcall, 0xc1, 0, OPC_0F01)
+     DEF_ASM_OP0L(vmlaunch, 0xc2, 0, OPC_0F01)
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 226d91d..2af9e36 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -174,7 +174,11 @@
+     I(sys1, "sysenter") \
+     I(ud2a, "ud2a") \
+     I(jrcxz, "1: jrcxz 1b") \
+-    I(jecxz64, "1: jecxz 1b")
++    I(jecxz64, "1: jecxz 1b") \
++    I(str1, "lodsb (%rsi),%al") \
++    I(str2, "movsq (%rsi),(%rdi)") \
++    I(str3, "stos %rax,%es:(%edi)") \
++    I(str4, "xlat (%rbx)")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 7b2a5f9..c204050 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -165,3 +165,7 @@ sysenter: 0f 34
+ ud2a: 0f 0b
+ 1: jrcxz 1b: e3 fe
+ 1: jecxz 1b: 67 e3 fd
++lodsb (%rsi),%al: ac
++movsq (%rsi),(%rdi): 48 a5
++stos %rax,%es:(%edi): 67 48 ab
++xlat (%rbx): d7
+diff --git a/tests/tests2/232_i386_asm.c b/tests/tests2/232_i386_asm.c
+index 54e3d20..ee9e810 100644
+--- a/tests/tests2/232_i386_asm.c
++++ b/tests/tests2/232_i386_asm.c
+@@ -119,7 +119,20 @@
+     I(rdpid32, "rdpid %eax") \
+     I(invpcid32, "invpcid (%eax),%eax") \
+     I(jcxz32, "1: jcxz 1b") \
+-    I(jecxz32, "1: jecxz 1b")
++    I(jecxz32, "1: jecxz 1b") \
++    I(str1, "lodsb (%esi),%al") \
++    I(str2, "lods %es:(%esi),%ax") \
++    I(str3, "stos %eax,%es:(%edi)") \
++    I(str4, "movsl %fs:(%esi),%es:(%edi)") \
++    I(str5, "movsl %ds:(%esi),(%edi)") \
++    I(str6, "scas (%edi),%eax") \
++    I(str7, "cmpsb %es:(%edi),(%esi)") \
++    I(str8, "insb (%dx),%es:(%edi)") \
++    I(str9, "outsw %fs:(%esi),(%dx)") \
++    I(str10, "xlat %es:(%ebx)") \
++    I(str11, "lodsb (%si),%al") \
++    I(str12, "rep movsb (%esi),(%edi)") \
++    I(str13, "xlatb")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/232_i386_asm.expect b/tests/tests2/232_i386_asm.expect
+index d0e5a9a..6a1c4cf 100644
+--- a/tests/tests2/232_i386_asm.expect
++++ b/tests/tests2/232_i386_asm.expect
+@@ -116,3 +116,16 @@ rdpid %eax: f3 0f c7 f8
+ invpcid (%eax),%eax: 66 0f 38 82 00
+ 1: jcxz 1b: 67 e3 fd
+ 1: jecxz 1b: e3 fe
++lodsb (%esi),%al: ac
++lods %es:(%esi),%ax: 26 66 ad
++stos %eax,%es:(%edi): ab
++movsl %fs:(%esi),%es:(%edi): 64 a5
++movsl %ds:(%esi),(%edi): a5
++scas (%edi),%eax: af
++cmpsb %es:(%edi),(%esi): a6
++insb (%dx),%es:(%edi): 6c
++outsw %fs:(%esi),(%dx): 64 66 6f
++xlat %es:(%ebx): 26 d7
++lodsb (%si),%al: 67 ac
++rep movsb (%esi),(%edi): f3 a4
++xlatb: d7
+diff --git a/tests/tests2/233_i386_code16.c b/tests/tests2/233_i386_code16.c
+index f8a2131..6ae7905 100644
+--- a/tests/tests2/233_i386_code16.c
++++ b/tests/tests2/233_i386_code16.c
+@@ -186,7 +186,12 @@
+     I(rdpid16, "rdpid %eax") \
+     I(invpcid16, "invpcid (%eax),%eax") \
+     I(jcxz16, "1: jcxz 1b") \
+-    I(jecxz16, "1: jecxz 1b")
++    I(jecxz16, "1: jecxz 1b") \
++    I(str1, "lodsb (%si),%al") \
++    I(str2, "movsw %fs:(%si),%es:(%di)") \
++    I(str3, "lods (%esi),%eax") \
++    I(str4, "xlat (%bx)") \
++    I(str5, "insb (%dx),(%di)")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/233_i386_code16.expect b/tests/tests2/233_i386_code16.expect
+index aafccda..eeb0013 100644
+--- a/tests/tests2/233_i386_code16.expect
++++ b/tests/tests2/233_i386_code16.expect
+@@ -183,3 +183,8 @@ rdpid %eax: f3 0f c7 f8
+ invpcid (%eax),%eax: 67 66 0f 38 82 00
+ 1: jcxz 1b: e3 fe
+ 1: jecxz 1b: 67 e3 fd
++lodsb (%si),%al: ac
++movsw %fs:(%si),%es:(%di): 64 a5
++lods (%esi),%eax: 67 66 ad
++xlat (%bx): d7
++insb (%dx),(%di): 6c

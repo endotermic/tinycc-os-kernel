@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 13:53:54 +0200
+Subject: [PATCH] tccasm: accept "sym@PLT"
+
+    call foo@PLT
+
+as in gcc -fPIC output and hand-written asm, was "end of line
+expected".  call and jmp already get a relocation that can go through
+the PLT, so the suffix is only accepted; other suffixes are an error.
+---
+ tccasm.c                        |  7 +++++++
+ tests/tests2/190_asm_plt.c      | 25 +++++++++++++++++++++++++
+ tests/tests2/190_asm_plt.expect |  1 +
+ tests/tests2/Makefile           |  1 +
+ 4 files changed, 34 insertions(+)
+ create mode 100644 tests/tests2/190_asm_plt.c
+ create mode 100644 tests/tests2/190_asm_plt.expect
+
+diff --git a/tccasm.c b/tccasm.c
+index d18149c..4100c88 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -237,6 +237,13 @@ static void asm_expr_unary(TCCState *s1, ExprValue *pe)
+ 		pe->pcrel = 0;
+             }
+             next();
++            if (tok == '@') {
++                /* call foo@PLT: the relocation is the same */
++                next();
++                if (tok < TOK_IDENT || strcmp(get_tok_str(tok, NULL), "PLT"))
++                    tcc_error("unsupported symbol suffix '@%s'", get_tok_str(tok, &tokc));
++                next();
++            }
+         } else {
+             tcc_error("bad expression syntax [%s]", get_tok_str(tok, &tokc));
+         }
+diff --git a/tests/tests2/190_asm_plt.c b/tests/tests2/190_asm_plt.c
+new file mode 100644
+index 0000000..5bc4709
+--- /dev/null
++++ b/tests/tests2/190_asm_plt.c
+@@ -0,0 +1,25 @@
++#include <stdio.h>
++
++/* "sym@PLT" in call and jmp */
++#ifdef __leading_underscore
++# define _ "_"
++#else
++# define _
++#endif
++#ifdef __x86_64__
++# define BX "%rbx"
++#else
++# define BX "%ebx"
++#endif
++
++int foo(void) { return 42; }
++int bar(void), baz(void);
++__asm__(".text\n"
++        _"bar: jmp " _"foo@PLT\n"
++        _"baz: push " BX "\n call " _"foo@PLT\n pop " BX "\n ret\n");
++
++int main(void)
++{
++    printf("%d %d\n", bar(), baz());
++    return 0;
++}
+diff --git a/tests/tests2/190_asm_plt.expect b/tests/tests2/190_asm_plt.expect
+new file mode 100644
+index 0000000..ce8cf57
+--- /dev/null
++++ b/tests/tests2/190_asm_plt.expect
+@@ -0,0 +1 @@
++42 42
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index cb02c93..ab533b0 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -33,6 +33,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 182_asm_align_max.test # x86 asm
+  SKIP += 184_asm_binary_const.test # x86 asm
+  SKIP += 189_asm_data.test # x86 asm
++ SKIP += 190_asm_plt.test # x86 asm
+ endif
+ ifeq ($(CONFIG_backtrace),no)
+  SKIP += 113_btdll.test

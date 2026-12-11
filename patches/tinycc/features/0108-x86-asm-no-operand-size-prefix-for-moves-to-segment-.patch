@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 18:18:21 +0200
+Subject: [PATCH] x86-asm: no operand size prefix for moves to segment
+ registers
+
+    mov %ax,%ds
+    movw %ds,(%eax)
+
+have no operand size, and GNU as emits them without 0x66; a move of a
+segment register to a 16-bit general register keeps it.
+---
+ i386-asm.c                         | 5 ++++-
+ tests/tests2/159_x86_64_asm.c      | 6 +++++-
+ tests/tests2/159_x86_64_asm.expect | 4 ++++
+ tests/tests2/232_i386_asm.c        | 6 +++++-
+ tests/tests2/232_i386_asm.expect   | 4 ++++
+ 5 files changed, 22 insertions(+), 3 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 71d2f5f..0e9f85b 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1004,7 +1004,10 @@ again:
+     /* generate data16 prefix if needed */
+     p66 = 0;
+     if (s == 1)
+-        p66 = 1;
++        /* none for a move to a segment register or one to memory, as
++           GNU as */
++        p66 = (pa->instr_type & OPC_0F) || !(pa->opcode == 0x8e
++            || (pa->opcode == 0x8c && (ops[1].type & OP_EA)));
+     else {
+ 	/* accepting mmx+sse in all operands --> needs 0x66 to
+ 	   switch to sse mode.  Accepting only sse in an operand --> is
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index ea4a0a5..6c81b32 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -137,7 +137,11 @@
+     I(arith4, "add $1,%al") \
+     I(ind1, "jmp *%ax") \
+     I(ind2, "call *%ax") \
+-    I(ind3, "jmp *%rax")
++    I(ind3, "jmp *%rax") \
++    I(seg5, "mov %ax,%ds") \
++    I(seg6, "movw (%rax),%es") \
++    I(seg7, "mov %ds,%ax") \
++    I(seg8, "movw %ds,(%rax)")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 52939dd..e8ececb 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -127,3 +127,7 @@ add $1,%al: 04 01
+ jmp *%ax: 66 ff e0
+ call *%ax: 66 ff d0
+ jmp *%rax: ff e0
++mov %ax,%ds: 8e d8
++movw (%rax),%es: 8e 00
++mov %ds,%ax: 66 8c d8
++movw %ds,(%rax): 8c 18
+diff --git a/tests/tests2/232_i386_asm.c b/tests/tests2/232_i386_asm.c
+index 8786f5c..c764b18 100644
+--- a/tests/tests2/232_i386_asm.c
++++ b/tests/tests2/232_i386_asm.c
+@@ -17,7 +17,11 @@
+     I(ind1, "jmp *%ax") \
+     I(ind2, "call *%ax") \
+     I(ind3, "jmp *%eax") \
+-    I(ind4, "call *(%eax)")
++    I(ind4, "call *(%eax)") \
++    I(seg3, "mov %ax,%ds") \
++    I(seg4, "movw (%eax),%es") \
++    I(seg5, "mov %ds,%ax") \
++    I(seg6, "movw %ds,(%eax)")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/232_i386_asm.expect b/tests/tests2/232_i386_asm.expect
+index 504d697..1115726 100644
+--- a/tests/tests2/232_i386_asm.expect
++++ b/tests/tests2/232_i386_asm.expect
+@@ -13,3 +13,7 @@ jmp *%ax: 66 ff e0
+ call *%ax: 66 ff d0
+ jmp *%eax: ff e0
+ call *(%eax): ff 10
++mov %ax,%ds: 8e d8
++movw (%eax),%es: 8e 00
++mov %ds,%ax: 66 8c d8
++movw %ds,(%eax): 8c 18

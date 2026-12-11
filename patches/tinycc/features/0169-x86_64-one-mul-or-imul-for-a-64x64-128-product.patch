@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 17:16:25 +0200
+Subject: [PATCH] x86_64: one mul or imul for a 64x64->128 product
+
+(unsigned __int128)a * b took the two-word path: mul for the low words
+and two imul for the cross products of the high words, which are only
+the zero or sign extension of the low words.
+
+gen_cast() marks the __int128 it widened from 64 bits with VT_EXT128
+(the high word is 1: zero, 2: the sign), which stays when the value is
+spilled and goes with gv().  gen_opw('*') of two operands widened
+alike (a constant counts as either when it is not negative) multiplies
+the low words with TOK_UMULL (mul) or the new TOK_SMULL (imul).
+---
+ tcc.h                          |  3 +++
+ tccgen.c                       | 39 +++++++++++++++++++++++++++++++++-
+ tests/tests2/257_int128.c      |  5 +++++
+ tests/tests2/257_int128.expect |  5 +++++
+ x86_64-gen.c                   |  5 +++--
+ 5 files changed, 54 insertions(+), 3 deletions(-)
+
+diff --git a/tcc.h b/tcc.h
+index 8e2efe9..ad671ad 100644
+--- a/tcc.h
++++ b/tcc.h
+@@ -1072,6 +1072,8 @@ struct filespec {
+                                 char/short stored in integer registers) */
+ #define VT_NONCONST  0x1000  /* VT_CONST, but not an (C standard) integer
+                                 constant expression */
++#define VT_EXT128    0x00c0  /* __int128 cast from 64 bits, until gv(): its high
++                                word is 1: zero, 2: the sign of the low word */
+ #define VT_MUSTBOUND 0x4000  /* bound checking must be done before
+                                 dereferencing value */
+ #define VT_BOUNDED   0x8000  /* value is bounded. The address of the
+@@ -1179,6 +1181,7 @@ struct filespec {
+ #define TOK_ADDC2   0x88 /* add with carry use */
+ #define TOK_SUBC1   0x89 /* add with carry generation */
+ #define TOK_SUBC2   0x8a /* add with carry use */
++#define TOK_SMULL   0x8c /* signed word x word -> two-word mul */
+ #define TOK_SHL     '<' /* shift left */
+ #define TOK_SAR     '>' /* signed shift right */
+ #define TOK_SHR     0x8b /* unsigned shift right */
+diff --git a/tccgen.c b/tccgen.c
+index 8bb046c..24a5229 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -1517,7 +1517,7 @@ ST_FUNC void save_reg_upstack(int r, int n)
+                    p->c.i */
+                 p->r = (p->r & ~(VT_VALMASK | VT_BOUNDED)) | VT_LLOCAL;
+             } else {
+-                p->r = VT_LVAL | VT_LOCAL;
++                p->r = VT_LVAL | VT_LOCAL | (p->r & VT_EXT128);
+                 p->type.t &= ~VT_ARRAY; /* cannot combine VT_LVAL with VT_ARRAY */
+             }
+             p->sym = NULL;
+@@ -1936,6 +1936,7 @@ ST_FUNC int gv(int rc)
+     int r, r2, r_ok, r2_ok, rc2, bt;
+     int bit_pos, bit_size;
+ 
++    vtop->r &= ~VT_EXT128;
+     /* NOTE: get_reg can modify vstack[] */
+     if (vtop->type.t & VT_BITFIELD) {
+         CType type;
+@@ -2174,6 +2175,35 @@ static void gv_dup(void)
+     vtop->r = r;
+ }
+ 
++#ifdef TCC_HAS_INT128
++/* how the high word of an __int128 follows from the low one: 1 zero,
++   2 the sign, 3 both (a constant, VT_EXT128) */
++static int ext128(SValue *v)
++{
++    int r = v->r & (VT_VALMASK | VT_LVAL | VT_SYM);
++    if (r == VT_CONST)
++        return (int64_t)v->c.i < 0 ? 2 : 3;
++    if ((r < VT_CONST && v->r2 < VT_CONST) || r == (VT_LOCAL | VT_LVAL))
++        return BFGET(v->r, VT_EXT128);
++    return 0;
++}
++
++/* the product of two 64-bit values widened alike, with one mul or imul */
++static int gen_mul128(void)
++{
++    int k = ext128(vtop) & ext128(vtop - 1), t = vtop->type.t;
++    SValue *v;
++
++    if (!k)
++        return 0;
++    for (v = vtop - 1; v <= vtop; v++)
++        v->r &= ~VT_EXT128, v->r2 = VT_CONST, v->type.t = VT_LLONG;
++    gen_op(k & 1 ? TOK_UMULL : TOK_SMULL);
++    vtop->type.t = t;
++    return 1;
++}
++#endif
++
+ #ifdef VT_DWORD
+ /* generate CPU independent two-word integer operations */
+ static void gen_opw(int op)
+@@ -2184,6 +2214,10 @@ static void gen_opw(int op)
+     unsigned short reg_lret = REG_IRE2;
+     SValue tmp;
+ 
++#ifdef TCC_HAS_INT128
++    if (op == '*' && gen_mul128())
++        return;
++#endif
+     switch(op) {
+     case '/':
+     case TOK_PDIV:
+@@ -3708,6 +3742,7 @@ error:
+ #ifdef TCC_HAS_INT128
+         if (ds == 16) {
+             /* high word: zero or the sign */
++            int ext = 1;
+             if (ss < 8)
+                 gen_cast_s(VT_LLONG | (sbt & VT_UNSIGNED));
+             if ((sbt & VT_UNSIGNED) || sbt_bt == VT_PTR) {
+@@ -3717,8 +3752,10 @@ error:
+                 gv_dup();
+                 vpushi(63);
+                 gen_op(TOK_SAR);
++                ext = 2;
+             }
+             lbuild(dbt);
++            vtop->r |= BFVAL(VT_EXT128, ext);
+             goto done;
+         }
+         if (ss == 16) {
+diff --git a/tests/tests2/257_int128.c b/tests/tests2/257_int128.c
+index 4e0761f..c699b65 100644
+--- a/tests/tests2/257_int128.c
++++ b/tests/tests2/257_int128.c
+@@ -83,6 +83,11 @@ int main(void)
+     p("mul", (u128)a * b);
+     p("muls", (s128)sa * (s64)b);
+     p("mul128", y * y);
++    p("mulc", (u128)a * 10);
++    p("mulsc", (s128)sa * -10);
++    p("mulsu", (s128)sa * (u128)a);
++    p("mulmin", (s128)sa * (s64)0x8000000000000000ull);
++    p("mul2", (u128)a * b + (u128)b * (u64)sa + ((u128)ua * a >> 7));
+     p("div", y / a);
+     p("mod", y % 7);
+     p("divs", (s128)y / sa);
+diff --git a/tests/tests2/257_int128.expect b/tests/tests2/257_int128.expect
+index 4f250f4..eb6ceb0 100644
+--- a/tests/tests2/257_int128.expect
++++ b/tests/tests2/257_int128.expect
+@@ -29,6 +29,11 @@ vsar70 ffffffffffffffff fffb72ea61d950c8
+ mul 121fa00ad77d7423 224a4396cc6d0110
+ muls ffffffffffffffff a4fa4fa4fa4fa54b
+ mul128 45dfee09ccd0aefc ca4ab582281edee1
++mulc 0000000000000009 f49f49f49f49f4a0
++mulsc 0000000000000000 0000000000000032
++mulsu fffffffffffffffb 05b05b05b05b05b0
++mulmin 0000000000000002 8000000000000000
++mul2 2453f68373392fce 61b8a0e307a94ebf
+ div 0000000000000001 0000000000000000
+ mod 0000000000000000 0000000000000003
+ divs 003a4114b5225c63 2f8f21e7e10d6d03
+diff --git a/x86_64-gen.c b/x86_64-gen.c
+index 2a70c99..f6ac5e2 100644
+--- a/x86_64-gen.c
++++ b/x86_64-gen.c
+@@ -1908,13 +1908,14 @@ void gen_opi(int op)
+         vtop--;
+         break;
+     case TOK_UMULL:
++    case TOK_SMULL:
+         gv2(RC_RAX, RC_RCX);
+         fr = vtop[0].r;
+         vtop--;
+         save_reg(TREG_RDX);
+         save_reg_upstack(TREG_RAX, 1);
+-        orex(1, fr, 0, 0xf7); /* mul fr */
+-        o(0xe0 + REG_VALUE(fr));
++        orex(1, fr, 0, 0xf7); /* mul/imul fr */
++        o((op == TOK_UMULL ? 0xe0 : 0xe8) + REG_VALUE(fr));
+         vtop->r = TREG_RAX;
+         vtop->r2 = TREG_RDX;
+         break;

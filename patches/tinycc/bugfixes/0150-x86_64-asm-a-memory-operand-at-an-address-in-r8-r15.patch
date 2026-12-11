@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 14:46:56 +0200
+Subject: [PATCH] x86_64-asm: a memory operand at an address in r8-r15
+
+An "m" operand reached through a pointer whose address register was
+r8-r15 became "(%mm0)".."(%mm7)": the name came from the tokens of the
+first eight registers.  The same for %a.
+---
+ i386-asm.c                               | 13 +++++++------
+ tests/tests2/243_asm_mem_high_reg.c      | 23 +++++++++++++++++++++++
+ tests/tests2/243_asm_mem_high_reg.expect |  1 +
+ tests/tests2/Makefile                    |  2 +-
+ 4 files changed, 32 insertions(+), 7 deletions(-)
+ create mode 100644 tests/tests2/243_asm_mem_high_reg.c
+ create mode 100644 tests/tests2/243_asm_mem_high_reg.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index bb2c132..2a2f659 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -2310,15 +2310,16 @@ ST_FUNC void subst_asm_operand(CString *add_str,
+ #endif
+     } else if ((r & VT_VALMASK) == VT_LOCAL) {
+         cstr_printf(add_str, "%d(%%%s)", (int)sv->c.i, get_tok_str(TOK_ASM_xax + 5, NULL));
+-    } else if (r & VT_LVAL) {
++    } else if ((r & VT_LVAL) || modifier == 'a') {
++        /* at the address in a register, or %a: the register as an
++           address */
+         reg = r & VT_VALMASK;
+         if (reg >= VT_CONST)
+             tcc_internal_error("");
+-        cstr_printf(add_str, "(%%%s)", get_tok_str(TOK_ASM_xax + reg, NULL));
+-    } else if (modifier == 'a') {
+-        /* %a: the register as an address */
+-        reg = r & VT_VALMASK;
+-        cstr_printf(add_str, "(%%%s)", get_tok_str(TOK_ASM_xax + reg, NULL));
++        if (reg >= 8)
++            cstr_printf(add_str, "(%%r%d)", reg);
++        else
++            cstr_printf(add_str, "(%%%s)", get_tok_str(TOK_ASM_xax + reg, NULL));
+     } else {
+         /* register case */
+         reg = r & VT_VALMASK;
+diff --git a/tests/tests2/243_asm_mem_high_reg.c b/tests/tests2/243_asm_mem_high_reg.c
+new file mode 100644
+index 0000000..a42f161
+--- /dev/null
++++ b/tests/tests2/243_asm_mem_high_reg.c
+@@ -0,0 +1,23 @@
++/* "m" operands reached through pointers whose address goes to r8-r15:
++   the operand was "(%mm7)" */
++#include <stdio.h>
++
++#define CLOBBERS "rax", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", \
++                 "r12", "r13", "r14"
++
++long sum(const long *p, const long *q, int n)
++{
++    long a = 0;
++    int k;
++    for (k = 0; k < n; k++)
++        __asm__("movq %1,%0; addq %2,%0"
++                : "=&r"(a) : "m"(*p++), "m"(*q++) : CLOBBERS);
++    return a;
++}
++
++int main(void)
++{
++    long p[2] = { 1, 20 }, q[2] = { 300, 4000 };
++    printf("%ld\n", sum(p, q, 2));
++    return 0;
++}
+diff --git a/tests/tests2/243_asm_mem_high_reg.expect b/tests/tests2/243_asm_mem_high_reg.expect
+new file mode 100644
+index 0000000..4eed342
+--- /dev/null
++++ b/tests/tests2/243_asm_mem_high_reg.expect
+@@ -0,0 +1 @@
++4020
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 1fea902..f2bbbe5 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -24,7 +24,7 @@ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 180_asm_imm_addend.test # x86_64 asm
+  SKIP += 176_x86_64_reloc8.test # x86_64 ELF objects
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test # x86_64 ELF objects
+- SKIP += 226_asm_xmm.test # x86_64 asm
++ SKIP += 226_asm_xmm.test 243_asm_mem_high_reg.test # x86_64 asm
+ endif
+ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 85_asm-outside-function.test # x86 asm

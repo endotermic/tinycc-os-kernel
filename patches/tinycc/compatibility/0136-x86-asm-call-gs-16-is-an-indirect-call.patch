@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 13:23:33 +0200
+Subject: [PATCH] x86-asm: call *%gs:16 is an indirect call
+
+The * before a segment prefix was lost when the operand after the
+prefix was parsed: call *%gs:16 became a direct call (musl's system
+call on i386).
+---
+ i386-asm.c                         | 2 ++
+ tests/tests2/159_x86_64_asm.c      | 4 +++-
+ tests/tests2/159_x86_64_asm.expect | 2 ++
+ tests/tests2/232_i386_asm.c        | 5 ++++-
+ tests/tests2/232_i386_asm.expect   | 3 +++
+ 5 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index cfe07b2..08a529a 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -940,11 +940,13 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
+            if (!(pop->type & OP_SEG) || seg_prefix)
+                tcc_error("incorrect prefix");
+            seg_prefix = segment_prefixes[pop->reg];
++           i = pop->type & OP_INDIR; /* call *%gs:16 */
+            next();
+            parse_operand(s1, pop);
+            if (!(pop->type & OP_EA)) {
+                tcc_error("segment prefix must be followed by memory reference");
+            }
++           pop->type |= i;
+         }
+         while (tok == '{') {
+             next();
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 1dd9b87..4555b39 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -159,7 +159,9 @@
+     I(imm8d, "add $0xff80,%ax") \
+     I(imm8e, "imul $0xffffff80,%eax,%ecx") \
+     I(bswap1, "bswap %rax") \
+-    I(bswap2, "bswap %r10")
++    I(bswap2, "bswap %r10") \
++    I(callseg1, "call *%gs:16") \
++    I(callseg2, "jmp *%fs:(%rax)")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 26f5153..5468061 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -150,3 +150,5 @@ add $0xff80,%ax: 66 83 c0 80
+ imul $0xffffff80,%eax,%ecx: 6b c8 80
+ bswap %rax: 48 0f c8
+ bswap %r10: 49 0f ca
++call *%gs:16: 65 ff 14 25 10 00 00 00
++jmp *%fs:(%rax): 64 ff 20
+diff --git a/tests/tests2/232_i386_asm.c b/tests/tests2/232_i386_asm.c
+index 22e5aa6..8febe25 100644
+--- a/tests/tests2/232_i386_asm.c
++++ b/tests/tests2/232_i386_asm.c
+@@ -102,7 +102,10 @@
+     I(imm8d, "add $0xff80,%ax") \
+     I(imm8e, "imul $0xffffff80,%eax,%ecx") \
+     I(imm8f, "push $0xffffff80") \
+-    I(imm8g, "pushw $0xff80")
++    I(imm8g, "pushw $0xff80") \
++    I(callseg1, "call *%gs:16") \
++    I(callseg2, "jmp *%fs:(%eax)") \
++    I(callseg3, "call *%es:4(%ebx,%ecx,2)")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/232_i386_asm.expect b/tests/tests2/232_i386_asm.expect
+index b1bb88c..22f7b20 100644
+--- a/tests/tests2/232_i386_asm.expect
++++ b/tests/tests2/232_i386_asm.expect
+@@ -99,3 +99,6 @@ add $0xff80,%ax: 66 83 c0 80
+ imul $0xffffff80,%eax,%ecx: 6b c8 80
+ push $0xffffff80: 6a 80
+ pushw $0xff80: 66 6a 80
++call *%gs:16: 65 ff 15 10 00 00 00
++jmp *%fs:(%eax): 64 ff 20
++call *%es:4(%ebx,%ecx,2): 26 ff 54 4b 04

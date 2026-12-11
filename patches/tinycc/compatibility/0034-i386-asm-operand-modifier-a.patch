@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 14:01:38 +0200
+Subject: [PATCH] i386-asm: operand modifier %a
+
+    asm("mov %a1, %0" : "=r"(r) : "i"(&v));
+
+was "invalid operand reference after %".  As gcc, %a prints the
+operand as an address: a constant or symbol without "$", a register
+as "(%reg)".
+---
+ i386-asm.c                             |  6 +++++-
+ tccasm.c                               |  3 +++
+ tests/tests2/191_asm_modifier_a.c      | 14 ++++++++++++++
+ tests/tests2/191_asm_modifier_a.expect |  1 +
+ tests/tests2/Makefile                  |  3 +++
+ 5 files changed, 26 insertions(+), 1 deletion(-)
+ create mode 100644 tests/tests2/191_asm_modifier_a.c
+ create mode 100644 tests/tests2/191_asm_modifier_a.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 5cd2d40..2c16624 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1569,7 +1569,7 @@ ST_FUNC void subst_asm_operand(CString *add_str,
+     r = sv->r;
+     if ((r & VT_VALMASK) == VT_CONST) {
+         if (!(r & VT_LVAL) && modifier != 'c' && modifier != 'n' &&
+-	    modifier != 'P')
++	    modifier != 'P' && modifier != 'a')
+             cstr_ccat(add_str, '$');
+         if (r & VT_SYM) {
+ 	    const char *name = get_tok_str(sv->sym->v, NULL);
+@@ -1610,6 +1610,10 @@ ST_FUNC void subst_asm_operand(CString *add_str,
+         if (reg >= VT_CONST)
+             tcc_internal_error("");
+         cstr_printf(add_str, "(%%%s)", get_tok_str(TOK_ASM_xax + reg, NULL));
++    } else if (modifier == 'a') {
++        /* %a: the register as an address */
++        reg = r & VT_VALMASK;
++        cstr_printf(add_str, "(%%%s)", get_tok_str(TOK_ASM_xax + reg, NULL));
+     } else {
+         /* register case */
+         reg = r & VT_VALMASK;
+diff --git a/tccasm.c b/tccasm.c
+index 4100c88..754efcf 100644
+--- a/tccasm.c
++++ b/tccasm.c
+@@ -1273,6 +1273,9 @@ static void subst_asm_operands(ASMOperand *operands, int nb_operands,
+ #endif
+ #ifdef TCC_TARGET_RISCV64
+ 		*str == 'z' ||
++#endif
++#if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64
++		*str == 'a' || /* as an address */
+ #endif
+ 		/* P in GCC would add "@PLT" to symbol refs in PIC mode,
+ 		   and make literal operands not be decorated with '$'.  */
+diff --git a/tests/tests2/191_asm_modifier_a.c b/tests/tests2/191_asm_modifier_a.c
+new file mode 100644
+index 0000000..0db7b8b
+--- /dev/null
++++ b/tests/tests2/191_asm_modifier_a.c
+@@ -0,0 +1,14 @@
++#include <stdio.h>
++
++/* %a: an operand as an address, without "$" */
++int v = 7, w[2] = { 3, 4 };
++int main(void)
++{
++    int r, s, t;
++    int *p = &w[1];
++    __asm__("mov %a1, %0" : "=r"(r) : "i"(&v));
++    __asm__("mov %a1, %0" : "=r"(s) : "i"(&w[1]));
++    __asm__("mov %a1, %0" : "=r"(t) : "r"(p));
++    printf("%d %d %d\n", r, s, t);
++    return 0;
++}
+diff --git a/tests/tests2/191_asm_modifier_a.expect b/tests/tests2/191_asm_modifier_a.expect
+new file mode 100644
+index 0000000..9a2c9cd
+--- /dev/null
++++ b/tests/tests2/191_asm_modifier_a.expect
+@@ -0,0 +1 @@
++7 4 4
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index ab533b0..2413599 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -34,6 +34,7 @@ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 184_asm_binary_const.test # x86 asm
+  SKIP += 189_asm_data.test # x86 asm
+  SKIP += 190_asm_plt.test # x86 asm
++ SKIP += 191_asm_modifier_a.test # x86 asm
+ endif
+ ifeq ($(CONFIG_backtrace),no)
+  SKIP += 113_btdll.test
+@@ -79,6 +80,7 @@ ifeq ($(CONFIG_OSX),yes)
+ endif
+ ifeq ($(CONFIG_pie),yes)
+  SKIP += 148_linker_symbols.test # PIE executables do not use copy relocations
++ SKIP += 191_asm_modifier_a.test # absolute addresses
+ endif
+ ifeq (-$(ARCH)-,-arm-)
+  SKIP += 144_tls.test 146_tls_extern.test # doesn't work currently
+@@ -103,6 +105,7 @@ ARGS =
+ # And some tests don't test the right thing with -run
+ NORUN =
+ 42_function_pointer.test : NORUN = true
++191_asm_modifier_a.test : NORUN = true # absolute addresses
+ # riscv64 asm tests validate encoding, raw regs may crash at runtime
+ 
+ # Some tests might need different flags

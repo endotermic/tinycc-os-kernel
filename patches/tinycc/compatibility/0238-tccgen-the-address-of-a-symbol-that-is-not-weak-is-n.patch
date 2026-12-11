@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 11:37:43 +0200
+Subject: [PATCH] tccgen: the address of a symbol that is not weak is not null
+
+    if (!&x || &x == 0 || !f)
+        undefined_fn();
+
+referenced undefined_fn, and "int b = &x != 0;" was "initializer
+element is not constant".  gcc folds the comparison of such an
+address with 0 even at -O0; "if (&x)" folded already.  The result is
+not a constant expression of the language (VT_NONCONST).
+---
+ tccgen.c                             | 15 +++++++++++++++
+ tests/tests2/301_sym_not_null.c      | 17 +++++++++++++++++
+ tests/tests2/301_sym_not_null.expect |  1 +
+ 3 files changed, 33 insertions(+)
+ create mode 100644 tests/tests2/301_sym_not_null.c
+ create mode 100644 tests/tests2/301_sym_not_null.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 93b65ef..1a57e2f 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -2659,6 +2659,21 @@ static void gen_opic(int op)
+     uint64_t l2 = c2 ? value64(v2->c.i, v2->type.t) : 0;
+     int shm = (t1 == VT_LLONG) ? 63 : 31;
+     int r;
++    SValue *vs = c1 ? v2 : v1;
++
++    /* the address of a symbol that is not weak is not null (not a
++       constant expression though, as with gcc) */
++    if ((op == TOK_EQ || op == TOK_NE) && (c1 ? l1 : c2 ? l2 : 1) == 0
++        && (vs->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == (VT_CONST | VT_SYM)
++        && !vs->sym->a.weak) {
++        vtop--;
++        vtop->r = VT_CONST | VT_NONCONST;
++        vtop->r2 = VT_CONST;
++        vtop->sym = NULL;
++        vtop->c.i = op == TOK_NE;
++        vtop->type.t = VT_INT;
++        return;
++    }
+ 
+     if (c1 && c2) {
+ #ifdef TCC_HAS_INT128
+diff --git a/tests/tests2/301_sym_not_null.c b/tests/tests2/301_sym_not_null.c
+new file mode 100644
+index 0000000..51926bc
+--- /dev/null
++++ b/tests/tests2/301_sym_not_null.c
+@@ -0,0 +1,17 @@
++/* the address of a symbol that is not weak is not null, as gcc folds
++   it: what the test guards need not exist */
++#include <stdio.h>
++
++extern int undefined_fn(void);
++int x, a[2];
++extern int w __attribute__((weak));
++static void f(void) {}
++int b = &x != 0;
++
++int main(void)
++{
++    if (!&x || &a[1] == 0 || !f || 0 == &f)
++        undefined_fn();
++    printf("%d %d %d\n", b, &x != 0, &w != 0);
++    return 0;
++}
+diff --git a/tests/tests2/301_sym_not_null.expect b/tests/tests2/301_sym_not_null.expect
+new file mode 100644
+index 0000000..936f003
+--- /dev/null
++++ b/tests/tests2/301_sym_not_null.expect
+@@ -0,0 +1 @@
++1 1 0

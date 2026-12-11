@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Fri, 11 Dec 2026 12:43:02 +0200
+Subject: [PATCH] x86_64: float and double to unsigned long long are inline
+
+    unsigned long long f(double d) { return d; }
+
+called __fixunsdfdi (__fixunssfdi for a float), which freestanding
+code such as the Linux kernel does not have.  As gcc does: with
+c = (d >= 2^63), (long long)(d - c * 2^63) ^ (c << 63), a float
+widened to double first (exactly).
+---
+ tccgen.c                                    | 24 +++++++++++++
+ tests/tests2/313_x86_64_float_to_u64.c      | 38 +++++++++++++++++++++
+ tests/tests2/313_x86_64_float_to_u64.expect |  2 ++
+ tests/tests2/Makefile                       |  1 +
+ 4 files changed, 65 insertions(+)
+ create mode 100644 tests/tests2/313_x86_64_float_to_u64.c
+ create mode 100644 tests/tests2/313_x86_64_float_to_u64.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index aef211d..5a08fb2 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -3764,6 +3764,30 @@ static void gen_cvt_ftoi1(int t)
+     if (t == (VT_LLONG | VT_UNSIGNED)) {
+         /* not handled natively */
+         st = vtop->type.t & VT_BTYPE;
++#ifdef TCC_TARGET_X86_64
++        if (st != VT_LDOUBLE) {
++            /* inline, as with gcc: with c = (d >= 2^63),
++               (long long)(d - c * 2^63) ^ (c << 63) (a float widens exactly) */
++            gen_cast_s(VT_DOUBLE);
++            gv_dup();
++            vpush_pow2(VT_DOUBLE, 63);
++            gen_op(TOK_GE);
++            gen_cast_s(VT_LLONG);           /* d c */
++            gv_dup();
++            vrott(3);                       /* c d c */
++            gen_cast_s(VT_DOUBLE);
++            vpush_pow2(VT_DOUBLE, 63);
++            gen_op('*');
++            gen_op('-');
++            gen_cast_s(VT_LLONG);           /* c r */
++            vswap();
++            vpushi(63);
++            gen_op(TOK_SHL);
++            gen_op('^');
++            vtop->type.t = t;
++            return;
++        }
++#endif
+         if (st == VT_FLOAT)
+             vpush_helper_func(TOK___fixunssfdi);
+ #if LDOUBLE_SIZE != 8
+diff --git a/tests/tests2/313_x86_64_float_to_u64.c b/tests/tests2/313_x86_64_float_to_u64.c
+new file mode 100644
+index 0000000..ef85f5e
+--- /dev/null
++++ b/tests/tests2/313_x86_64_float_to_u64.c
+@@ -0,0 +1,38 @@
++/* float and double to unsigned long long is inline on x86_64, as with
++   gcc: the helpers are not called */
++#include <stdlib.h>
++#include <stdio.h>
++
++unsigned long long __fixunssfdi(float a) { abort(); return 0; }
++unsigned long long __fixunsdfdi(double a) { abort(); return 0; }
++
++static void put(unsigned long long x, int last)
++{
++    char b[17];
++    int i;
++    for (i = 15; i >= 0; i--, x >>= 4)
++        b[i] = "0123456789abcdef"[x & 15];
++    b[16] = last ? '\n' : ' ';
++    fwrite(b, 1, 17, stdout);
++}
++
++static volatile double d[] = {
++    0, 0.75, 1, 1.5, 2147483647.75, 4294967295.0, 9007199254740993.0,
++    9223372036854774784.0, 9223372036854775808.0, 9223372036854777856.0,
++    18446744073709549568.0,
++};
++static volatile float f[] = {
++    0, 0.75f, 16777216.0f, 9223371487098961920.0f, 9223372036854775808.0f,
++    18446742974197923840.0f,
++};
++
++int main(void)
++{
++    unsigned i;
++
++    for (i = 0; i < sizeof d / sizeof d[0]; i++)
++        put((unsigned long long)d[i], i == sizeof d / sizeof d[0] - 1);
++    for (i = 0; i < sizeof f / sizeof f[0]; i++)
++        put((unsigned long long)f[i], i == sizeof f / sizeof f[0] - 1);
++    return 0;
++}
+diff --git a/tests/tests2/313_x86_64_float_to_u64.expect b/tests/tests2/313_x86_64_float_to_u64.expect
+new file mode 100644
+index 0000000..9925071
+--- /dev/null
++++ b/tests/tests2/313_x86_64_float_to_u64.expect
+@@ -0,0 +1,2 @@
++0000000000000000 0000000000000000 0000000000000001 0000000000000001 000000007fffffff 00000000ffffffff 0020000000000000 7ffffffffffffc00 8000000000000000 8000000000000800 fffffffffffff800
++0000000000000000 0000000000000000 0000000001000000 7fffff8000000000 8000000000000000 ffffff0000000000
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 3b67703..42dd553 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -33,6 +33,7 @@ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 248_x86_64_ms_abi.test 249_x86_64_mcmodel_large.test # x86_64 ELF
+  SKIP += 257_int128.test # x86_64 SysV
+  SKIP += 226_asm_xmm.test 243_asm_mem_high_reg.test 253_x86_64_asm_rip_imm.test 278_x86_64_quad_pcrel.test # x86_64 asm
++ SKIP += 313_x86_64_float_to_u64.test # x86_64 code
+ endif
+ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 85_asm-outside-function.test # x86 asm

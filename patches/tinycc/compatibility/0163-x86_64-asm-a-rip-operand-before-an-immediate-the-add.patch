@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 16:30:28 +0200
+Subject: [PATCH] x86_64-asm: a %rip operand before an immediate, the addend
+
+The field of a %rip-relative operand followed by an immediate is
+relative to the end of the instruction.  tcc subtracted the size of the
+immediate in place, which only its own linker reads in a RELA object:
+linked by GNU ld, "movl $1, var(%rip)" stored 4 bytes after var.  It
+goes into the addend now, as GNU as has it.
+---
+ i386-asm.c                                 | 16 +++++-
+ tests/tests2/253_x86_64_asm_rip_imm.c      | 67 ++++++++++++++++++++++
+ tests/tests2/253_x86_64_asm_rip_imm.expect |  7 +++
+ tests/tests2/Makefile                      |  5 +-
+ 4 files changed, 93 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tests2/253_x86_64_asm_rip_imm.c
+ create mode 100644 tests/tests2/253_x86_64_asm_rip_imm.expect
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 386fb05..288e4ab 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1862,8 +1862,22 @@ again:
+     }
+ 
+     /* after immediate operands, adjust pc-relative address */
+-    if (pc)
++    if (pc) {
++        /* the bytes after the %rip-relative field: its relocation is
++           relative to the end of the instruction */
++#if SHT_RELX == SHT_RELA
++        Section *sr = cur_text_section->reloc;
++        int i = sr ? sr->data_offset / sizeof(ElfW_Rel) : 0;
++        while (--i >= 0) {
++            ElfW_Rel *rel = (ElfW_Rel *)sr->data + i;
++            if (rel->r_offset == pc - 4) {
++                rel->r_addend += pc - ind;
++                return;
++            }
++        }
++#endif
+         add32le(cur_text_section->data + pc - 4, pc - ind);
++    }
+ }
+ 
+ /* return the constraint priority (we allocate first the lowest
+diff --git a/tests/tests2/253_x86_64_asm_rip_imm.c b/tests/tests2/253_x86_64_asm_rip_imm.c
+new file mode 100644
+index 0000000..868e39a
+--- /dev/null
++++ b/tests/tests2/253_x86_64_asm_rip_imm.c
+@@ -0,0 +1,67 @@
++#ifdef READER
++/* the relocations of %rip-relative operands followed by an immediate:
++   the field is relative to the end of the instruction, so the size of
++   the immediate goes into the addend, as GNU as has it (other linkers
++   than tcc's read only the addend of RELA objects) */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <elf.h>
++
++int main(int argc, char **argv)
++{
++    FILE *f = fopen(argv[1], "rb");
++    Elf64_Ehdr *eh;
++    Elf64_Shdr *sh;
++    Elf64_Sym *sym = 0;
++    char *buf, *shstr, *str = 0;
++    long size;
++    int i, j;
++
++    fseek(f, 0, SEEK_END), size = ftell(f), rewind(f);
++    buf = malloc(size), fread(buf, 1, size, f), fclose(f);
++    eh = (Elf64_Ehdr *)buf;
++    sh = (Elf64_Shdr *)(buf + eh->e_shoff);
++    shstr = buf + sh[eh->e_shstrndx].sh_offset;
++    for (i = 0; i < eh->e_shnum; i++)
++        if (sh[i].sh_type == SHT_SYMTAB) {
++            sym = (Elf64_Sym *)(buf + sh[i].sh_offset);
++            str = buf + sh[sh[i].sh_link].sh_offset;
++        }
++    for (i = 0; i < eh->e_shnum; i++) {
++        Elf64_Rela *r = (Elf64_Rela *)(buf + sh[i].sh_offset);
++        char *data = buf + sh[sh[i].sh_info].sh_offset;
++        if (sh[i].sh_type != SHT_RELA
++            || strcmp(shstr + sh[sh[i].sh_info].sh_name, ".text.rip"))
++            continue;
++        for (j = 0; j < sh[i].sh_size / sizeof *r; j++)
++            printf("%s%+d, in place %d\n",
++                   str + sym[ELF64_R_SYM(r[j].r_info)].st_name,
++                   (int)r[j].r_addend, *(int *)(data + r[j].r_offset));
++    }
++    return 0;
++}
++#else
++#include <stdio.h>
++
++int rip_var[4];
++void rip_store(void);
++
++__asm__(".pushsection .text.rip,\"ax\"\n"
++        "rip_store:\n"
++        "  movl $1, rip_var(%rip)\n"
++        "  movl $2, rip_var+8(%rip)\n"
++        "  cmpb $3, rip_var(%rip)\n"
++        "  movw $4, rip_var+4(%rip)\n"
++        "  movq rip_var(%rip), %rax\n"
++        "  shldl $3, %eax, rip_var+12(%rip)\n"
++        "  ret\n"
++        ".popsection");
++
++int main(void)
++{
++    rip_store();
++    printf("%d %d %d %d\n", rip_var[0], rip_var[1], rip_var[2], rip_var[3]);
++    return 0;
++}
++#endif
+diff --git a/tests/tests2/253_x86_64_asm_rip_imm.expect b/tests/tests2/253_x86_64_asm_rip_imm.expect
+new file mode 100644
+index 0000000..f5c182a
+--- /dev/null
++++ b/tests/tests2/253_x86_64_asm_rip_imm.expect
+@@ -0,0 +1,7 @@
++rip_var-8, in place 0
++rip_var+0, in place 0
++rip_var-5, in place 0
++rip_var-2, in place 0
++rip_var-4, in place 0
++rip_var+7, in place 0
++1 4 2 0
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 18cfaf6..b2d8b5c 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -26,7 +26,7 @@ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 176_x86_64_reloc8.test # x86_64 ELF objects
+  SKIP += 219_hidden_direct.test 220_pragma_visibility.test 222_va_arg_inline.test 224_eh_frame_asm.test 242_rela_debug.test # x86_64 ELF objects
+  SKIP += 248_x86_64_ms_abi.test 249_x86_64_mcmodel_large.test # x86_64 ELF
+- SKIP += 226_asm_xmm.test 243_asm_mem_high_reg.test # x86_64 asm
++ SKIP += 226_asm_xmm.test 243_asm_mem_high_reg.test 253_x86_64_asm_rip_imm.test # x86_64 asm
+ endif
+ ifeq (,$(filter i386 x86_64,$(ARCH)))
+  SKIP += 85_asm-outside-function.test # x86 asm
+@@ -185,6 +185,9 @@ GEN-ALWAYS =
+     $(TCC) -c $1 -o $*.o -MD -MF $*.d -Wp,-MT,obj/$*.o -MT $*.o && \
+     sed -n 1p $*.d && rm -f $*.d )
+ 
++253_x86_64_asm_rip_imm.test: T1 = ( \
++    $(TCC) -c $1 -o $*.o && $(TCC) -DREADER -run $1 $*.o && \
++    $(TCC) $*.o -o $*.exe && ./$*.exe && rm -f $*.o )
+ 252_asm_visibility.test: T1 = ( \
+     $(TCC) -c $1 -o $*.o && $(TCC) -DREADER $1 -o $*-r.exe && \
+     ./$*-r.exe $*.o && rm -f $*.o $*-r.exe )

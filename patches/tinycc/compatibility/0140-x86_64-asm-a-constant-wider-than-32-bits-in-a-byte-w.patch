@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 13:27:44 +0200
+Subject: [PATCH] x86_64-asm: a constant wider than 32 bits in a byte, word or
+ long operation
+
+andl $(~0xFF000000),%ecx found no form: the constant was a 64-bit
+immediate.  As GNU as, it is cut to the size of the operation (the
+kernel's head_64.S).
+---
+ i386-asm.c                         | 16 +++++++++++-----
+ tests/tests2/159_x86_64_asm.c      |  4 +++-
+ tests/tests2/159_x86_64_asm.expect |  2 ++
+ 3 files changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index eb0d730..b4d50a5 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1120,9 +1120,11 @@ again:
+                 v |= OP_EA;
+ 	    op_type[i] = v;
+             /* as GNU as, $0xffffff80 is an 8-bit immediate of a 32-bit
+-               operation, $0xff80 one of a 16-bit operation */
+-            if (v == OP_IM8S && (ops[j].type & OP_IM32) && !ops[j].e.sym
+-                && (uint32_t)ops[j].e.v == ops[j].e.v) {
++               operation, $0xff80 one of a 16-bit operation, and a
++               constant wider than 32 bits is cut to the size of a byte,
++               word or long operation */
++            if ((v & (OP_IM8S | OP_IM32)) && !ops[j].e.sym
++                && (ops[j].type & (OP_IM32 | OP_IM64))) {
+                 k = s;
+                 if (opcode == TOK_ASM_push)
+                     k = CODE64 ? 3 : CODE16 && !CODE16GCC ? 1 : 2;
+@@ -1130,9 +1132,13 @@ again:
+                     k = opcode == TOK_ASM_pushw ? 1 : 2;
+                 else if (k == NBWLX - 1 && (ops[nb_ops - 1].type & OP_REG))
+                     k = reg_to_size[ops[nb_ops - 1].type & OP_REG];
+-                if (k == 1 ? (int16_t)ops[j].e.v == (int8_t)ops[j].e.v
+-                    : k == 2 && (int32_t)ops[j].e.v == (int8_t)ops[j].e.v)
++                if (v == OP_IM8S && (uint32_t)ops[j].e.v == ops[j].e.v
++                    && (k == 1 ? (int16_t)ops[j].e.v == (int8_t)ops[j].e.v
++                        : k == 2 && (int32_t)ops[j].e.v == (int8_t)ops[j].e.v))
+                     ops[j].type |= OP_IM8S;
++                if (ops[j].type == OP_IM64 && k >= 0 && k <= 2
++                    && (it == OPC_ARITH || (pa->instr_type & (OPC_B | OPC_WLX))))
++                    ops[j].type |= OP_IM32;
+             }
+             if ((ops[j].type & v) == 0)
+                 goto next;
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 5313250..5256d37 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -166,7 +166,9 @@
+     I(idx2, "lea (, %r9, 2),%rax") \
+     I(par1, "mov (1+2)*4(%rsi),%eax") \
+     I(par2, "mov (4)+8(%rsi,%rax,2),%eax") \
+-    I(par3, "mov (12),%eax")
++    I(par3, "mov (12),%eax") \
++    I(trunc1, "andl $(~0xFF000000),%ecx") \
++    I(trunc2, "andl $0xffffffff00ffffff,(%rax)")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index 59aca63..6ad7053 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -157,3 +157,5 @@ lea (, %r9, 2),%rax: 4a 8d 04 4d 00 00 00 00
+ mov (1+2)*4(%rsi),%eax: 8b 46 0c
+ mov (4)+8(%rsi,%rax,2),%eax: 8b 44 46 0c
+ mov (12),%eax: 8b 04 25 0c 00 00 00
++andl $(~0xFF000000),%ecx: 81 e1 ff ff ff 00
++andl $0xffffffff00ffffff,(%rax): 81 20 ff ff ff 00

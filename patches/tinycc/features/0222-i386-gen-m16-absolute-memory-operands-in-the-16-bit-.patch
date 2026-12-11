@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 22:34:19 +0200
+Subject: [PATCH] i386-gen: -m16 absolute memory operands in the 16-bit form
+
+With -m16 an absolute memory operand took the 32-bit form, an address
+size prefix and a 32-bit displacement (R_386_32).  GNU as with
+.code16gcc uses the 16-bit form, modrm r/m 6 and a 16-bit displacement
+(R_386_16), when the address fits: code for 16-bit mode, as the kernel's
+real-mode setup, is linked below 64 KB, and the linker reports an
+address that does not fit.  gen_modrm() now does the same; a constant
+address above 64 KB keeps the 32-bit form, and an address as an
+immediate stays 32-bit.
+
+The kernel's real-mode setup is 3.2% smaller.
+---
+ i386-gen.c                           | 20 +++++--
+ tests/tests2/285_i386_m16_abs.c      | 79 ++++++++++++++++++++++++++++
+ tests/tests2/285_i386_m16_abs.expect |  7 +++
+ tests/tests2/Makefile                |  5 +-
+ 4 files changed, 107 insertions(+), 4 deletions(-)
+ create mode 100644 tests/tests2/285_i386_m16_abs.c
+ create mode 100644 tests/tests2/285_i386_m16_abs.expect
+
+diff --git a/i386-gen.c b/i386-gen.c
+index ed1059f..264ae42 100644
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -312,9 +312,16 @@ static int opc16(int opc)
+ static void gen_modrm(int opc, int op_r2, int r, Sym *sym, int c)
+ {
+     int op_reg = REG_VALUE(op_r2) << 3;
++    /* -m16: an absolute address takes the 16-bit form (modrm 6, an
++       R_386_16 relocation), as with GNU as' .code16gcc: such code is
++       linked below 64 KB */
++    int abs16 = M16 && (r & VT_VALMASK) == VT_CONST
++        && !((r & VT_SYM) && (sym->type.t & VT_TLS))
++        && (c == (short)c || c == (unsigned short)c);
+ 
+     if (M16) {
+-        o67();
++        if (!abs16)
++            o67();
+         opc = opc16(opc);
+     }
+     if ((r & VT_SYM) && (sym->type.t & VT_TLS)) {
+@@ -354,8 +361,15 @@ static void gen_modrm(int opc, int op_r2, int r, Sym *sym, int c)
+     } else if ((r & VT_VALMASK) == VT_CONST) {
+         /* constant memory reference */
+         o(opc);
+-        o(0x05 | op_reg);
+-        gen_addr32(r, sym, c);
++        if (abs16) {
++            o(0x06 | op_reg);
++            if (r & VT_SYM)
++                greloc(cur_text_section, sym, ind, R_386_16);
++            gen_le16(c);
++        } else {
++            o(0x05 | op_reg);
++            gen_addr32(r, sym, c);
++        }
+     } else if ((r & VT_VALMASK) == VT_LOCAL) {
+ 	o(opc);
+         /* currently, we use only ebp as base */
+diff --git a/tests/tests2/285_i386_m16_abs.c b/tests/tests2/285_i386_m16_abs.c
+new file mode 100644
+index 0000000..3404248
+--- /dev/null
++++ b/tests/tests2/285_i386_m16_abs.c
+@@ -0,0 +1,79 @@
++#ifdef READER
++/* the relocations of the .text of an object compiled with -m16: an
++   absolute memory operand takes the 16-bit form (R_386_16), as with
++   GNU as' .code16gcc; an address as an immediate stays 32-bit */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <elf.h>
++
++int main(int argc, char **argv)
++{
++    FILE *f = fopen(argv[1], "rb");
++    Elf32_Ehdr *eh;
++    Elf32_Shdr *sh;
++    Elf32_Sym *sym = 0;
++    char *buf, *shstr, *str = 0;
++    long size;
++    int i, j;
++
++    fseek(f, 0, SEEK_END), size = ftell(f), rewind(f);
++    buf = malloc(size), fread(buf, 1, size, f), fclose(f);
++    eh = (Elf32_Ehdr *)buf;
++    sh = (Elf32_Shdr *)(buf + eh->e_shoff);
++    shstr = buf + sh[eh->e_shstrndx].sh_offset;
++    for (i = 0; i < eh->e_shnum; i++)
++        if (sh[i].sh_type == SHT_SYMTAB) {
++            sym = (Elf32_Sym *)(buf + sh[i].sh_offset);
++            str = buf + sh[sh[i].sh_link].sh_offset;
++        }
++    for (i = 0; i < eh->e_shnum; i++) {
++        Elf32_Rel *r = (Elf32_Rel *)(buf + sh[i].sh_offset);
++        unsigned char *data = (unsigned char *)buf + sh[sh[i].sh_info].sh_offset;
++        if (sh[i].sh_type != SHT_REL
++            || strcmp(shstr + sh[sh[i].sh_info].sh_name, ".text"))
++            continue;
++        for (j = 0; j < sh[i].sh_size / sizeof *r; j++) {
++            unsigned char *p = data + r[j].r_offset;
++            char *name = str + sym[ELF32_R_SYM(r[j].r_info)].st_name;
++            if (!*name)
++                continue; /* the section symbols of calls and strings */
++            switch (ELF32_R_TYPE(r[j].r_info)) {
++            case R_386_16:
++                /* the modrm byte before: mod 0, r/m 6 */
++                printf("%s+%d R_386_16 modrm %s\n", name, (short)(p[0] | p[1] << 8),
++                       (p[-1] & 0xc7) == 6 ? "ok" : "bad");
++                break;
++            case R_386_32:
++                printf("%s+%d R_386_32\n", name, p[0] | p[1] << 8 | p[2] << 16 | p[3] << 24);
++                break;
++            }
++        }
++    }
++    return 0;
++}
++#else
++int g_int;
++short g_short;
++unsigned char g_bytes[8];
++struct { int a, b; } g_st;
++
++void set(void)
++{
++    g_int = 5;
++    g_short = g_int + 1;
++    g_bytes[3] = 7;
++    g_st.b = g_bytes[3];
++}
++
++int *addr(void)
++{
++    return &g_st.b;
++}
++
++/* constant addresses: no relocation, 16-bit form below 64 KB */
++int fixed(void)
++{
++    return *(volatile int *)0x1000 + *(volatile int *)0x123456;
++}
++#endif
+diff --git a/tests/tests2/285_i386_m16_abs.expect b/tests/tests2/285_i386_m16_abs.expect
+new file mode 100644
+index 0000000..02be60c
+--- /dev/null
++++ b/tests/tests2/285_i386_m16_abs.expect
+@@ -0,0 +1,7 @@
++g_int+0 R_386_16 modrm ok
++g_int+0 R_386_16 modrm ok
++g_short+0 R_386_16 modrm ok
++g_bytes+3 R_386_16 modrm ok
++g_bytes+3 R_386_16 modrm ok
++g_st+4 R_386_16 modrm ok
++g_st+4 R_386_32
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 22e470f..ff1b72e 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -18,7 +18,7 @@ ifeq (,$(filter i386,$(ARCH)))
+  SKIP += 186_i386_regparm_stdcall.test 187_i386_regparm_ptr_call.test
+  SKIP += 229_i386_regparm.test 230_i386_mregparm.test 231_i386_mrtd.test 232_i386_asm.test 233_i386_code16.test 235_i386_code16gcc.test
+  SKIP += 250_i386_pic.test 251_i386_asm_got.test 270_i386_asm_nops.test 281_i386_asm_quad.test
+- SKIP += 282_i386_codesize.test 283_i386_relax.test 284_i386_relax_asm.test
++ SKIP += 282_i386_codesize.test 283_i386_relax.test 284_i386_relax_asm.test 285_i386_m16_abs.test
+ endif
+ ifneq (,$(filter i386,$(ARCH)))
+  SKIP += 268_func_conv_ignored.test # other targets
+@@ -235,6 +235,9 @@ GEN-ALWAYS =
+ 249_x86_64_mcmodel_large.test: T1 = ( \
+     $(TCC) -mcmodel=large -c $1 -o $*.o && $(TCC) -DREADER -run $1 $*.o && \
+     $(TCC) $*.o -o $*.exe && ./$*.exe && rm -f $*.o )
++285_i386_m16_abs.test: T1 = ( \
++    $(TCC) -m16 -c $1 -o $*.o && $(TCC) -DREADER $1 -o $*-r.exe && \
++    ./$*-r.exe $*.o && rm -f $*.o $*-r.exe )
+ 247_asm_local_label_reloc.test: T1 = ( \
+     $(TCC) -c $1 -o $*.o && $(TCC) -DREADER -run $1 $*.o && \
+     $(TCC) $*.o -o $*.exe && ./$*.exe && rm -f $*.o )

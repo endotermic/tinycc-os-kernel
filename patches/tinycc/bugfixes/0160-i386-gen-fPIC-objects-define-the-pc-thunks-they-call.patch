@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 16:04:15 +0200
+Subject: [PATCH] i386-gen: -fPIC objects define the pc thunks they call
+
+__x86.get_pc_thunk.* came from libtcc1 only, so an object linked
+without it had an undefined symbol, and GNU ld turned the calls into
+text relocations of a shared object.  As gcc does, the object now has
+the thunk in a section of its own, weak and hidden.
+---
+ i386-gen.c                       | 25 +++++++++++++++++++++++++
+ tests/tests2/250_i386_pic.c      |  7 +++++++
+ tests/tests2/250_i386_pic.expect |  1 +
+ 3 files changed, 33 insertions(+)
+
+diff --git a/i386-gen.c b/i386-gen.c
+index ca21088..fc91f79 100644
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -213,6 +213,30 @@ ST_FUNC void gen_fill_nops(int bytes)
+ }
+ 
+ static void gen_static_call(int v);
++
++/* "mov (%esp), r; ret" in a section of its own, weak and hidden like the
++   copies gcc puts in every object, so that the object needs no library */
++static void define_pc_thunk(int r, const char *name)
++{
++    Sym *sym = external_helper_sym(tok_alloc_const(name));
++    char buf[40];
++    Section *s;
++    unsigned char *p;
++
++    if (sym->c && elfsym(sym)->st_shndx != SHN_UNDEF)
++        return;
++    snprintf(buf, sizeof buf, ".text.%s", name);
++    s = find_section(tcc_state, buf);
++    if (s->data_offset == 0) {
++        s->sh_flags |= SHF_EXECINSTR;
++        p = section_ptr_add(s, 4);
++        p[0] = 0x8b, p[1] = 0x04 | r << 3, p[2] = 0x24, p[3] = 0xc3;
++    }
++    sym->a.weak = 1;
++    sym->a.visibility = STV_HIDDEN;
++    put_extern_sym(sym, s, 0, 4);
++}
++
+ static void get_pc_thunk(int r, int add)
+ {
+     static const char * const pc_thunk_name[] = {
+@@ -223,6 +247,7 @@ static void get_pc_thunk(int r, int add)
+     };
+     if (nocode_wanted)
+         return;
++    define_pc_thunk(r, pc_thunk_name[r]);
+     gen_static_call(tok_alloc_const(pc_thunk_name[r]));
+     if (add) {
+         Sym label = {0};
+diff --git a/tests/tests2/250_i386_pic.c b/tests/tests2/250_i386_pic.c
+index 9df42ea..4fad330 100644
+--- a/tests/tests2/250_i386_pic.c
++++ b/tests/tests2/250_i386_pic.c
+@@ -55,6 +55,13 @@ int main(int argc, char **argv)
+                 printf(" %s", kinds[k]);
+         printf("\n");
+     }
++    /* the object defines the thunk it calls */
++    for (j = 0; j < nsym; j++)
++        if (!strcmp(str + sym[j].st_name, "__x86.get_pc_thunk.bx"))
++            printf("%s: %s %s %s\n", str + sym[j].st_name,
++                   sym[j].st_shndx == SHN_UNDEF ? "undefined" : "defined",
++                   ELF32_ST_BIND(sym[j].st_info) == STB_WEAK ? "weak" : "global",
++                   ELF32_ST_VISIBILITY(sym[j].st_other) == STV_HIDDEN ? "hidden" : "default");
+     return 0;
+ }
+ #else
+diff --git a/tests/tests2/250_i386_pic.expect b/tests/tests2/250_i386_pic.expect
+index 30dd0a8..77e9bbc 100644
+--- a/tests/tests2/250_i386_pic.expect
++++ b/tests/tests2/250_i386_pic.expect
+@@ -5,5 +5,6 @@ add: plt
+ mul: pc-relative
+ hadd: pc-relative
+ printf: plt
++__x86.get_pc_thunk.bx: defined weak hidden
+ 21 5 20 39093746760 23.5 hello 5
+ 16 42 22

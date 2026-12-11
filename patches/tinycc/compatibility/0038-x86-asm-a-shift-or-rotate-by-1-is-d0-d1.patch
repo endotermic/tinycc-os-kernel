@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 14:07:17 +0200
+Subject: [PATCH] x86-asm: a shift or rotate by 1 is d0/d1
+
+"shl $1, %eax" was c1 e0 01 where GNU as writes d1 e0, one byte less.
+GRUB's i386-pc boot code came out longer than with GNU as.
+---
+ i386-asm.c                         | 4 ++++
+ tests/tests2/159_x86_64_asm.c      | 4 +++-
+ tests/tests2/159_x86_64_asm.expect | 2 ++
+ tests/tests2/189_asm_data.c        | 8 +++++++-
+ tests/tests2/189_asm_data.expect   | 6 ++++++
+ 5 files changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 938a502..7c0c344 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -1021,6 +1021,10 @@ again:
+     } else if (v == 0xcd && ops[0].e.v == 3 && !ops[0].e.sym) {
+         v--; /* int $3 case */
+         nb_ops = 0;
++    } else if (v == 0xc0 && OPCT_IS(pa->instr_type, OPC_SHIFT)
++               && ops[0].e.v == 1 && !ops[0].e.sym) {
++        v = 0xd0; /* shift by 1, as GNU as */
++        op_type[0] = 0;
+     } else if ((v == 0x06 || v == 0x07)) {
+         if (ops[0].reg >= 4) {
+             /* push/pop %fs or %gs */
+diff --git a/tests/tests2/159_x86_64_asm.c b/tests/tests2/159_x86_64_asm.c
+index 06292ca..d4c0293 100644
+--- a/tests/tests2/159_x86_64_asm.c
++++ b/tests/tests2/159_x86_64_asm.c
+@@ -29,7 +29,9 @@
+     I(dseg1, "mov %ds:(%rax),%rbx") \
+     I(dseg2, "mov %ss:(%rsp),%rbx") \
+     I(dseg3, "mov %ss:(%r12),%rbx") \
+-    I(dseg4, "mov %ds:(%rbp),%rbx")
++    I(dseg4, "mov %ds:(%rbp),%rbx") \
++    I(shift1, "shl $1,%rax") \
++    I(shift2, "sar $1,%r9d")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ INSNS
+diff --git a/tests/tests2/159_x86_64_asm.expect b/tests/tests2/159_x86_64_asm.expect
+index bb50d28..a43e9de 100644
+--- a/tests/tests2/159_x86_64_asm.expect
++++ b/tests/tests2/159_x86_64_asm.expect
+@@ -19,3 +19,5 @@ mov %ds:(%rax),%rbx: 48 8b 18
+ mov %ss:(%rsp),%rbx: 48 8b 1c 24
+ mov %ss:(%r12),%rbx: 36 49 8b 1c 24
+ mov %ds:(%rbp),%rbx: 3e 48 8b 5d 00
++shl $1,%rax: 48 d1 e0
++sar $1,%r9d: 41 d1 f9
+diff --git a/tests/tests2/189_asm_data.c b/tests/tests2/189_asm_data.c
+index 434802f..9705cc9 100644
+--- a/tests/tests2/189_asm_data.c
++++ b/tests/tests2/189_asm_data.c
+@@ -19,7 +19,13 @@
+     I(seg2, "ds nop") \
+     I(seg3, "fs lodsb") \
+     I(port1, "inl (%dx), %eax") \
+-    I(port2, "outb %al, (%dx)")
++    I(port2, "outb %al, (%dx)") \
++    I(shift1, "shl $1, %eax") \
++    I(shift2, "ror $1, %dl") \
++    I(shift3, "sar $1, %ax") \
++    I(shift4, "rcl $(2-1), %ebx") \
++    I(shift5, "shl $2, %eax") \
++    I(shift6, "shr %eax")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ ITEMS
+diff --git a/tests/tests2/189_asm_data.expect b/tests/tests2/189_asm_data.expect
+index ebb9c93..49d684f 100644
+--- a/tests/tests2/189_asm_data.expect
++++ b/tests/tests2/189_asm_data.expect
+@@ -11,3 +11,9 @@ ds nop: 3e 90
+ fs lodsb: 64 ac
+ inl (%dx), %eax: ed
+ outb %al, (%dx): ee
++shl $1, %eax: d1 e0
++ror $1, %dl: d0 ca
++sar $1, %ax: 66 d1 f8
++rcl $(2-1), %ebx: d1 d3
++shl $2, %eax: c1 e0 02
++shr %eax: d1 e8

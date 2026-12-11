@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 19:02:18 +0200
+Subject: [PATCH] tccgen: the i386 calling conventions are ignored on other
+ targets
+
+    int f(int);
+    int __attribute__((stdcall)) f(int x) { return x + 1; }
+
+gave "incompatible types for redefinition of 'f'" on x86_64, as did
+fastcall, thiscall and cdecl: tcc keeps them in the type and compares
+them on every target, though only i386 uses them.  gcc ignores them
+elsewhere (with a warning).  Now only ms_abi counts there; C67, which
+uses stdcall, keeps the comparison.
+---
+ tccgen.c                                  |  6 +++++-
+ tests/tests2/268_func_conv_ignored.c      | 20 ++++++++++++++++++++
+ tests/tests2/268_func_conv_ignored.expect |  1 +
+ tests/tests2/Makefile                     |  3 +++
+ 4 files changed, 29 insertions(+), 1 deletion(-)
+ create mode 100644 tests/tests2/268_func_conv_ignored.c
+ create mode 100644 tests/tests2/268_func_conv_ignored.expect
+
+diff --git a/tccgen.c b/tccgen.c
+index 8a650b5..5622db1 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -3113,7 +3113,8 @@ static inline int is_null_pointer(SValue *p)
+ /* compare function types. OLD functions match any new functions */
+ /* the calling convention of a function type, to compare: under -mrtd
+    one without cdecl pops its arguments as stdcall (gcc), unless it is
+-   variadic */
++   variadic.  The i386 conventions mean nothing on other targets, and
++   gcc ignores them there. */
+ static int func_call_conv(Sym *s)
+ {
+     int fc = s->f.func_call, pops = s->f.func_stdcall;
+@@ -3124,6 +3125,9 @@ static int func_call_conv(Sym *s)
+         else if (fc >= FUNC_FASTCALL1 && fc <= FUNC_FASTCALL3)
+             pops = 1;
+     }
++#elif !defined TCC_TARGET_C67
++    if (fc != FUNC_MSABI)
++        fc = FUNC_CDECL;
+ #endif
+     return fc | pops << 8;
+ }
+diff --git a/tests/tests2/268_func_conv_ignored.c b/tests/tests2/268_func_conv_ignored.c
+new file mode 100644
+index 0000000..0552cb1
+--- /dev/null
++++ b/tests/tests2/268_func_conv_ignored.c
+@@ -0,0 +1,20 @@
++/* the i386 calling conventions are ignored on other targets, as by gcc:
++   declarations that differ only in them are of the same type */
++#include <stdio.h>
++
++int f(int);
++int __attribute__((stdcall)) f(int);
++int __attribute__((fastcall)) f(int);
++int __attribute__((cdecl)) f(int);
++int __attribute__((stdcall)) f(int x) { return x + 1; }
++
++int __attribute__((thiscall)) g(int x);
++int g(int x) { return x * 2; }
++
++int main(void)
++{
++    int (*pf)(int) = f;
++    int (__attribute__((stdcall)) *pg)(int) = g;
++    printf("%d %d\n", pf(1), pg(3));
++    return 0;
++}
+diff --git a/tests/tests2/268_func_conv_ignored.expect b/tests/tests2/268_func_conv_ignored.expect
+new file mode 100644
+index 0000000..d69ecad
+--- /dev/null
++++ b/tests/tests2/268_func_conv_ignored.expect
+@@ -0,0 +1 @@
++2 6
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index e49bb0f..2d048bb 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -19,6 +19,9 @@ ifeq (,$(filter i386,$(ARCH)))
+  SKIP += 229_i386_regparm.test 230_i386_mregparm.test 231_i386_mrtd.test 232_i386_asm.test 233_i386_code16.test 235_i386_code16gcc.test
+  SKIP += 250_i386_pic.test 251_i386_asm_got.test
+ endif
++ifneq (,$(filter i386,$(ARCH)))
++ SKIP += 268_func_conv_ignored.test # other targets
++endif
+ ifneq (-$(ARCH)-,-x86_64-)
+  SKIP += 159_x86_64_asm.test # x86_64 asm
+  SKIP += 169_asm_const_operand.test # x86_64 asm

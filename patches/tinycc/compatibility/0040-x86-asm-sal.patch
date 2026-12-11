@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 14:09:03 +0200
+Subject: [PATCH] x86-asm: sal
+
+GNU as takes sal as another name of shl; tcc did not know it.  GRUB's
+rs_decoder.h, assembler output of gcc, has "sall".
+---
+ i386-asm.c                       | 6 ++++--
+ i386-tok.h                       | 1 +
+ tests/tests2/189_asm_data.c      | 5 ++++-
+ tests/tests2/189_asm_data.expect | 3 +++
+ 4 files changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/i386-asm.c b/i386-asm.c
+index 7c0c344..6d5397d 100644
+--- a/i386-asm.c
++++ b/i386-asm.c
+@@ -793,7 +793,7 @@ again:
+ 	        s++;
+ 	      }
+         } else if (it == OPC_SHIFT) {
+-            if (!(opcode >= pa->sym && opcode < pa->sym + 7*NBWLX))
++            if (!(opcode >= pa->sym && opcode < pa->sym + 8*NBWLX))
+                 continue;
+             s = (opcode - pa->sym) % NBWLX;
+         } else if (it == OPC_TEST) {
+@@ -1147,7 +1147,9 @@ again:
+     if (OPCT_IS(pa->instr_type, OPC_SHIFT)) {
+         reg = (opcode - pa->sym) / NBWLX;
+         if (reg == 6)
+-            reg = 7;
++            reg = 7; /* sar */
++        else if (reg == 7)
++            reg = 4; /* sal = shl */
+     } else if (OPCT_IS(pa->instr_type, OPC_ARITH)) {
+         reg = (opcode - pa->sym) / NBWLX;
+     } else if (OPCT_IS(pa->instr_type, OPC_FARITH)) {
+diff --git a/i386-tok.h b/i386-tok.h
+index 2907105..8b3914f 100644
+--- a/i386-tok.h
++++ b/i386-tok.h
+@@ -210,6 +210,7 @@
+  DEF_BWLX(shl)
+  DEF_BWLX(shr)
+  DEF_BWLX(sar)
++ DEF_BWLX(sal)
+ 
+  DEF_WLX(shld)
+  DEF_WLX(shrd)
+diff --git a/tests/tests2/189_asm_data.c b/tests/tests2/189_asm_data.c
+index 9705cc9..094ff27 100644
+--- a/tests/tests2/189_asm_data.c
++++ b/tests/tests2/189_asm_data.c
+@@ -25,7 +25,10 @@
+     I(shift3, "sar $1, %ax") \
+     I(shift4, "rcl $(2-1), %ebx") \
+     I(shift5, "shl $2, %eax") \
+-    I(shift6, "shr %eax")
++    I(shift6, "shr %eax") \
++    I(sal1, "sal $3, %eax") \
++    I(sal2, "salb $1, %al") \
++    I(sal3, "sall %cl, %ebx")
+ 
+ #define I(n, s) extern unsigned char n[], n##_end[];
+ ITEMS
+diff --git a/tests/tests2/189_asm_data.expect b/tests/tests2/189_asm_data.expect
+index 49d684f..f51046e 100644
+--- a/tests/tests2/189_asm_data.expect
++++ b/tests/tests2/189_asm_data.expect
+@@ -17,3 +17,6 @@ sar $1, %ax: 66 d1 f8
+ rcl $(2-1), %ebx: d1 d3
+ shl $2, %eax: c1 e0 02
+ shr %eax: d1 e8
++sal $3, %eax: c1 e0 03
++salb $1, %al: d0 e0
++sall %cl, %ebx: d3 e3

@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 15:12:11 +0200
+Subject: [PATCH] tccdefs: __builtin_object_size
+
+tcc never knows the size of the object, so give gcc's answer for that
+case: (size_t)-1 for types 0 and 1, 0 for types 2 and 3.  Same for
+__builtin_dynamic_object_size.  Before, both were implicit function
+declarations and the link failed (fortify headers, the Linux kernel).
+---
+ include/tccdefs.h                           |  3 +++
+ tests/tests2/209_builtin_object_size.c      | 23 +++++++++++++++++++++
+ tests/tests2/209_builtin_object_size.expect |  5 +++++
+ 3 files changed, 31 insertions(+)
+ create mode 100644 tests/tests2/209_builtin_object_size.c
+ create mode 100644 tests/tests2/209_builtin_object_size.expect
+
+diff --git a/include/tccdefs.h b/include/tccdefs.h
+index 5d156d7..96cbe5c 100644
+--- a/include/tccdefs.h
++++ b/include/tccdefs.h
+@@ -208,6 +208,9 @@
+ 
+     #define __builtin_offsetof(type, field) ((__SIZE_TYPE__)&((type*)0)->field)
+     #define __builtin_extract_return_addr(x) x
++    /* the size is never known: (size_t)-1 for types 0 and 1, 0 for 2 and 3 */
++    #define __builtin_object_size(ptr, type) (((type) & 2) ? (__SIZE_TYPE__)0 : (__SIZE_TYPE__)-1)
++    #define __builtin_dynamic_object_size(ptr, type) __builtin_object_size(ptr, type)
+ #if !defined __linux__ && !defined _WIN32
+     /* used by math.h */
+     #define __builtin_huge_val() 1e500
+diff --git a/tests/tests2/209_builtin_object_size.c b/tests/tests2/209_builtin_object_size.c
+new file mode 100644
+index 0000000..a62d999
+--- /dev/null
++++ b/tests/tests2/209_builtin_object_size.c
+@@ -0,0 +1,23 @@
++#include <stdio.h>
++
++typedef __SIZE_TYPE__ size_t;
++
++size_t f(char *p, int t)
++{
++    switch (t) {
++    case 0: return __builtin_object_size(p, 0);
++    case 1: return __builtin_object_size(p, 1);
++    case 2: return __builtin_object_size(p, 2);
++    case 3: return __builtin_object_size(p, 3);
++    }
++    return __builtin_dynamic_object_size(p, 0);
++}
++
++int main(void)
++{
++    char buf[10];
++    int t;
++    for (t = 0; t < 5; t++)
++        printf("%d: %d\n", t, f(buf, t) == (size_t)-1 ? -1 : (int)f(buf, t));
++    return 0;
++}
+diff --git a/tests/tests2/209_builtin_object_size.expect b/tests/tests2/209_builtin_object_size.expect
+new file mode 100644
+index 0000000..127f188
+--- /dev/null
++++ b/tests/tests2/209_builtin_object_size.expect
+@@ -0,0 +1,5 @@
++0: -1
++1: -1
++2: 0
++3: 0
++4: -1

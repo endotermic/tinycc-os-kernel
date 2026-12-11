@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Wed, 9 Dec 2026 17:51:17 +0200
+Subject: [PATCH] i386-gen: no regparm for a variadic function
+
+As gcc, a variadic function takes all its arguments on the stack, and
+the caller pops them, also with stdcall.
+---
+ i386-gen.c                           | 10 ++++++++--
+ tests/tests2/229_i386_regparm.c      | 29 +++++++++++++++++++++++++---
+ tests/tests2/229_i386_regparm.expect |  4 +++-
+ 3 files changed, 37 insertions(+), 6 deletions(-)
+
+diff --git a/i386-gen.c b/i386-gen.c
+index a43e47b..3add1cb 100644
+--- a/i386-gen.c
++++ b/i386-gen.c
+@@ -621,6 +621,9 @@ ST_FUNC void gfunc_call(int nb_args)
+ 
+     func_sym = vtop[-nb_args].type.ref;
+     func_call = func_sym->f.func_call;
++    if (func_call >= FUNC_FASTCALL1 && func_call <= FUNC_FASTCALL3
++        && func_sym->f.func_type == FUNC_ELLIPSIS)
++        func_call = FUNC_CDECL; /* as gcc: all on the stack */
+     regparm_nb = 0;
+     if (func_call >= FUNC_FASTCALL1 && func_call <= FUNC_FASTCALL3) {
+         /* the register arguments are pushed last, so that they can be
+@@ -736,7 +739,7 @@ ST_FUNC void gfunc_call(int nb_args)
+     gcall_or_jmp(0);
+ 
+     if (args_size && func_call != FUNC_STDCALL && func_call != FUNC_THISCALL && func_call != FUNC_FASTCALLW
+-        && !func_sym->f.func_stdcall)
++        && !(func_sym->f.func_stdcall && func_call != FUNC_CDECL))
+         gadd_sp(args_size);
+     vtop--;
+ }
+@@ -759,6 +762,9 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
+ 
+     sym = func_type->ref;
+     func_call = sym->f.func_call;
++    if (func_call >= FUNC_FASTCALL1 && func_call <= FUNC_FASTCALL3
++        && sym->f.func_type == FUNC_ELLIPSIS)
++        func_call = FUNC_CDECL; /* see gfunc_call() */
+     addr = 8;
+     loc = 0;
+     func_vc = 0;
+@@ -842,7 +848,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
+     func_ret_sub = 0;
+     /* pascal type call or fastcall ? */
+     if (func_call == FUNC_STDCALL || func_call == FUNC_FASTCALLW || func_call == FUNC_THISCALL
+-        || func_type->ref->f.func_stdcall)
++        || (func_type->ref->f.func_stdcall && func_call != FUNC_CDECL))
+         func_ret_sub = addr - 8;
+ #if !defined(TCC_TARGET_PE) && !TARGETOS_FreeBSD || TARGETOS_OpenBSD
+     else if (func_vc > 0) /* on the stack */
+diff --git a/tests/tests2/229_i386_regparm.c b/tests/tests2/229_i386_regparm.c
+index 68e6dc8..0e60fcf 100644
+--- a/tests/tests2/229_i386_regparm.c
++++ b/tests/tests2/229_i386_regparm.c
+@@ -1,5 +1,6 @@
+ /* regparm(n) on i386, as gcc passes the arguments */
+ #include <stdio.h>
++#include <stdarg.h>
+ 
+ #define RP __attribute__((regparm(3)))
+ 
+@@ -29,6 +30,9 @@ void RP pb(long long, int) __asm__("rec");
+ void __attribute__((regparm(2))) pc(int, long long, int) __asm__("rec");
+ void RP pd(struct S2, int) __asm__("rec");
+ void RP pg(int, struct S3, int) __asm__("rec");
++/* variadic: all on the stack, also with stdcall */
++void RP pf(int, ...) __asm__("rec");
++void RP __attribute__((stdcall)) pf2(int, ...) __asm__("rec");
+ 
+ /* the registers and stack words the call passes */
+ static void show(const char *s, int nregs, int nstack)
+@@ -54,9 +58,19 @@ int RP td(struct S2 s, int c) { return s.a * 100 + s.b * 10 + c; }
+ int RP tg(int a, struct S3 s, int b)
+ { return a * 10000 + s.a * 1000 + s.b * 100 + s.c * 10 + b; }
+ struct S3 RP te(int x, int y) { struct S3 r = { x, y, 3 }; return r; }
++int RP tf(int n, ...)
++{
++    va_list ap;
++    int r = 0;
++    va_start(ap, n);
++    while (n--)
++        r = r * 10 + va_arg(ap, int);
++    va_end(ap);
++    return r;
++}
+ 
+ int call_ta(void), call_tb(void), call_tc(void), call_td(void), call_tg(void);
+-int call_te(void);
++int call_te(void), call_tf(void);
+ __asm__(".text\n"
+         "call_ta:\n"
+         "  pushl $0x40000000\n"
+@@ -108,6 +122,13 @@ __asm__(".text\n"
+         "  addl %ecx,%eax\n"
+         "  addl 8(%esp),%eax\n"
+         "  addl $12,%esp\n"
++        "  ret\n"
++        "call_tf:\n"
++        "  pushl $5\n"
++        "  pushl $4\n"
++        "  pushl $2\n"
++        "  call tf\n"
++        "  addl $12,%esp\n"
+         "  ret\n");
+ 
+ int main(void)
+@@ -120,7 +141,9 @@ int main(void)
+     CALL(pc(1, 0x200000003LL, 4), 1, 3);
+     CALL(pd(s2, 3), 3, 0);
+     CALL(pg(7, s3, 8), 1, 4);
+-    printf("%d %d %d %d %d %d\n", call_ta(), call_tb(), call_tc(),
+-           call_td(), call_tg(), call_te());
++    CALL(pf(1, 2, 3), 0, 3);
++    CALL(pf2(4, 5), 0, 2);
++    printf("%d %d %d %d %d %d %d\n", call_ta(), call_tb(), call_tc(),
++           call_td(), call_tg(), call_te(), call_tf());
+     return 0;
+ }
+diff --git a/tests/tests2/229_i386_regparm.expect b/tests/tests2/229_i386_regparm.expect
+index 3d04e75..86467da 100644
+--- a/tests/tests2/229_i386_regparm.expect
++++ b/tests/tests2/229_i386_regparm.expect
+@@ -3,4 +3,6 @@ pb(0x100000002LL, 3): 2 1 3 |
+ pc(1, 0x200000003LL, 4): 1 | 3 2 4
+ pd(s2, 3): 1 2 3 |
+ pg(7, s3, 8): 7 | 1 2 3 8
+-123 123 1234 123 71238 123
++pf(1, 2, 3): | 1 2 3
++pf2(4, 5): | 4 5
++123 123 1234 123 71238 123 45

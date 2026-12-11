@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolajs Agafonovs <nikolajs.agafonovs@gmail.com>
+Date: Thu, 10 Dec 2026 18:39:13 +0200
+Subject: [PATCH] tccgen: data in a section an object file has made without
+ flags
+
+"tcc gas.o file.c", where gas.o has ".section .myinit" (no flags) and
+file.c defines a variable in .myinit, lost the variable: the C front
+end used the section as it was, not allocated, and the program failed
+with "undefined symbol: v1".  Compiled apart and linked, it works, as
+the linker merges the flags.  The front end now adds the flags of the
+variable to a section that exists, as the linker would.
+---
+ tccgen.c                              | 5 +++++
+ tests/tests2/177_section_flags.c      | 3 ++-
+ tests/tests2/177_section_flags.expect | 1 +
+ tests/tests2/Makefile                 | 5 +++--
+ 4 files changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/tccgen.c b/tccgen.c
+index 79ba816..0be711d 100644
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -9234,6 +9234,11 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
+ 
+         /* allocate symbol in corresponding section */
+         sec = ad->section;
++        if (sec && !ad->new_section)
++            /* as the linker merges them: the section may come from an
++               object file loaded before, without flags ("tcc gas.o
++               file.c" with ".section .myinit" in gas.o) */
++            sec->sh_flags |= SHF_ALLOC | (is_const ? 0 : SHF_WRITE);
+         if (!sec) {
+             if (type->t & VT_TLS) {
+                 sec = find_section(tcc_state, has_init ? ".tdata" : ".tbss");
+diff --git a/tests/tests2/177_section_flags.c b/tests/tests2/177_section_flags.c
+index e79c6e1..9935f8c 100644
+--- a/tests/tests2/177_section_flags.c
++++ b/tests/tests2/177_section_flags.c
+@@ -1,7 +1,8 @@
+ #include <stdio.h>
+ 
+ /* linked after 177+_section_flags.s, whose .myinit has no flags:
+-   the output section must still be allocated and writable */
++   the output section must still be allocated and writable, also when
++   this file is compiled in the same run */
+ int v1 __attribute__((section(".myinit"))) = 42;
+ 
+ int main(void)
+diff --git a/tests/tests2/177_section_flags.expect b/tests/tests2/177_section_flags.expect
+index 920a139..6cc8c52 100644
+--- a/tests/tests2/177_section_flags.expect
++++ b/tests/tests2/177_section_flags.expect
+@@ -1 +1,2 @@
+ 43
++43
+diff --git a/tests/tests2/Makefile b/tests/tests2/Makefile
+index 00319f3..8e3c764 100644
+--- a/tests/tests2/Makefile
++++ b/tests/tests2/Makefile
+@@ -235,9 +235,10 @@ GEN-ALWAYS =
+ 176_x86_64_reloc8.test: T1 = \
+     $(CC) -c $(basename $(subst 176,176+,$1)).s -o $*+.o && \
+     $(TCC) $1 $*+.o -o $*.exe && ./$*.exe
+-177_section_flags.test: T1 = \
++177_section_flags.test: T1 = ( \
+     $(CC) -c $(basename $(subst 177,177+,$1)).s -o $*+.o && \
+-    $(TCC) -c $1 -o $*.o && $(TCC) $*+.o $*.o -o $*.exe && ./$*.exe
++    $(TCC) -c $1 -o $*.o && $(TCC) $*+.o $*.o -o $*.exe && ./$*.exe && \
++    $(TCC) $*+.o $1 -o $*.exe && ./$*.exe )
+ 
+ # two objects: initialized, then uninitialized data of one section
+ 188_link_nobits_progbits.test: T1 = \
