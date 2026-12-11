@@ -188,7 +188,7 @@ column below says what to look at while doing it, not that it stays local.
 | 0132, 0134, 0195b (codegen part) | code-size relaxation: Matz doubtful | done as batch37 (2026-12-10), split in ten; 0195b went with batch9; tcc.c's i386 code 15% smaller, compile 4% slower; see "batch37 findings" |
 | 0113, 0115, 0127, 0130, 0155, 0157, 0230, 0149 | constant propagation and inliner: Matz "meeh" | constant propagation (0113, 0127, 0130, 0149) done as batch39 (2026-12-11), three commits, see "batch39 findings"; the inliner (0115, 0155, 0157, 0230) done as batch40 (2026-12-11), eleven commits, see "batch40 findings" |
 | 0031, 0034, 0035, 0036, 0040, 0041, 0042, 0143 | gcc -O2 dead-code behaviour the kernel relies on | done as batch38 (2026-12-11), eight commits; 0042 not needed on mob (gen_opic folds `x & 0`, `x * 0`); see "batch38 findings" |
-| 0056, 0117, 0151, 0073b, 0074a, 0122 | inline memcpy/division/u64-double/shifts, string index fold | ask: freestanding code needs them, but they grow tcc |
+| 0056, 0117, 0151, 0073b, 0074a, 0122 | inline memcpy/division/u64-double/shifts, string index fold | done as batch41 (2026-12-11), nine commits; see "batch41 findings" |
 | 0128 | Matz: work-around; save_regs must not need to save lvalues | find the root cause in mob first, then send a new fix with test 169 |
 | 0061, 0066 | m16-check.sh needs a kernel build tree and GCC | keep local; move its cases into asmtest.S / tests2 for upstream |
 
@@ -530,6 +530,15 @@ without the fix).
 | batch40 | 0155 | tccgen: inline a small static function with an if of constant condition | new 305_inline_const_if | 2026-12-11 ok | no |
 | batch40 | 0157 | tccgen: an inlined parameter that the body never names gets no store | new 306_inline_unnamed_param | 2026-12-11 ok | no |
 | batch40 | 0115 | tccgen: a loop keeps a local that it assigns only the constant it holds | new 307_known_loop_same | 2026-12-11 ok | no |
+| batch41 | 0056 | x86: memcpy and memset with a constant length are inline | new 308_inline_memcpy | 2026-12-11 ok | no |
+| batch41 | 0074a | i386-gen: inline long long shifts by a variable count | new 309_i386_shift64 | 2026-12-11 ok | no |
+| batch41 | 0073b | tccgen: a signed long long divided by a power of two is a shift on 32-bit targets | new 310_i386_div64_pow2 | 2026-12-11 ok | no |
+| batch41 | 0117 | i386: long long division by a constant without the libgcc helpers | new 311_i386_div64_const | 2026-12-11 ok | no |
+| batch41 | 0151 | x86: unsigned long long to floating point is inline | new 312_u64_to_float | 2026-12-11 ok | no |
+| batch41 | 0151 | x86_64: float and double to unsigned long long are inline | new 313_x86_64_float_to_u64 | 2026-12-11 ok | no |
+| batch41 | 0122 | tccgen: a char of a string literal at a constant index is a constant | new 314_string_index | 2026-12-11 ok | no |
+| batch41 | 0117 | tccgen: inline a static function of one return statement given a constant | new 315_inline_one_return | 2026-12-11 ok | no |
+| batch41 | 0117 | tccgen: drop a statement expression without an effect | new 316_dead_stmt_expr | 2026-12-11 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -845,6 +854,51 @@ batch34 findings (the bug batch):
 - No series change; nothing ported: the reworked batches replace
   patches/tinycc after the last batch (user, 2026-12-10: from now on
   the mob bugs fixed in the batches are not ported to the series).
+
+batch41 findings (group D, the inline helpers: 0056, 0117, 0151, 0073b, 0074a, 0122):
+
+- **batch41 is based on batch40**, nine commits. upstream-check.sh
+  with I386CC: all nine ok; each also builds with
+  `--config-bcheck=no` (the first draft of commit 1 used
+  do_bounds_check unguarded; i386self.sh, which configures without
+  bounds checking, found it). Merged with batch2 and batch3: `make
+  test` ALL TESTS PASSED, 167 and 294-316 pass with i386 (313 is
+  x86_64 only); the conflicts are batch40's. `i386self.sh`: test3
+  passes; 148 and 240 fail as before. Exported to out/upstream/batch41
+  with mail.txt; out/upstream/batch40 re-exported (302's test gained
+  an `#else` for targets without the asm).
+- The series' helpers are split by operation: memcpy/memset
+  (gen_struct_fill() next to gen_struct_copy(), also for initializer
+  zeroing), i386 shifts (gen_shift64()), signed division by a power
+  of two (all 32-bit targets), i386 division by a 32-bit constant
+  (TOK_UDIVL: two `div`), u64 to floating point (x87, both x86),
+  float/double to u64 (x86_64). Left as calls: long double to u64
+  (__fixunsxfdi), a divisor above 32 bits, and on i386 every float to
+  integer conversion (mob's own helpers).
+- 0117's other parts became commits 8 and 9: a static function of
+  one return statement given a constant is inlined (the kernel's
+  `x / ieee80211_tu_to_usec(SLOT_TU)`), and a statement expression
+  without an effect is dropped (`rounddown(s, 1 << bb->shift);` in
+  block/badblocks.c). Commit 8 also lets static functions be inlined
+  inside small inlined bodies (only bodies over 192 token words count
+  for inl_static); test 304 needed that.
+- Commit 9 probes with fold_function()'s nocode_wanted == 1 and
+  fold_pure; stores to locals below the probe's loc are allowed (c.i
+  is unsigned: compare as int, test 316's drop() has no local before
+  it). Found on the way and folded in: atomic builtins and cleanup
+  calls did not clear fold_pure (stdatomic tests), a volatile read
+  must (checked in gen_cast(), which every read goes through), and
+  mem_inline() must not inline under nocode_wanted.
+- Kernel probe (196 i386 objects, as for batch40): 195 compile
+  (irqflags.S as before); the extra undefined symbols went from
+  memset/memcpy/__*di3 to 3 memcpy calls and one defined kernel
+  function. The memcpy calls are native_write_gdt_entry()'s `size`
+  set in a switch on a constant: batch39's known state forgets at
+  every switch, even a constant one. The i386 kernel defines memcpy,
+  so they link.
+- Next in group D: 0128 (save_regs root cause), 0061/0066; then the
+  reworked batches replace patches/tinycc and the kernel build is
+  verified. Next free tests2 number: 317.
 
 batch40 findings (group D, the inliner: 0115, 0155, 0157, 0230):
 
