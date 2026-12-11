@@ -186,7 +186,7 @@ column below says what to look at while doing it, not that it stays local.
 |---|---|---|
 | 0009, 0032 (pass part), 0062a, 0065, 0169, 0171, 0177, 0191, 0201, 0203, 0216 | multi-pass assembler: Matz rejects it | done as batch35 (2026-12-10): no one-pass form gives GNU as's bytes, so passes run only for code with labels defined later; see "batch35 findings" |
 | 0132, 0134, 0195b (codegen part) | code-size relaxation: Matz doubtful | done as batch37 (2026-12-10), split in ten; 0195b went with batch9; tcc.c's i386 code 15% smaller, compile 4% slower; see "batch37 findings" |
-| 0113, 0115, 0127, 0130, 0155, 0157, 0230, 0149 | constant propagation and inliner: Matz "meeh" | keep local. Offer 0036 (fold calls to `return <const>;` functions, close to Matz's own hack) + 0040 as the small version |
+| 0113, 0115, 0127, 0130, 0155, 0157, 0230, 0149 | constant propagation and inliner: Matz "meeh" | constant propagation (0113, 0127, 0130, 0149) done as batch39 (2026-12-11), three commits, see "batch39 findings"; the inliner (0115, 0155, 0157, 0230) is batch40 |
 | 0031, 0034, 0035, 0036, 0040, 0041, 0042, 0143 | gcc -O2 dead-code behaviour the kernel relies on | done as batch38 (2026-12-11), eight commits; 0042 not needed on mob (gen_opic folds `x & 0`, `x * 0`); see "batch38 findings" |
 | 0056, 0117, 0151, 0073b, 0074a, 0122 | inline memcpy/division/u64-double/shifts, string index fold | ask: freestanding code needs them, but they grow tcc |
 | 0128 | Matz: work-around; save_regs must not need to save lvalues | find the root cause in mob first, then send a new fix with test 169 |
@@ -516,6 +516,9 @@ without the fix).
 | batch38 | 0036 | tccgen: fold calls of static functions that return a constant | new 291_fold_static_call | 2026-12-11 ok | no |
 | batch38 | 0040 | tccgen: fold calls of an empty void function | new 292_empty_function | 2026-12-11 ok | no |
 | batch38 | 0143 | tccgen: static const data is emitted only when it is used | new 293_unused_static_data | 2026-12-11 ok | no |
+| batch39 | 0113, 0149 | tccgen: a local that holds a constant is the constant where it is read | new 294_known_locals | 2026-12-11 ok | no |
+| batch39 | 0113 | tccgen: a loop or a switch forgets only the locals it assigns | new 295_known_loops | 2026-12-11 ok | no |
+| batch39 | 0127, 0130 | tccgen: a label joins the states of the gotos that reach it | new 296_known_labels | 2026-12-11 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -832,7 +835,44 @@ batch34 findings (the bug batch):
   patches/tinycc after the last batch (user, 2026-12-10: from now on
   the mob bugs fixed in the batches are not ported to the series).
 
-batch38 findings (group D, dead code: 0031, 0034-0036, 0040-0042, 0143):
+batch39 findings (group D, constant propagation: 0113, 0127, 0130, 0149):
+
+- **batch39 is based on batch38**, three commits. upstream-check.sh
+  with I386CC: all three ok. Merged with batch2 and batch3: `make test`
+  ALL TESTS PASSED, 167 and 294-296 pass with i386. batch2 conflicts
+  now too: in unary() keep both batch2's put_extern_sym() of a defined
+  label and commit 3's `kaddr = 1`; in decl_initializer_alloc() take
+  batch2's cleanup code after commit 1's `p.sym = sym;`. batch3's
+  conflicts are batch38's. `i386self.sh`: test3 passes; 148 and 240
+  fail as before. Exported to out/upstream/batch39 with mail.txt.
+- Rewritten from scratch, not from 0113's 1270 lines: no Sym fields,
+  no snapshots in the series' KSnap/kacc form, no kscan_labels pass over
+  every body, no pragma deferral. The state is `struct known`, up to 16
+  {Sym *, value} entries, copied on the C stack at joins; kval() hooks
+  gv, gen_op, gen_cast, vstore, condition_3way, __builtin_constant_p
+  (not in a constant expression: that is 0149), asm inputs (not
+  m/o/V/Q) and the switch value. Entries go when their scope pops
+  (prev_scope and prev_scope_s), at the function start and end.
+- Works with bounds checking (`-b`): the series turned kprop off there,
+  the tests and btest/test1b pass with it on.
+- Commit 2 reuses batch38's dead_loop reader (dl_read()); it watches
+  only the names of the known locals, so it cannot overflow. A loop or
+  switch with a label in it forgets everything.
+- Commit 3 handles only labels directly in the function body (the rest
+  of the body is read ahead for later mentions and assignments); labels
+  in statements forget everything when they have state. Pending
+  accumulators of forward gotos (and asm gotos) are joined at such a
+  label, which closes the gap of 0130 (a forward goto past the label).
+  A function with a computed goto forgets everything at such labels.
+- Bugs found on the way, fixed in the commits: an `int` value went to
+  the list as unsigned (`(cond ? (uint32_t)v : (int32_t)v)` is unsigned
+  in C; test1 longlong_test caught it); a `continue` in a do-while
+  reached the condition with the body's end state.
+- The kernel cannot be compiled with this branch alone (cpufeature.h
+  `"i"(bit)` needs the inliner, batch40), so the kernel cases
+  (copy_fpstate_to_sigframe's `retry:`, get_user_inline's `efault:`)
+  are only covered by the tests until the series is replaced.
+
 
 - **batch38 is based on batch37**, eight commits. upstream-check.sh
   with I386CC: all eight ok. Merged with batch2 and batch3: `make test`
