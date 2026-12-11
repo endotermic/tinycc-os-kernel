@@ -478,6 +478,9 @@ static pid_t spawn_on_tty(const char *tty, char *const argv[], int with_banner)
  * when the session ends, a new getty.  tty1 keeps the shell with the banner, the X server
  * (startx) takes the next free terminal after these. */
 #define NGETTY 5
+/* getty's login program: login -p (userland/getty-login.c), so that a login keeps the PATH set
+ * below, with the sbin directories: poweroff, reboot and halt are every user's commands */
+#define GETTY_LOGIN "/usr/sbin/getty-login"
 /* the fourth: tty1 on an installed system (its console shell is a login prompt there) */
 /* the fifth: the serial port on an installed system when it is a console but not the primary
  * one (GRUB's graphical entries: console=ttyS0 console=tty0), so a headless machine has a login */
@@ -492,10 +495,11 @@ static void spawn_getty(int i)
         return;
     gettys[i].started = time(NULL);
     /* getty opens the terminal itself and makes it the controlling terminal of its new
-     * session (spawn_on_tty's setsid); "linux" is the TERM it gives login */
+     * session (spawn_on_tty's setsid); "linux" is the TERM it gives login (which keeps it and
+     * the rest of this environment: GETTY_LOGIN) */
     gettys[i].pid = strncmp(gettys[i].tty, "ttyS", 4)
-        ? spawn_on_tty(NULL, (char *[]){ "getty", "38400", (char *)gettys[i].tty, "linux", NULL }, 0)
-        : spawn_on_tty(NULL, (char *[]){ "getty", "-L", "115200", (char *)gettys[i].tty, "xterm-256color", NULL }, 0);
+        ? spawn_on_tty(NULL, (char *[]){ "getty", "-l", GETTY_LOGIN, "38400", (char *)gettys[i].tty, "linux", NULL }, 0)
+        : spawn_on_tty(NULL, (char *[]){ "getty", "-l", GETTY_LOGIN, "-L", "115200", (char *)gettys[i].tty, "xterm-256color", NULL }, 0);
 }
 
 static void start_gettys(void)

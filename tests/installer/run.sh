@@ -137,6 +137,8 @@ if [ -z "$ONLY" ] || [ "$ONLY" = interactive ]; then
         send poweroff; wait_text "remounted read-only" 30; stop 15; TIMEOUT=
         check "installed disk: a login on the serial port as tester2" "$(grep -aq 'IN-tester2-box1' "$S.txt" && echo ok || echo "no (log $S.txt)")"
         check "installed disk: su with the root password" "$(grep -aq 'ROOT-root' "$S.txt" && echo ok || echo no)"
+        # the kernel's line, not the banner's "remounted read-only"
+        check "installed disk: poweroff found after su, the root remounted read-only" "$(grep -aqE 'EXT4-fs \([a-z0-9]+\): re-mounted [0-9a-f-]+ ro\.' "$S.txt" && ! grep -aq 'poweroff: not found' "$S.txt" && echo ok || echo no)"
         check "autarkeia-sync: src/tinycc with the $npatch patches" "$(grep -aq "src/tinycc on branch patched, $npatch patches" "$S.txt" && grep -aq 'SYNC-DONE-0' "$S.txt" && echo ok || echo "no (log $S.txt)")"
     fi
 fi

@@ -1,9 +1,9 @@
 NAME="Autarkeia OS"
 ID=autarkeia
-VERSION="1.1 (Teleios)"
-VERSION_ID=1.1
+VERSION="1.2 (Teleios)"
+VERSION_ID=1.2
 VERSION_CODENAME=teleios
-PRETTY_NAME="Autarkeia OS 1.1 (Teleios)"
+PRETTY_NAME="Autarkeia OS 1.2 (Teleios)"
 HOME_URL="https://endotermic.github.io/tinycc-os-kernel/"
 DOCUMENTATION_URL="https://github.com/endotermic/tinycc-os-kernel#readme"
 SUPPORT_URL="https://github.com/endotermic/tinycc-os-kernel/discussions"

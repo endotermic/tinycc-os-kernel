@@ -295,7 +295,10 @@ commit of the working tree on top of HEAD, made with a temporary index); both wr
 HEAD and restore that commit's files over it (`git restore --worktree`), so the installed tree
 has the same uncommitted changes, and `/etc/autarkeia-installed` names it (`working=`;
 `tests/installer/disk-image.sh` compares the changed files).  An ISO built without
-`--selfhost` has no self-hosting image, and its installs no tree (2026-12-07).
+`--selfhost` has no self-hosting image, and its installs no tree (2026-12-07): the guest
+installer says so and goes on without it in every mode (2026-12-11; before, `--auto` and `--yes`
+stopped there, and a marker's `selfhost=0` came too late to help); only a marker that asks for
+the tree (`selfhost=1`) is refused on such a medium.  The release ISOs are built that way.
 
 Step 9 is done differently from the plan above: the self-hosting image's pruned sources stay
 in `/usr/src` (build-kernel's, so self-hosting works offline), and the components become real

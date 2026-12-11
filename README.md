@@ -104,14 +104,16 @@ type the device name before writing and unmount the drive's partitions; `--arch 
 small blocks, each flushed before the next: slower, for drives that lose a block under fast
 writes (the check names where the drive differs and offers to write again).
 
-`--mode disk` installs the system instead (work in progress, `docs/INSTALLER.md` stage 2): GPT,
+`--mode disk` installs the system instead (`docs/INSTALLER.md`): GPT,
 the BIOS boot partition, an ESP, optional `--swap`, and an ext4 root with the system, the
 self-hosting tree (`/usr/src/autarkeia` as a git clone, git, tig, e2fsprogs) and the firmware;
 GRUB for BIOS and UEFI. It asks for your login name and a new root password (the live image's demo
 accounts are not installed), or takes `--accounts FILE` with crypt hashes. With `--image FILE
 --size SIZE` it writes a disk image for a virtual machine without root (fakeroot makes the file
 system); on a drive (`--device`) it needs sudo and has not been tried on real hardware yet. The
-installed system boots its own kernel and root on BIOS and UEFI; booting on to a login is stage 3.
+installed system boots its own kernel and root on BIOS and UEFI, into its graphical login. The
+live system installs itself too: the ISO's entry "Install Autarkeia OS to a hard disk", the
+desktop's shortcut, or `autarkeia-install` as root.
 
 Downloads and builds draw progress bars on a terminal (git's transfer percentages; one
 step per compiled file for the builds). The totals for the kernel and busybox bars are
@@ -156,7 +158,9 @@ shell runs on both consoles, an unprivileged user's (`ada`, UID 1000, logged in 
 with `login -f`; `su` gives root, which has no password and cannot log in itself: `/etc/securetty` names no terminal, so the gettys refuse it, and xdm does too; the kernel has `CONFIG_MULTIUSER=y`
 for this, which tinyconfig leaves out). The accounts of this proof of concept are `ada`,
 `grace` and `dennis` with the passwords `lovelace`, `hopper` and `ritchie` (`userland/etc/`,
-hashes in `/etc/shadow`). Builds, mounts and the self-hosting commands need root; `busybox`
+hashes in `/etc/shadow`). The gettys run login through `/usr/sbin/getty-login`
+(`userland/getty-login.c`: `login -p`), so a login on tty2-tty4 or on an installed system keeps
+`/init`'s `PATH` with the sbin directories, and `poweroff` and `reboot` are found there and after `su`. Builds, mounts and the self-hosting commands need root; `busybox`
 and the X server `Xfbdev` are setuid root (su and login keep the privilege, the other applets
 drop it; kdrive needs root for the framebuffer and the virtual terminal ioctls while the
 clients run as the user). The ISO's default menu entry boots into the graphical login:
@@ -309,7 +313,7 @@ The boot ends with:
 *** Autarkeia OS: Linux 7.4.0-rc5+ x86_64, #1 SMP PREEMPT ...
 *** every file of this kernel was compiled, assembled and linked by tinycc (tcc, tld)
 *** BusyBox v1.39.0.git (static, musl -- compiled and linked by tinycc as well)
-*** tcc version 0.9.28rc 79ba990+218p (x86_64 Linux) is installed, static, musl libc:  try  tcc -run hello.c
+*** tcc version 0.9.28rc 79ba990+269p (x86_64 Linux) is installed, static, musl libc:  try  tcc -run hello.c
 *** file manager: nnn (? lists its keys, q quits, Enter opens a file in vi)
 *** web browser: links (text mode, http and https: links https://linux.org/ or http://10.0.2.2:8000/; Esc opens the menu, q quits; links -dump URL prints a page)
 *** graphical mode: startx [URL] (the X server Xfbdev on the framebuffer, the JWM window manager and its desktop, links -g only for a URL; Log out in JWM's menu, on the desktop or Alt-F1, ends it; Terminal in that menu or Ctrl-Alt-T opens mlterm; File manager there or Ctrl-Alt-F opens xfiles; Text editor there or Ctrl-Alt-E opens xedit; Web browser (NetSurf) there opens NetSurf, with CSS layout and JavaScript: netsurf [URL])
@@ -337,7 +341,7 @@ gcc, binutils, flex or bison:
 | In the guest | What |
 |------|------|
 | `/usr/src/linux-7.3.0.tar.gz` (25 MB, 10 620 files with the drivers and objtool) | the kernel source pruned to what this configuration builds: every file the host build read (from the `.*.cmd` dependency lists of `build/x86_64/linux`), all Makefile/Kbuild/Kconfig files, Kbuild's scripts, the generic, uapi and x86 headers, arch/x86's boot code and tools, the `*_shipped` sources; with the kernel patches applied |
-| `/usr/src/tinycc.tar.gz`, `tld.tar.gz`, `libelf.tar.gz`, `make-4.4.1.tar.gz` | tcc with the 166 patches, the linker suite, the libelf subset objtool links against, GNU make |
+| `/usr/src/tinycc.tar.gz`, `tld.tar.gz`, `libelf.tar.gz`, `make-4.4.1.tar.gz` | tcc with the 269 patches, the linker suite, the libelf subset objtool links against, GNU make |
 | `/usr/bin/tcc`, `i386-tcc` | the compiler and the i386 cross compiler `tcc -m16` execs for the real-mode code (static, musl); the i386 image ships only `tcc`, which is that compiler |
 | `/usr/bin/tld` (`ld nm objcopy readelf ar strip`), `/usr/bin/make` | the linker suite and GNU make 4.4.1, static musl binaries compiled by tcc |
 | `/usr/bin/tcc-kcc`, `tcc-hostcc`, `flex`, `bison` | the Kbuild wrappers (the sources of `kernels/linux/*.c`, which the host build compiles; here C scripts; objtool is built in the guest by Kbuild itself, with `tcc-hostcc` against `/usr/lib/libelf.a`); `flex`/`bison` copy the Kconfig lexer and parser generated on the host (`/usr/share/tinycc-os-kernel/kconfig/`) |
@@ -534,6 +538,34 @@ kernels would get `kernels/<name>/` and `patches/<name>/`.
 
 The release is in the image's `/etc/os-release`, and the boot banner prints it.
 
+* **v1.2 "Teleios"** (2026-12-11): the system installs itself on a hard disk. On top of v1.1:
+  * **Installer** (`docs/INSTALLER.md`): the ISO's entry "Install Autarkeia OS to a hard disk",
+    the live desktop's shortcut and `autarkeia-install` put the system on a disk (GPT, an ESP,
+    an ext4 root, optional swap; GRUB for BIOS and UEFI with its UEFI boot entry) with your own
+    accounts instead of the demo ones; `--upgrade` renews an installed system, `--alongside`
+    installs next to another system (UEFI only), `--kernel` installs a kernel built on the
+    machine. From an ISO built with `--selfhost` the installed system keeps the self-hosting
+    tree as a git clone (`/usr/src/autarkeia`, with git 2.56.1 and tig 2.6.1) and
+    `autarkeia-sync` pulls the sources; the release ISOs carry no self-hosting image and
+    install the system alone.
+    From a Linux host: `install.sh --mode disk`. Tested in QEMU on both architectures
+    (`tests/installer/`), not on real hardware yet.
+  * **Virtual machines:** the vmwgfx and vboxvideo display drivers, mouse integration (vmmouse,
+    vboxguest, absolute pointers in X), and in VirtualBox the screen follows the window's size.
+  * **Boot:** the ISO keeps the firmware on the medium instead of in a second initrd (the menu
+    to the kernel in 5 s instead of 13 s in QEMU); the kernel's EFI stub is built by tcc, the
+    i386 kernel makes EFI runtime calls (32-bit UEFI), KASLR is on for x86_64.
+  * **Desktop:** tray icons for Wi-Fi, Bluetooth and sound; USB sticks, CDs and disk partitions
+    are mounted on `/media/<label>` and appear on the desktop.
+  * **Sources:** Linux 7.4-rc5 (master of 2026-11-30, still no kernel patches), tinycc mob
+    79ba990, musl, busybox (1.39.0.git), nnn and linux-firmware at their branch heads;
+    e2fsprogs 1.47.4, git and tig are new: 71 components.
+  * **Compiler:** 269 tcc patches: fixes 146 to 190 (among them `-mcmodel=large`, `ms_abi`,
+    `-mrtd`, `-S`, 16-bit addressing and jump relaxation in the assembler, AVX-512), and since
+    2026-12-11 the series reworked for upstream, one fix per patch, each with its test
+    (`docs/UPSTREAM-REWORK.md`).
+  * **Tools:** `clean.sh` (a menu of what there is to clean), a permanent test disk and
+    `--disk` in `run.sh`, the opt-in `kernel-android` step with its probe (`tests/android/`).
 * **v1.1 "Teleios"** (2026-11-25): the first public release with ISOs to download, under the
   system's name **Autarkeia OS** (`/etc/os-release`, the boot banner, the GRUB menu, the xdm
   login, the logo). The ISOs are `autarkeia-<arch>.iso`; the release lists every package
@@ -559,6 +591,37 @@ The release is in the image's `/etc/os-release`, and the boot banner prints it.
   by tcc (no gcc, no binutils: tcc assembles, `tools/tld` links), booting into a tcc-built
   musl/busybox userland with tcc in the guest, self-hosting (the guest rebuilds its kernel),
   as a kernel+initramfs pair or a BIOS/UEFI ISO.
+
+## Related work
+
+Autarkeia OS is built with tinycc, and so on the work of everyone who wrote and maintains it.
+It was not the first to build a Linux kernel or a system with tcc. The projects below came
+before it. This project was started without knowing most of them and uses none of their
+code; its reviewers on the tinycc-devel list (thread of 2026-11-25) pointed them out.
+
+* **[TCCBOOT](https://bellard.org/tcc/tccboot.html)** (Fabrice Bellard, 2004): a boot loader
+  that compiles a Linux 2.4 kernel from its source with tcc and boots it. The first Linux
+  kernel built by tcc.
+* **[Linux 4.6 built with tcc](https://github.com/susematz/linux/tree/tcc46)** (Michael Matz):
+  a kernel tree that tcc compiles, with a few small kernel changes where they keep tcc simple
+  (`README.tcc` there). This project takes the other side of that trade: no kernel changes,
+  more compiler.
+* **[linux-tcc](https://codeberg.org/aggi/linux-tcc)** (Michael Ackermann): the Linux 2.4.37
+  kernel of TCCBOOT kept working with current tcc, compiled and linked by `i386-tcc` with its
+  `Kbuild.sh`. This project builds and boots it as a test of the patched tcc; tcc fixes 168,
+  170, 171 and 178 came from it.
+* **[Tinyfront OS](http://tinyfront.mooo.com/docs.html)** (Tinycc/OS, Michael Ackermann): a
+  complete static system for i586 on linux-tcc and musl, about 500 packages built by
+  `i386-tcc`, with a manual on keeping a system within the reach of the tinycc toolchain.
+  Its author's acceptance tests of this project's tcc patches found fixes 169 and 179 to 183.
+* **[tiny-bootstrap](https://codeberg.org/aggi/tiny-bootstrap)** (Michael Ackermann):
+  bootstrapping current tcc and linux-tcc from a small seed, so that the compiler binary need
+  not be trusted. This project's tcc patches have not been through such a bootstrap yet.
+* **[pnut](https://github.com/udem-dlteam/pnut)**: a C compiler that produces POSIX shell and
+  can bootstrap tcc; tiny-bootstrap uses it.
+* **[live-bootstrap](https://github.com/fosslinux/live-bootstrap)** and
+  **[Fiwix](https://www.fiwix.org/)**: a bootstrap from a minimal binary seed to a full
+  system, and the small Unix-like kernel that tcc compiles on its way.
 
 ## Pinned versions
 

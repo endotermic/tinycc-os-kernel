@@ -47,6 +47,8 @@
  * The marker (the disk's first sector, written by the test script): "TCC-INSTALL-DISK\n" and
  * key=value lines: root_hash=, user=, user_hash= (required), hostname=, swap= (MiB),
  * selfhost=0|1, firmware=0|1, default=0-3.
+ * A medium without the self-hosting image (an ISO built without --selfhost: the release ISOs)
+ * installs the system alone, as with --no-selfhost; a marker with selfhost=1 is refused there.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -1696,9 +1698,9 @@ int main(int argc, char **argv)
             "  autarkeia-install --upgrade), or put a self-built kernel in place with  autarkeia-install --kernel FILE");
     pause_drives();
     find_medium();
+    /* a medium without the self-hosting image (the release ISOs): the system alone, in every
+     * mode; only a marker that asks for the tree (selfhost=1, below) is refused */
     if (opt_selfhost && !medium_has("boot/initramfs-selfhost.cpio")) {
-        if (opt_auto || opt_yes)
-            die("the medium has no self-hosting image (use --no-selfhost)");
         printf("install: the medium has no self-hosting image: installing without the self-hosting tree\n");
         opt_selfhost = 0;
     }
@@ -1763,7 +1765,8 @@ int main(int argc, char **argv)
             die("--auto: the marker of %s lacks root_hash, user or user_hash", k->name);
         if (marker_value("hostname", a, sizeof a)) snprintf(opt_hostname, sizeof opt_hostname, "%s", a);
         if (marker_value("swap", a, sizeof a)) opt_swap = atol(a);
-        if (marker_value("selfhost", a, sizeof a)) opt_selfhost = atoi(a);
+        if (marker_value("selfhost", a, sizeof a) && (opt_selfhost = atoi(a)) && !medium_has("boot/initramfs-selfhost.cpio"))
+            die("--auto: the marker of %s asks for the self-hosting tree (selfhost=1), and the medium has no self-hosting image", k->name);
         if (marker_value("firmware", a, sizeof a)) opt_firmware = atoi(a) && medium_has("firmware");
         if (marker_value("default", a, sizeof a)) opt_default = atoi(a);
         if (!valid_login(opt_user) || !valid_hash(root_hash) || !valid_hash(user_hash))
