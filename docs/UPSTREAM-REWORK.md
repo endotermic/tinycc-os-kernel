@@ -187,7 +187,7 @@ column below says what to look at while doing it, not that it stays local.
 | 0009, 0032 (pass part), 0062a, 0065, 0169, 0171, 0177, 0191, 0201, 0203, 0216 | multi-pass assembler: Matz rejects it | done as batch35 (2026-12-10): no one-pass form gives GNU as's bytes, so passes run only for code with labels defined later; see "batch35 findings" |
 | 0132, 0134, 0195b (codegen part) | code-size relaxation: Matz doubtful | done as batch37 (2026-12-10), split in ten; 0195b went with batch9; tcc.c's i386 code 15% smaller, compile 4% slower; see "batch37 findings" |
 | 0113, 0115, 0127, 0130, 0155, 0157, 0230, 0149 | constant propagation and inliner: Matz "meeh" | keep local. Offer 0036 (fold calls to `return <const>;` functions, close to Matz's own hack) + 0040 as the small version |
-| 0031, 0034, 0035, 0036, 0040, 0041, 0042, 0143 | gcc -O2 dead-code behaviour the kernel relies on | keep local except 0036/0040 above; 0031 may be acceptable alone |
+| 0031, 0034, 0035, 0036, 0040, 0041, 0042, 0143 | gcc -O2 dead-code behaviour the kernel relies on | done as batch38 (2026-12-11), eight commits; 0042 not needed on mob (gen_opic folds `x & 0`, `x * 0`); see "batch38 findings" |
 | 0056, 0117, 0151, 0073b, 0074a, 0122 | inline memcpy/division/u64-double/shifts, string index fold | ask: freestanding code needs them, but they grow tcc |
 | 0128 | Matz: work-around; save_regs must not need to save lvalues | find the root cause in mob first, then send a new fix with test 169 |
 | 0061, 0066 | m16-check.sh needs a kernel build tree and GCC | keep local; move its cases into asmtest.S / tests2 for upstream |
@@ -508,6 +508,14 @@ without the fix).
 | batch37 | 0134 | i386-gen: jump relaxation in functions with asm statements | new 284_i386_relax_asm | 2026-12-10 ok | no |
 | batch37 | 0134 | i386-gen: a local loaded right after its store taken from the register | 282 | 2026-12-10 ok | no |
 | batch37 | 0134 | i386-gen: -m16 absolute memory operands in the 16-bit form | new 285_i386_m16_abs | 2026-12-10 ok | no |
+| batch38 | 0031 | tccasm: no asm statement in unreachable code | new 286_asm_dead_code | 2026-12-11 ok | no |
+| batch38 | 0034 | tccgen: a loop in unreachable code stays without code | new 287_dead_loop | 2026-12-11 ok | no |
+| batch38 | 0035 | tccgen: a switch on a constant has code only for the case taken | new 288_switch_const | 2026-12-11 ok | no |
+| batch38 | new (mob bug, from 0041) | tccgen: the section attribute of a static inline function | new 289_inline_section | 2026-12-11 ok | no |
+| batch38 | 0041 | tccgen: a static function is emitted only when it is used | new 290_static_unused | 2026-12-11 ok | no |
+| batch38 | 0036 | tccgen: fold calls of static functions that return a constant | new 291_fold_static_call | 2026-12-11 ok | no |
+| batch38 | 0040 | tccgen: fold calls of an empty void function | new 292_empty_function | 2026-12-11 ok | no |
+| batch38 | 0143 | tccgen: static const data is emitted only when it is used | new 293_unused_static_data | 2026-12-11 ok | no |
 
 batch2 is on `upstream/batch2`, based on mob, not on batch1; the two merge
 cleanly. Findings while doing it:
@@ -823,6 +831,54 @@ batch34 findings (the bug batch):
 - No series change; nothing ported: the reworked batches replace
   patches/tinycc after the last batch (user, 2026-12-10: from now on
   the mob bugs fixed in the batches are not ported to the series).
+
+batch38 findings (group D, dead code: 0031, 0034-0036, 0040-0042, 0143):
+
+- **batch38 is based on batch37**, eight commits. upstream-check.sh
+  with I386CC: all eight ok. Merged with batch2 and batch3: `make test`
+  ALL TESTS PASSED, 167 and 287-293 pass with i386. The batch3 merge
+  has a new conflict in decl(): batch3's "also when a declaration has
+  created it" (`sh_flags |=`) goes into the section block that commit 4
+  moved above the inline/static split. `i386self.sh`: batch37's
+  results (test3 passes; 148 and 240 as before). Exported to
+  out/upstream/batch38 with mail.txt.
+- Order changed from the plan: the inliner and constant propagation
+  (0113 ...) depend on 0034/0036, so the dead-code group came first;
+  batch39 is constant propagation (0113, 0127, 0130, 0149), batch40 the
+  inliner (0115, 0155, 0157, 0230).
+- 0042 dropped: mob's gen_opic already folds `x & 0` and `x * 0`, its
+  probe passes on mob.
+- 0034 reworked without the series' replay helpers: dead_loop() reads
+  the loop ahead (statement-level label, goto and &&label scan, up to 8
+  each) and gives the tokens back; nocode_loop keeps gind() from
+  turning code on. Labels of such a loop get jind -1, and a later goto
+  or && to one is an error ("label 'x' is in a loop without code").
+  case/default make the loop live unless they belong to a switch of
+  the loop.
+- 0035 reworked without the pre-scan: with a constant switch value
+  only the first matching case (or the default when none matched
+  before it) calls gind(); the dispatch is one jump.
+- Commit 4 is a mob bug found while doing 0041: a static inline
+  function with a section attribute went to .text (and a section it
+  created kept data flags, so a later non-inline function there
+  crashed when called).
+- 0041 reuses InlineFunc (sec, is_static); `used` is now a FuncAttr
+  bit; alias targets are referenced from the pending-alias list.
+- 0036 reworked: the value goes in the function type's c (unused for
+  function types), one FuncAttr bit func_fold, and the fold applies to
+  calls of a symbol without VT_EXTERN and not weak, which excludes
+  __typeof aliases without the series' token tie. The probe rejects
+  bodies with braces or brackets (VLA lengths would generate code at
+  file scope) and runs at nocode_wanted == 1; side effects (a call not
+  folded, vstore) clear fold_pure. No -g exclusion; 291 passes with
+  -g, -gdwarf and -b. Bug found by test3/test1b: after a string
+  literal decl_initializer_alloc leaves an unget string on the macro
+  stack, so the probe reads to its TOK_EOF before end_macro().
+- 0040 is a few lines in decl() using the same bit; not for weak
+  definitions or TCC_OUTPUT_DLL (interposition).
+- 0143 reuses InlineFunc too (data entries have a non-function sym);
+  scalar initializers are deferred as well, flexible array members are
+  not excluded (type_size >= 0 suffices).
 
 batch37 findings (group D, the i386 code size: 0132, 0134):
 
