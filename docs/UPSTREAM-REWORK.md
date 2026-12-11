@@ -909,8 +909,14 @@ batch44 findings, and patches/tinycc replaced (2026-12-11):
   completely (kernel, userland, X, browsers, ISOs);
   `scripts/devices-test.sh` 18 of 18 on both; the x86_64 self-hosting
   loop (AUTO=all: the guest rebuilt tcc and tld, then the kernel with
-  them, 6092 tcc invocations in 13 min 54 s; generation 2 boots).
-  Not run: the i386 self-hosting loop and the graphical session.
+  them, 6092 tcc invocations in 13 min 54 s; generation 2 boots);
+  the i386 loop the same (4851 tcc invocations in 7 min 51 s,
+  generation 2 boots). Graphical session from each ISO's default
+  entry, headless over QMP: xdm login as ada, JWM desktop, mlterm
+  (tcc compiles and runs there), NetSurf on the test pages from the
+  host (es.html 24/24 on x86_64, dom-api.html 42/42 on i386), links
+  -g; `tests/netsurf/run.sh` with the reworked build's browser: 30 of
+  30 pages pass.
 - Exported: out/upstream/batch44 with mail.txt; batch14-43 re-exported
   (new hashes; content changed only in batch14 and batch39). Next free
   tests2 number: 320; pp: 28.

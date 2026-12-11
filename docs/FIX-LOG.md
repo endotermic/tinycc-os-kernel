@@ -4561,4 +4561,6 @@ operand is none (nouveau's PUSH_ASSERT static_assert). Tests: lines in 216_built
 
 With the 269 patches: x86_64 and i386 built from clean trees (kernel, userland, X, browsers,
 ISOs), `scripts/devices-test.sh` 18 of 18 on both, and the x86_64 self-hosting loop (the guest
-rebuilds tcc and tld, then the kernel with them, 6092 tcc invocations; generation 2 boots).
+rebuilds tcc and tld, then the kernel with them, 6092 tcc invocations; generation 2 boots), the
+i386 loop as well (4851 invocations), the graphical session from both ISOs (xdm login, JWM,
+mlterm with tcc, NetSurf and links -g) and `tests/netsurf/run.sh` 30 of 30 pages.
