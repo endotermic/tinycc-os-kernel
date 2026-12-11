@@ -5,8 +5,15 @@
   <link href="https://endotermic.github.io/tinycc-os-kernel/news.html"/>
   <link rel="self" href="https://endotermic.github.io/tinycc-os-kernel/feed.xml"/>
   <id>https://endotermic.github.io/tinycc-os-kernel/</id>
-  <updated>2026-11-25T12:00:00Z</updated>
+  <updated>2026-12-11T12:00:00Z</updated>
   <author><name>The tinycc-os-kernel project</name></author>
+  <entry>
+    <title>Autarkeia OS 1.2 "Teleios" released</title>
+    <link href="https://endotermic.github.io/tinycc-os-kernel/news.html#v1.2"/>
+    <id>https://endotermic.github.io/tinycc-os-kernel/news.html#v1.2</id>
+    <updated>2026-12-11T12:00:00Z</updated>
+    <summary>Autarkeia OS 1.2 installs itself on a hard disk (GPT, GRUB for BIOS and UEFI, your own accounts), adds the VirtualBox and VMware display drivers with mouse integration, tray icons and drives on the desktop, Linux 7.4-rc5, and 269 tcc patches reworked for upstream.</summary>
+  </entry>
   <entry>
     <title>Autarkeia OS 1.1 "Teleios" released</title>
     <link href="https://endotermic.github.io/tinycc-os-kernel/news.html#v1.1"/>

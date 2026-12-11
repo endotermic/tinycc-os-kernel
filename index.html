@@ -17,6 +17,7 @@
     <ul>
       <li><a href="#download">Download</a></li>
       <li><a href="#screenshots">Screenshots</a></li>
+      <li><a href="#related">Related work</a></li>
       <li><a href="#docs">Documentation</a></li>
       <li><a href="#support">Support</a></li>
       <li><a href="news.html">News</a></li>
@@ -33,8 +34,8 @@
       the kernel, musl, BusyBox, the X server, the desktop and the web browsers are compiled,
       assembled and linked by a patched tcc, with no GCC and no binutils. And it can rebuild
       itself: inside the running system, tcc compiles the kernel and tcc again.</p>
-    <p class="meta">Latest release: <strong>1.1 "Teleios"</strong>, 2026-11-25 &middot; x86_64 and i386 &middot; live ISO, BIOS and UEFI</p>
-    <p><a class="button" href="#download">Download 1.1</a> <a class="button ghost" href="https://github.com/endotermic/tinycc-os-kernel">Source on GitHub</a></p>
+    <p class="meta">Latest release: <strong>1.2 "Teleios"</strong>, 2026-12-11 &middot; x86_64 and i386 &middot; live ISO with an installer, BIOS and UEFI</p>
+    <p><a class="button" href="#download">Download 1.2</a> <a class="button ghost" href="https://github.com/endotermic/tinycc-os-kernel">Source on GitHub</a></p>
   </div>
 </section>
 
@@ -46,18 +47,21 @@
     against upstream tinycc.</p>
   <p>Autarkeia OS is an independent system, not based on another distribution. Its components
     are pinned upstream sources (<code>sources.lock</code>), built from source by the project's
-    scripts.</p>
+    scripts. It stands on tinycc and the work of its developers, and others built Linux with tcc
+    before it: see <a href="#related">Related work</a>.</p>
   <div class="cards">
     <div class="card"><h3>No GCC, no binutils</h3><p>tcc compiles every C and <code>.S</code> file of the kernel, including the
-      16-bit boot code; <code>tld</code>, the project's small linker, links it. The kernel is vanilla Linux 7.3 with no kernel patches.</p></div>
+      16-bit boot code; <code>tld</code>, the project's small linker, links it. The kernel is vanilla Linux 7.4-rc5 with no kernel patches.</p></div>
     <div class="card"><h3>Self-hosting</h3><p>The self-hosting image carries the kernel, tcc, tld and GNU make sources. <code>build-kernel</code>
       inside the guest builds a kernel that boots as "generation 2".</p></div>
     <div class="card"><h3>A desktop</h3><p>The TinyX X server with Composite, the JWM window manager, an xdm login, the mlterm terminal,
-      the xfiles file manager and the xedit editor.</p></div>
+      the xfiles file manager and the xedit editor; tray icons for Wi-Fi, Bluetooth and sound.</p></div>
     <div class="card"><h3>Web browsers</h3><p>NetSurf 3.11 with JavaScript on QuickJS, and links in text and graphics mode,
       both with TLS from LibreSSL.</p></div>
     <div class="card"><h3>Real hardware</h3><p>Drivers for ACPI, storage, Wi-Fi (wpa_supplicant), GPUs, touchpads, Ethernet, USB, sound and EFI.
       It boots to the desktop on a laptop; <code>install.sh</code> writes the ISO to a USB stick.</p></div>
+    <div class="card"><h3>Installs to a hard disk</h3><p>New in 1.2: the live system installs itself (GPT, GRUB for BIOS and UEFI, ext4, your own accounts).
+      Tested in QEMU, not on real hardware yet.</p></div>
     <div class="card"><h3>Two architectures</h3><p>x86_64 and i386 (the 32-bit x86 kernel), both self-hosting. arm64 and other kernels
       (OpenBSD, FreeBSD, Hurd) are planned.</p></div>
   </div>
@@ -74,26 +78,29 @@
   <table class="downloads">
     <thead><tr><th>Image</th><th>Size</th><th>For</th></tr></thead>
     <tbody>
-      <tr><td><a href="https://github.com/endotermic/tinycc-os-kernel/releases/download/v1.1/autarkeia-1.1-x86_64.iso">autarkeia-1.1-x86_64.iso</a></td><td>208 MB</td><td>64-bit x86 PCs</td></tr>
-      <tr><td><a href="https://github.com/endotermic/tinycc-os-kernel/releases/download/v1.1/autarkeia-1.1-i386.iso">autarkeia-1.1-i386.iso</a></td><td>160 MB</td><td>32-bit x86 PCs (i686)</td></tr>
+      <tr><td><a href="https://github.com/endotermic/tinycc-os-kernel/releases/download/v1.2/autarkeia-1.2-x86_64.iso">autarkeia-1.2-x86_64.iso</a></td><td>224 MB</td><td>64-bit x86 PCs</td></tr>
+      <tr><td><a href="https://github.com/endotermic/tinycc-os-kernel/releases/download/v1.2/autarkeia-1.2-i386.iso">autarkeia-1.2-i386.iso</a></td><td>176 MB</td><td>32-bit x86 PCs (i686)</td></tr>
     </tbody>
   </table>
-  <p>Checksums: <a href="https://github.com/endotermic/tinycc-os-kernel/releases/download/v1.1/SHA256SUMS">SHA256SUMS</a>
+  <p>Checksums: <a href="https://github.com/endotermic/tinycc-os-kernel/releases/download/v1.2/SHA256SUMS">SHA256SUMS</a>
     (<code>sha256sum -c SHA256SUMS</code>). Package list:
-    <a href="https://github.com/endotermic/tinycc-os-kernel/releases/download/v1.1/PACKAGES.md">PACKAGES.md</a>.
+    <a href="https://github.com/endotermic/tinycc-os-kernel/releases/download/v1.2/PACKAGES.md">PACKAGES.md</a>.
     All releases: <a href="https://github.com/endotermic/tinycc-os-kernel/releases">GitHub releases</a>.</p>
   <h3>Requirements</h3>
   <ul>
     <li>An x86_64 or i686 machine or virtual machine, BIOS or UEFI.</li>
-    <li>1 GB of RAM: the system runs from memory, and the ISO loads the hardware firmware too. Nothing is saved across a reboot.</li>
-    <li>For a virtual machine: QEMU (<code>qemu-system-x86_64 -m 1G -cdrom autarkeia-1.1-x86_64.iso</code>) or VirtualBox (type "Linux, Other Linux (64-bit)", 1 GB, boot from the ISO).</li>
-    <li>For a USB stick: <code>./install.sh</code> from the source repository, or <code>dd if=autarkeia-1.1-x86_64.iso of=/dev/sdX bs=4M</code> (this overwrites the whole drive).</li>
+    <li>1 GB of RAM: the live system runs from memory, and nothing is saved across a reboot.</li>
+    <li>To install it: the boot menu's "Install Autarkeia OS to a hard disk", or the shortcut on the live desktop. It takes a disk of 4 GB
+      and overwrites the whole disk; next to another system only with <code>autarkeia-install --alongside</code> (UEFI).
+      The installer has been tested in QEMU only.</li>
+    <li>For a virtual machine: QEMU (<code>qemu-system-x86_64 -m 1G -cdrom autarkeia-1.2-x86_64.iso</code>) or VirtualBox (type "Linux, Other Linux (64-bit)", 1 GB, boot from the ISO).</li>
+    <li>For a USB stick: <code>./install.sh</code> from the source repository, or <code>dd if=autarkeia-1.2-x86_64.iso of=/dev/sdX bs=4M</code> (this overwrites the whole drive).</li>
   </ul>
   <h3>Logging in</h3>
   <p>The default boot entry is a graphical login. The accounts are
     <code>ada</code> / <code>lovelace</code>, <code>grace</code> / <code>hopper</code> and
     <code>dennis</code> / <code>ritchie</code>; <code>su</code> in a terminal gives root. The boot menu also
-    has a text console, a serial console and the self-hosting mode.</p>
+    has a text console, a serial console and the installer. The self-hosting mode is in ISOs built from the source with <code>./build.sh --selfhost</code>.</p>
 </section>
 
 <section class="wrap">
@@ -107,6 +114,22 @@
 </section>
 
 <section class="wrap">
+  <h2 id="related">Related work</h2>
+  <p>Autarkeia OS was not the first to build a Linux kernel or a system with tcc. These projects
+    came before it. It uses none of their code and was started without knowing most of them;
+    its reviewers on the tinycc-devel list pointed them out.</p>
+  <ul>
+    <li><a href="https://bellard.org/tcc/tccboot.html">TCCBOOT</a> (Fabrice Bellard, 2004): a boot loader that compiles a Linux 2.4 kernel from its source with tcc and boots it.</li>
+    <li><a href="https://github.com/susematz/linux/tree/tcc46">Linux 4.6 built with tcc</a> (Michael Matz): a kernel tree that tcc compiles, with a few small kernel changes where they keep tcc simple.</li>
+    <li><a href="https://codeberg.org/aggi/linux-tcc">linux-tcc</a> (Michael Ackermann): the Linux 2.4.37 kernel of TCCBOOT kept working with current tcc. Autarkeia OS boots it as a test of its patched tcc.</li>
+    <li><a href="http://tinyfront.mooo.com/docs.html">Tinyfront OS</a> (Tinycc/OS, Michael Ackermann): a complete static system for i586 on linux-tcc and musl, about 500 packages built by tcc. Its author's tests of our tcc patches found several of our fixes.</li>
+    <li><a href="https://codeberg.org/aggi/tiny-bootstrap">tiny-bootstrap</a> (Michael Ackermann): bootstrapping current tcc and linux-tcc from a small seed, so that the compiler binary need not be trusted.</li>
+    <li><a href="https://github.com/udem-dlteam/pnut">pnut</a>: a C compiler that produces POSIX shell and can bootstrap tcc.</li>
+    <li><a href="https://github.com/fosslinux/live-bootstrap">live-bootstrap</a> and <a href="https://www.fiwix.org/">Fiwix</a>: a bootstrap from a minimal binary seed to a full system, and the small Unix-like kernel that tcc compiles on its way.</li>
+  </ul>
+</section>
+
+<section class="wrap">
   <h2 id="docs">Documentation</h2>
   <ul>
     <li><a href="https://github.com/endotermic/tinycc-os-kernel#readme">README</a>: building from source, running it, the desktop, self-hosting, targets and pinned versions.</li>
@@ -114,7 +137,9 @@
     <li><a href="https://github.com/endotermic/tinycc-os-kernel/blob/main/docs/PORT-NOTES.md">PORT-NOTES.md</a>: what it took to build Linux with tcc.</li>
     <li><a href="https://github.com/endotermic/tinycc-os-kernel/blob/main/docs/FIX-LOG.md">FIX-LOG.md</a>: every tcc fix, with its test.</li>
     <li><a href="https://github.com/endotermic/tinycc-os-kernel/blob/main/docs/HARDWARE.md">HARDWARE.md</a>: drivers for real PCs and laptops.</li>
+    <li><a href="https://github.com/endotermic/tinycc-os-kernel/blob/main/docs/INSTALLER.md">INSTALLER.md</a>: the hard disk installer.</li>
     <li><a href="https://github.com/endotermic/tinycc-os-kernel/blob/main/docs/NETSURF-JS.md">NETSURF-JS.md</a>: JavaScript in NetSurf on QuickJS.</li>
+    <li><a href="https://github.com/endotermic/tinycc-os-kernel/blob/main/docs/UPSTREAM-REWORK.md">UPSTREAM-REWORK.md</a>: the tcc patches reworked for upstream.</li>
   </ul>
 </section>
 

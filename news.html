@@ -16,6 +16,7 @@
     <ul>
       <li><a href="./#download">Download</a></li>
       <li><a href="./#screenshots">Screenshots</a></li>
+      <li><a href="./#related">Related work</a></li>
       <li><a href="./#docs">Documentation</a></li>
       <li><a href="./#support">Support</a></li>
       <li><a href="news.html">News</a></li>
@@ -25,6 +26,25 @@
 <main class="wrap">
   <h1>News</h1>
   <p>New releases are announced here and in the <a href="feed.xml">Atom feed</a>.</p>
+
+  <article class="post" id="v1.2">
+    <h2>Autarkeia OS 1.2 "Teleios" released</h2>
+    <p><time datetime="2026-12-11">2026-12-11</time></p>
+    <p>Autarkeia OS 1.2 installs itself on a hard disk. The ISO's boot menu and the live desktop
+      start the installer, which partitions the disk (GPT), installs GRUB for BIOS and UEFI and
+      sets up your own accounts. From an ISO built with <code>--selfhost</code> it also installs
+      the self-hosting tree as a git clone, with git and tig built by tcc. The installer has
+      been tested in QEMU on x86_64 and i386, not on real hardware yet.</p>
+    <ul>
+      <li>VirtualBox and VMware: the vmwgfx and vboxvideo display drivers, mouse integration, and a screen that follows the window's size.</li>
+      <li>The ISO loads the firmware from the medium instead of a second initrd, so the kernel starts sooner; the kernel's EFI stub is built by tcc.</li>
+      <li>Tray icons for Wi-Fi, Bluetooth and sound; USB sticks and disks appear on the desktop.</li>
+      <li>Linux 7.4-rc5, still with no kernel patches; e2fsprogs, git and tig are new (71 components).</li>
+      <li>269 tcc patches: 45 new fixes, and the whole series reworked for upstream, one fix per patch, each with its test.</li>
+    </ul>
+    <p><a href="./#download">Download</a> &middot;
+      <a href="https://github.com/endotermic/tinycc-os-kernel/releases/tag/v1.2">Release notes</a></p>
+  </article>
 
   <article class="post" id="v1.1">
     <h2>Autarkeia OS 1.1 "Teleios" released</h2>
